@@ -617,6 +617,13 @@ fn code_block_draw(
     cocoa.CGContextFillPath(context);
 }
 
+/// When borders collapse, TextKit finds the cell among the blocks around its text by asking each
+/// block for its table. `NSTextBlock` has no such method, so without this a quote around a table
+/// raises an exception.
+fn text_block_table(_: Id, _: objc.Selector) callconv(.c) ?Id {
+    return null;
+}
+
 var quote_block_class: ?Id = null;
 var code_block_class: ?Id = null;
 
@@ -624,6 +631,7 @@ fn text_block_new(class_slot: *?Id, comptime name: [:0]const u8, draw: *const an
     if (class_slot.* == null) {
         class_slot.* = objc.class_define(name, "NSTextBlock", &.{
             .{ .name = block_draw_name, .types = block_draw_types, .implementation = draw },
+            .{ .name = "table", .types = "@@:", .implementation = &text_block_table },
         }, false);
     }
     const allocated = objc.send(Id, class_slot.*.?, "alloc", .{});
