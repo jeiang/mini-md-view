@@ -1,0 +1,1094 @@
+/// Renderer: Markdown events to an attributed string for the native text system.
+///
+/// Text, lists, tables, quotes and code blocks all use TextKit: paragraph styles, tab stops,
+/// `NSTextTable`, and `NSTextBlock` subclasses that draw their own backgrounds (see `layout.blood`).
+/// Diagrams and images are text attachments. The result is one attributed string in one text view, so
+/// that selection, copy, find and printing work across the whole document. The exception is a table too
+/// wide for the text column: it gets a text view of its own that scrolls sideways.
+namespace viewer
+
+priv const HEADINGS_MAX: u64 = 2048
+priv const HEADING_TITLE_SIZE_MAX: u64 = 160
+priv const DIAGRAMS_MAX: u64 = 64
+priv const DIAGRAM_SOURCE_SIZE_MAX: u64 = 524_288
+priv const DIAGRAM_SIDE_MAX: f32 = 20_000.0
+
+/// Width of the text column at zoom 1. Text lines longer than this are hard to read.
+priv const COLUMN_WIDTH: f64 = 720.0
+priv const SIZE_BODY: f64 = 15.0
+priv const LIST_INDENT: f64 = 26.0
+priv const TABLE_CELL_PADDING: f64 = 12.0
+/// A column gets the width of its text up to this many body font sizes, so that text wraps into lines of
+/// reasonable length. Only a longer word makes it wider.
+priv const COLUMN_WIDTH_REASONABLE: f64 = 14.0
+
+/// `NSTextAlignment`. Apple Silicon uses the iOS values, where center is 1 and right is 2.
+priv const ALIGN_LEFT: i64 = 0
+priv const ALIGN_CENTER: i64 = 1
+priv const ALIGN_RIGHT: i64 = 2
+priv const ALIGN_NATURAL: i64 = 4
+
+/// `NSTextBlockLayer`, `NSRectEdge`, `NSTextBlockValueType` and `NSTextBlockDimension`.
+priv const LAYER_PADDING: i64 = -1
+priv const LAYER_BORDER: i64 = 0
+priv const LAYER_MARGIN: i64 = 1
+priv const EDGE_LEFT: u64 = 0
+priv const EDGE_TOP: u64 = 1
+priv const EDGE_RIGHT: u64 = 2
+priv const EDGE_BOTTOM: u64 = 3
+priv const VALUE_ABSOLUTE: i64 = 0
+priv const VALUE_PERCENTAGE: i64 = 1
+priv const DIMENSION_WIDTH: i64 = 0
+
+pub struct Heading {
+    level: u8
+    title: str
+    /// Position of the heading in the text, in UTF-16 units.
+    location: u64
+}
+
+/// The position of a footnote, or of the first reference to it.
+@derive(Copy)
+pub struct FootnoteMark { number: u32, location: u64 }
+
+pub struct Options {
+    zoom: f64
+    /// The `NSString` with the directory of the document, which relative image paths start from.
+    directory: Id
+    /// What is known about remote images. The renderer never uses the network: it notes the images that
+    /// are missing here, and the document asks the user about them.
+    images: Map<str, Source>
+    /// The `std.hot` box of the `highlight.Highlighter`.
+    highlighter: u64
+}
+
+pub struct Rendered {
+    /// An autoreleased `NSMutableAttributedString`.
+    text: Id
+    headings: Vec<Heading>
+    footnotes: Vec<FootnoteMark>
+    footnote_references: Vec<FootnoteMark>
+    /// The addresses of the remote images that have no image yet.
+    images_missing: Vec<str>
+}
+
+@derive(Copy)
+priv struct ListFrame { ordered: bool, number: u32, tight: bool, item_count: u32 = 0 }
+
+@derive(Copy)
+priv enum Frame {
+    Quote { block: Id, alert: markdown.Alert }
+    List(ListFrame)
+    Item
+    Cell(Id)
+}
+
+/// `size` is an index into `FONT_SIZES`: 0 for body text, 1 to 6 for heading levels, or a constant.
+@derive(Copy)
+priv struct FontStyle { mono: bool = false, bold: bool = false, italic: bool = false, size: u8 = 0 }
+
+priv const FONT_SIZES: [f64; 10] = [SIZE_BODY, 30.0, 23.0, 19.0, 16.0, 15.0, 14.0, 13.0, 1.0, 10.5]
+priv const FONT_CODE_BLOCK: u8 = 7
+priv const FONT_TINY: u8 = 8
+priv const FONT_NOTE: u8 = 9
+
+priv enum CodeMode { None, Plain, Highlight(str), Mermaid }
+
+priv struct Table {
+    table: Option<Id> = .None
+    row: i64 = 0
+    column: u64 = 0
+    header: bool = false
+    align: markdown.Align = .Default
+    /// By column: the widths of the widest text and of the widest word.
+    widths: Vec<f64> = []
+    word_widths: Vec<f64> = []
+    /// Where the first cell begins.
+    start: u64 = 0
+    cells: Vec<Id> = []
+}
+
+@derive(Copy)
+priv struct Paragraph {
+    before: f64 = 0.0
+    after: f64 = 0.0
+    indent_first: f64 = 0.0
+    indent_rest: f64 = 0.0
+    alignment: i64 = ALIGN_NATURAL
+    line_spacing: f64 = 0.0
+    block: Option<Id> = .None
+    marker_tabs: bool = false
+    /// Font of the paragraph's newline, which sets the height of an empty line.
+    font: Option<FontStyle> = .None
+}
+
+priv struct Builder {
+    out: Rendered
+    options: Options
+    /// By font style, see `Builder.font`.
+    fonts: Vec<Option<Id>>
+
+    frames: Vec<Frame> = []
+    /// The next block is the first one in its container, which changes the gap above it.
+    block_first: bool = true
+    paragraph_start: u64 = 0
+    /// The marker of a list item whose first block is still to come.
+    marker: Option<markdown.Task> = .None
+    /// The open paragraph or heading carries a list marker on its first line.
+    text_marker: bool = false
+    /// A list marker stands on the line above, so the next block follows it closely.
+    gap_small_next: bool = false
+
+    bold_depth: u32 = 0
+    italic_depth: u32 = 0
+    strike_depth: u32 = 0
+    heading_level: u8 = 0
+    link: Option<Id> = .None
+    /// Nesting depth inside an image that was loaded: its alternative text is not shown.
+    image_hidden_depth: u32 = 0
+    /// The alternative text of an image that was not loaded links to the image source.
+    image_link: bool = false
+    /// The length of the text after the last paragraph, which a footnote back link can join.
+    paragraph_end: u64 = 0
+
+    code_mode: CodeMode = .None
+    code_block: Option<Id> = .None
+    code_line_count: u64 = 0
+    /// The collected source of a block to highlight or to lay out.
+    code: Vec<u8> = []
+    code_overflow: bool = false
+    /// Set by the first highlighted block of the document.
+    highlight_deadline: Option<u64> = .None
+    diagram_count: u64 = 0
+
+    table: Table = Table {}
+}
+
+/// Builds the attributed string for the events.
+pub fn render(document: markdown.Document, move options: Options) -> Rendered needs { AppKit } {
+    let out = Rendered { text: new(Cocoa.ns_mutable_attributed_string()), headings: [], footnotes: [], footnote_references: [], images_missing: [] }
+    let b = Builder { out, options, fonts: Vec.filled(8 * FONT_SIZES.len(), Option<Id>.None) }
+    Cocoa.begin_editing(b.out.text)
+    for event in document.events {
+        if b.image_hidden_depth > 0 {
+            // Skip the alternative text of a loaded image, including images nested in it.
+            if event is .ImageStart(_) { b.image_hidden_depth += 1 }
+            if event is .ImageEnd { b.image_hidden_depth -= 1 }
+            continue
+        }
+        b.event_apply(document, event)
+    }
+    if document.truncated { b.notice_add() }
+    Cocoa.end_editing(b.out.text)
+    b.out
+}
+
+priv fn Builder.scaled(b: Builder, value: f64) -> f64 { value * b.options.zoom }
+priv fn Builder.length(b: Builder) -> u64 needs { Cocoa } { Cocoa.length(b.out.text) }
+
+// Fonts and attributes.
+
+priv fn Builder.font_size(b: Builder, index: u8) -> f64 { b.scaled(FONT_SIZES[index]) }
+
+priv fn Builder.font(mut b: Builder, style: FontStyle) -> Id needs { AppKit } {
+    let slot = style.size.to_u64() * 8 + (if style.mono { 4 } else { 0 }) + (if style.bold { 2 } else { 0 }) + (if style.italic { 1 } else { 0 })
+    if b.fonts[slot] is .Some(font) { return font }
+    let weight = if style.bold { WEIGHT_SEMIBOLD } else { WEIGHT_REGULAR }
+    // Inline code is slightly smaller, so that it matches the x-height of the text around it.
+    let factor = if style.mono && style.size != FONT_CODE_BLOCK { 0.9 } else { 1.0 }
+    let size = b.font_size(style.size) * factor
+    let font = if style.mono { Cocoa.monospaced_font(Cocoa.ns_font(), size, weight) } else { Cocoa.system_font(Cocoa.ns_font(), size, weight) }
+    if style.italic {
+        let trait_italic: u64 = 1
+        font = Cocoa.convert_font(Cocoa.shared_font_manager(Cocoa.ns_font_manager()), font, trait_italic)
+    }
+    b.fonts[slot] = .Some(font)
+    font
+}
+
+/// Text in a quote is muted, but text in an alert is not.
+priv fn Builder.quote_muted(b: Builder) -> bool {
+    let index = b.frames.len()
+    while index > 0 {
+        index -= 1
+        if b.frames[index] is .Quote { alert, .. } { return alert == .None }
+    }
+    false
+}
+
+priv fn Builder.style_current(b: Builder) -> FontStyle {
+    FontStyle { bold: b.bold_depth > 0 || b.heading_level > 0 || b.table.header, italic: b.italic_depth > 0, size: b.heading_level }
+}
+
+/// The attributes for a run of text in the current inline state.
+priv fn Builder.attributes(mut b: Builder, style: FontStyle) -> Id needs { AppKit } {
+    let result = new(Cocoa.ns_mutable_dictionary())
+    let muted = b.heading_level == 6 || b.quote_muted()
+    Cocoa.set_object(result, b.font(style), constant(Constants.font()))
+    color_set(result, if muted { Cocoa.color_label_secondary(Cocoa.ns_color()) } else { Cocoa.color_label(Cocoa.ns_color()) })
+    if b.link is .Some(link) {
+        Cocoa.set_object(result, link, constant(Constants.link()))
+        Cocoa.set_object(result, link, constant(Constants.tool_tip()))
+    }
+    if b.strike_depth > 0 {
+        let style_single: i64 = 1
+        Cocoa.set_object(result, Cocoa.number_integer(Cocoa.ns_number(), style_single), constant(Constants.strikethrough()))
+    }
+    result
+}
+
+priv fn color_set(attributes: Id, color: Id) needs { AppKit } { Cocoa.set_object(attributes, color, constant(Constants.foreground())) }
+
+/// The translucent fill behind code and table headers.
+priv fn color_label_faint(alpha: f64) -> Id needs { Cocoa } { Cocoa.with_alpha(Cocoa.color_label(Cocoa.ns_color()), alpha) }
+
+priv fn attributed(text: Id, attributes: Id) -> Id needs { Cocoa } {
+    Cocoa.autorelease(Cocoa.init_string(Cocoa.alloc(Cocoa.ns_attributed_string()), text, attributes))
+}
+
+priv fn Builder.append(b: Builder, bytes: [u8], attributes: Id) needs { AppKit } {
+    if bytes.len() > 0 { Cocoa.append(b.out.text, attributed(string(bytes), attributes)) }
+}
+
+priv fn Builder.append_text(mut b: Builder, bytes: [u8]) needs { AppKit } {
+    let attributes = b.attributes(b.style_current())
+    b.append(bytes, attributes)
+}
+
+priv fn Builder.attachment_append(b: Builder, attachment: Id, attributes: Id) needs { AppKit } {
+    let location = b.length()
+    Cocoa.append(b.out.text, Cocoa.attachment_string(Cocoa.ns_attributed_string(), attachment))
+    Cocoa.add_attributes(b.out.text, attributes, Range { location, length: b.length() - location })
+}
+
+// Containers and spacing.
+
+/// The innermost list, when the current block sits in one of its items.
+priv fn Builder.list_current(b: Builder) -> Option<ListFrame> {
+    let index = b.frames.len()
+    while index > 0 {
+        index -= 1
+        match b.frames[index] {
+            .List(list) => return .Some(list)
+            .Item => {}
+            .Quote { .. } | .Cell(_) => return .None
+        }
+    }
+    .None
+}
+
+priv fn Builder.list_count(b: Builder) -> u64 {
+    let count: u64 = 0
+    for frame in b.frames { if frame is .List(_) { count += 1 } }
+    count
+}
+
+/// Indent from list items, counted from the innermost text block: blocks have their own coordinate
+/// system, so the indent outside of them is already part of their margin.
+priv fn Builder.indent(b: Builder) -> f64 {
+    let items: u64 = 0
+    let index = b.frames.len()
+    while index > 0 {
+        index -= 1
+        match b.frames[index] {
+            .Item => items += 1
+            .List(_) => {}
+            .Quote { .. } | .Cell(_) => break
+        }
+    }
+    b.scaled(LIST_INDENT) * items.to_f64()
+}
+
+/// Vertical space above the next block.
+priv fn Builder.gap(mut b: Builder) -> f64 {
+    let normal = b.scaled(SIZE_BODY * 0.75)
+    let small = b.scaled(SIZE_BODY * 0.25)
+    if b.gap_small_next {
+        b.gap_small_next = false
+        return small
+    }
+    if !b.block_first { return normal }
+    if b.frames.is_empty() { return 0.0 }
+    match b.frames[b.frames.len() - 1] {
+        .Quote { .. } | .Cell(_) => return 0.0
+        .List(_) => return normal
+        .Item => {}
+    }
+    let .Some(list) = b.list_current() else { return normal }
+    let first_of_outer_list = list.item_count == 1 && b.list_count() == 1
+    if list.tight && !first_of_outer_list { small } else { normal }
+}
+
+/// The text blocks that enclose the current paragraph, outermost first.
+priv fn Builder.blocks(b: Builder, extra: Option<Id>) -> Id needs { Cocoa } {
+    let result = new(Cocoa.ns_mutable_array())
+    for frame in b.frames {
+        match frame {
+            .Quote { block, .. } | .Cell(block) => Cocoa.add_object(result, block)
+            .List(_) | .Item => {}
+        }
+    }
+    if extra is .Some(block) { Cocoa.add_object(result, block) }
+    result
+}
+
+/// Ends the paragraph that began at `paragraph_start`, and applies its paragraph style.
+priv fn Builder.paragraph_finish(mut b: Builder, paragraph: Paragraph) needs { AppKit } {
+    let style = new(Cocoa.ns_mutable_paragraph_style())
+    Cocoa.set_paragraph_spacing_before(style, paragraph.before)
+    Cocoa.set_paragraph_spacing(style, paragraph.after)
+    Cocoa.set_first_line_head_indent(style, paragraph.indent_first)
+    Cocoa.set_head_indent(style, paragraph.indent_rest)
+    Cocoa.set_alignment(style, paragraph.alignment)
+    Cocoa.set_line_spacing(style, paragraph.line_spacing)
+    Cocoa.set_text_blocks(style, b.blocks(paragraph.block))
+    if paragraph.marker_tabs {
+        let marker_gap = b.scaled(8.0)
+        Cocoa.set_tab_stops(style, array([tab_stop(ALIGN_RIGHT, paragraph.indent_rest - marker_gap), tab_stop(ALIGN_LEFT, paragraph.indent_rest)]))
+    }
+    let attributes = b.attributes(paragraph.font ?? b.style_current())
+    b.append("\n", attributes)
+    let range = Range { location: b.paragraph_start, length: b.length() - b.paragraph_start }
+    Cocoa.add_attribute(b.out.text, constant(Constants.paragraph_style()), style, range)
+    b.block_first = false
+}
+
+priv fn tab_stop(alignment: i64, location: f64) -> Id needs { Cocoa } {
+    Cocoa.autorelease(Cocoa.init_tab(Cocoa.alloc(Cocoa.ns_text_tab()), alignment, location.max(1.0), Cocoa.dictionary(Cocoa.ns_dictionary())))
+}
+
+/// An empty paragraph of the given height, for gaps that paragraph spacing cannot express.
+priv fn Builder.spacer_add(mut b: Builder, height: f64) needs { AppKit } {
+    if height <= 0.0 { return }
+    b.paragraph_start = b.length()
+    let style = new(Cocoa.ns_mutable_paragraph_style())
+    Cocoa.set_minimum_line_height(style, height)
+    Cocoa.set_maximum_line_height(style, height)
+    Cocoa.set_text_blocks(style, b.blocks(.None))
+    let attributes = b.attributes(FontStyle { size: FONT_TINY })
+    Cocoa.set_object(attributes, style, constant(Constants.paragraph_style()))
+    b.append("\n", attributes)
+}
+
+// List markers.
+
+/// Starts a block of running text: a paragraph or a heading. A pending list marker goes on its first
+/// line. Returns whether there was one.
+priv fn Builder.text_block_begin(mut b: Builder) -> bool needs { AppKit } {
+    b.paragraph_start = b.length()
+    let .Some(task) = b.marker else { return false }
+    b.marker = .None
+    b.marker_append(task)
+    true
+}
+
+priv fn Builder.marker_append(mut b: Builder, task: markdown.Task) needs { AppKit } {
+    let .Some(list) = b.list_current() else { return }
+    let attributes = b.attributes(FontStyle {})
+    color_set(attributes, Cocoa.color_label_secondary(Cocoa.ns_color()))
+    b.append("\t", attributes)
+    if task != .None {
+        b.task_marker_append(task == .Checked, attributes)
+    } else if list.ordered {
+        b.append("${list.number}.", attributes)
+    } else {
+        let bullet = match (b.list_count() + 2) % 3 { 0 => "•", 1 => "◦", _ => "▪" }
+        b.append(bullet, attributes)
+    }
+    b.append("\t", attributes)
+}
+
+priv fn Builder.task_marker_append(b: Builder, checked: bool, attributes: Id) needs { AppKit } {
+    let .Some(image) = symbol(if checked { "checkmark.square.fill" } else { "square" }) else {
+        return b.append(if checked { "☑" } else { "☐" }, attributes)
+    }
+    let tint = if checked { Cocoa.color_accent(Cocoa.ns_color()) } else { Cocoa.color_label_tertiary(Cocoa.ns_color()) }
+    let configuration = Cocoa.hierarchical_configuration(Cocoa.ns_image_symbol_configuration(), tint)
+    let side = b.scaled(SIZE_BODY * 1.05)
+    let attachment = new(Cocoa.ns_text_attachment())
+    Cocoa.set_image(attachment, Cocoa.with_symbol_configuration(image, configuration) ?? image)
+    Cocoa.set_bounds(attachment, rect_new(0.0, -side * 0.2, side, side))
+    b.attachment_append(attachment, attributes)
+}
+
+/// Puts a pending list marker on a line of its own, for items that start with a block that cannot carry
+/// the marker, such as a code block.
+priv fn Builder.marker_flush(mut b: Builder) needs { AppKit } {
+    if !b.text_block_begin() { return }
+    let indent_rest = b.indent()
+    let before = b.gap()
+    b.paragraph_finish(Paragraph { before, indent_first: indent_rest - b.scaled(LIST_INDENT), indent_rest, marker_tabs: true })
+    b.gap_small_next = true
+}
+
+priv fn Builder.text_block_finish(mut b: Builder, before: f64, after: f64) needs { AppKit } {
+    let indent_rest = b.indent()
+    let marker_width = if b.text_marker { b.scaled(LIST_INDENT) } else { 0.0 }
+    b.paragraph_finish(Paragraph {
+        before
+        after
+        indent_first: indent_rest - marker_width
+        indent_rest
+        line_spacing: b.font_size(b.heading_level) * 0.28
+        marker_tabs: b.text_marker
+    })
+    b.text_marker = false
+}
+
+// Block events.
+
+priv fn Builder.event_apply(mut b: Builder, document: markdown.Document, event: markdown.Event) needs { AppKit } {
+    match event {
+        .BlockquoteStart(alert) => b.quote_begin(alert)
+        .BlockquoteEnd | .ListEnd => b.container_finish()
+        .ListStart(list) => {
+            b.marker_flush()
+            b.frames.push(.List(ListFrame { ordered: list.ordered, number: list.start, tight: list.tight }))
+        }
+        .ItemStart(task) => b.item_begin(task)
+        .ItemEnd => {
+            b.marker_flush()
+            b.container_finish()
+        }
+        .ParagraphStart => b.text_marker = b.text_block_begin()
+        .ParagraphEnd => {
+            let before = b.gap()
+            b.text_block_finish(before, 0.0)
+            b.paragraph_end = b.length()
+        }
+        .HeadingStart(level) => {
+            b.heading_level = level
+            b.text_marker = b.text_block_begin()
+        }
+        .HeadingEnd => b.heading_finish()
+        .CodeBlockStart(info) => b.code_begin(document.at(info))
+        .CodeLine(line) => b.code_line_add(document.at(line))
+        .CodeBlockEnd => b.code_finish()
+        .ThematicBreak => b.rule_add()
+        .TableStart(column_count) => b.table_begin(column_count.to_u64())
+        .TableEnd => b.table_finish()
+        .RowStart(header) => b.table.header = header
+        .RowEnd => {
+            b.table.header = false
+            b.table.row += 1
+            b.table.column = 0
+        }
+        .CellStart(align) => {
+            b.table.align = align
+            b.cell_begin()
+        }
+        .CellEnd => b.cell_finish()
+        .FootnoteStart(number) => b.footnote_begin(number)
+        .FootnoteEnd => b.footnote_finish()
+
+        .Text(span) => b.append_text(document.at(span))
+        .Code(span) => b.code_span_append(document.at(span))
+        .SoftBreak => b.append_text(" ")
+        // A line separator breaks the line and stays inside the paragraph.
+        .HardBreak => b.append_text("\u{2028}")
+        .FootnoteReference(number) => b.footnote_reference_add(number)
+        .EmphasisStart => b.italic_depth += 1
+        .EmphasisEnd => b.italic_depth -= 1
+        .StrongStart => b.bold_depth += 1
+        .StrongEnd => b.bold_depth -= 1
+        .StrikeStart => b.strike_depth += 1
+        .StrikeEnd => b.strike_depth -= 1
+        .LinkStart(destination) => b.link = .Some(string(document.at(destination)))
+        .LinkEnd => b.link = .None
+        .ImageStart(image) => b.image_begin(document.at(image.source), image)
+        .ImageEnd => if b.image_link {
+            b.image_link = false
+            b.link = .None
+        }
+    }
+}
+
+priv fn Builder.container_finish(mut b: Builder) {
+    let _ = b.frames.try_pop()
+    b.block_first = false
+}
+
+priv fn Builder.quote_begin(mut b: Builder, alert: markdown.Alert) needs { AppKit } {
+    b.marker_flush()
+    let block = new(Runtime.class(c"MiniMdViewQuoteBlock"))
+    block_fill_width(block)
+    block_edge_set(block, LAYER_MARGIN, EDGE_TOP, b.gap())
+    block_edge_set(block, LAYER_MARGIN, EDGE_LEFT, b.indent())
+    block_edge_set(block, LAYER_PADDING, EDGE_LEFT, b.scaled(16.0))
+    b.frames.push(.Quote { block, alert })
+    b.block_first = true
+    let class = Cocoa.ns_color()
+    let (color, title) = match alert {
+        .None => return
+        .Note => (Cocoa.color_blue(class), "Note")
+        .Tip => (Cocoa.color_green(class), "Tip")
+        .Important => (Cocoa.color_purple(class), "Important")
+        .Warning => (Cocoa.color_orange(class), "Warning")
+        .Caution => (Cocoa.color_red(class), "Caution")
+    }
+    Cocoa.set_background_color(block, color)
+    let attributes = b.attributes(FontStyle { bold: true })
+    color_set(attributes, color)
+    b.paragraph_start = b.length()
+    b.append(title, attributes)
+    let before = b.gap()
+    b.paragraph_finish(Paragraph { before, font: .Some(FontStyle { bold: true }) })
+    b.gap_small_next = true
+}
+
+priv fn Builder.item_begin(mut b: Builder, task: markdown.Task) {
+    let last = b.frames.len() - 1
+    if b.frames[last] is .List(list) {
+        let number = if list.item_count > 0 { list.number.saturating_add(1) } else { list.number }
+        b.frames[last] = .List(ListFrame { number, item_count: list.item_count + 1, ..list })
+    }
+    b.frames.push(.Item)
+    b.marker = .Some(task)
+    b.block_first = true
+}
+
+/// A footnote definition is shown as a one-item ordered list that starts at its number.
+priv fn Builder.footnote_begin(mut b: Builder, number: u32) needs { AppKit } {
+    b.marker_flush()
+    b.out.footnotes.push(FootnoteMark { number, location: b.length() })
+    b.frames.push(.List(ListFrame { ordered: true, number, tight: false }))
+    b.item_begin(.None)
+}
+
+/// Ends a footnote with a link back to its first reference, on its last paragraph.
+priv fn Builder.footnote_finish(mut b: Builder) needs { AppKit } {
+    let number = b.out.footnotes[b.out.footnotes.len() - 1].number
+    b.link = .Some(string("#fnref-$number"))
+    let attributes = b.attributes(FontStyle {})
+    b.link = .None
+    let back = " \u{21A9}\u{FE0E}"
+    let end = b.length()
+    if b.marker.is_none() && b.paragraph_end == end {
+        let paragraph_style = constant(Constants.paragraph_style())
+        if Cocoa.attribute(b.out.text, paragraph_style, end - 1, .None) is .Some(style) { Cocoa.set_object(attributes, style, paragraph_style) }
+        Cocoa.insert(b.out.text, attributed(string(back), attributes), end - 1)
+    } else {
+        b.text_marker = b.text_block_begin()
+        b.append(back, attributes)
+        let before = b.gap()
+        b.text_block_finish(before, 0.0)
+    }
+    b.container_finish()
+    b.container_finish()
+}
+
+priv fn Builder.heading_finish(mut b: Builder) needs { AppKit } {
+    b.heading_record()
+    let before = if b.block_first && b.frames.is_empty() { 0.0 } else if b.heading_level <= 2 { 1.5 } else { 1.1 }
+    b.text_block_finish(b.scaled(SIZE_BODY * before), b.scaled(SIZE_BODY * 0.2))
+    b.heading_level = 0
+}
+
+/// Stores the heading's plain text and position for the outline.
+priv fn Builder.heading_record(mut b: Builder) needs { Cocoa } {
+    if b.out.headings.len() == HEADINGS_MAX { return }
+    let range = Range { location: b.paragraph_start, length: b.length() - b.paragraph_start }
+    let text = text_of(Cocoa.substring(Cocoa.string(b.out.text), range))
+    b.out.headings.push(Heading { level: b.heading_level, title: heading_title(text), location: range.location })
+}
+
+/// The marker of a list item is not part of the title. A long title is cut at a character.
+priv fn heading_title(text: str) -> str {
+    let title = text.trim_view()
+    let start = title.len()
+    while start > 0 && title.byte(start - 1) != '\t' { start -= 1 }
+    let own: view str = title[start..]
+    text_cut(own, HEADING_TITLE_SIZE_MAX)
+}
+
+/// The start of a text, up to `size` bytes and whole characters.
+priv fn text_cut(text: view str, size: u64) -> str { text[..text.floor_char_boundary(size)].clone() }
+
+priv fn Builder.rule_add(mut b: Builder) needs { AppKit } {
+    b.marker_flush()
+    let block = new(Cocoa.ns_text_block())
+    block_fill_width(block)
+    block_edge_set(block, LAYER_MARGIN, EDGE_TOP, b.gap() + b.scaled(8.0))
+    block_edge_set(block, LAYER_MARGIN, EDGE_BOTTOM, b.scaled(4.0))
+    block_edge_set(block, LAYER_MARGIN, EDGE_LEFT, b.indent())
+    block_edge_set(block, LAYER_BORDER, EDGE_TOP, 1.0)
+    Cocoa.set_border_color(block, Cocoa.color_separator(Cocoa.ns_color()))
+    b.paragraph_start = b.length()
+    b.paragraph_finish(Paragraph { block: .Some(block), font: .Some(FontStyle { size: FONT_TINY }) })
+}
+
+/// Sets an absolute width on one edge of a text block layer.
+priv fn block_edge_set(block: Id, layer: i64, edge: u64, width: f64) needs { Cocoa } { Cocoa.set_block_width(block, width, VALUE_ABSOLUTE, layer, edge) }
+
+/// Makes a text block as wide as its container. Without a width, a block shrinks to nothing.
+priv fn block_fill_width(block: Id) needs { Cocoa } { Cocoa.set_block_value(block, 100.0, VALUE_PERCENTAGE, DIMENSION_WIDTH) }
+
+priv fn block_layer_set(block: Id, layer: i64, width: f64) needs { Cocoa } {
+    for edge in EDGE_LEFT..=EDGE_BOTTOM { block_edge_set(block, layer, edge, width) }
+}
+
+// Code blocks and diagrams.
+
+priv fn Builder.code_begin(mut b: Builder, info: [u8]) needs { AppKit } {
+    b.marker_flush()
+    b.code.clear()
+    b.code_overflow = false
+    let language = code_language(info)
+    if std.bytes.eq_ignore_ascii_case(language, 0, language.len(), "mermaid") {
+        b.code_mode = .Mermaid
+        return
+    }
+    b.code_block_open()
+    if highlight.grammar_find(language) is .Some(grammar) { b.code_mode = .Highlight(grammar) }
+}
+
+/// The first word of a fence info string.
+priv fn code_language(info: [u8]) -> [u8] {
+    let start: u64 = 0
+    while start < info.len() && is_info_separator(info[start]) { start += 1 }
+    let end = start
+    while end < info.len() && !is_info_separator(info[end]) { end += 1 }
+    info[start..end]
+}
+
+priv fn is_info_separator(byte: u8) -> bool { byte == ' ' || byte == '\t' || byte == '{' }
+
+priv fn Builder.code_block_open(mut b: Builder) needs { AppKit } {
+    let block = new(Runtime.class(c"MiniMdViewCodeBlock"))
+    block_fill_width(block)
+    block_edge_set(block, LAYER_MARGIN, EDGE_TOP, b.gap())
+    block_edge_set(block, LAYER_MARGIN, EDGE_LEFT, b.indent())
+    block_layer_set(block, LAYER_PADDING, b.scaled(10.0))
+    block_edge_set(block, LAYER_PADDING, EDGE_LEFT, b.scaled(14.0))
+    block_edge_set(block, LAYER_PADDING, EDGE_RIGHT, b.scaled(14.0))
+    b.code_block = .Some(block)
+    b.code_mode = .Plain
+    b.code_line_count = 0
+}
+
+priv fn Builder.code_line_add(mut b: Builder, line: [u8]) needs { AppKit } {
+    let size_max = match b.code_mode {
+        .None | .Plain => return b.code_line_append(line, false)
+        .Highlight(_) => highlight.SOURCE_SIZE_MAX
+        .Mermaid => DIAGRAM_SOURCE_SIZE_MAX
+    }
+    if line.len() + 1 <= size_max - b.code.len() {
+        b.code.push_bytes(line)
+        b.code.push('\n')
+    } else if b.code_mode is .Mermaid {
+        b.code_overflow = true
+    } else {
+        // A block too large to highlight is shown plain.
+        b.code_mode = .Plain
+        b.code_lines_append([])
+        b.code_line_append(line, false)
+    }
+}
+
+priv fn Builder.code_line_append(mut b: Builder, line: [u8], caption: bool) needs { AppKit } {
+    let style = FontStyle { mono: !caption, size: FONT_CODE_BLOCK }
+    let attributes = b.attributes(style)
+    if caption { color_set(attributes, Cocoa.color_label_secondary(Cocoa.ns_color())) }
+    b.paragraph_start = b.length()
+    b.append(line, attributes)
+    b.paragraph_finish(Paragraph { block: b.code_block, line_spacing: b.scaled(2.5), font: .Some(style) })
+    b.code_line_count += 1
+}
+
+priv fn Builder.code_finish(mut b: Builder) needs { AppKit } {
+    match b.code_mode {
+        .None => {}
+        .Plain => if b.code_line_count == 0 { b.code_line_append([], false) }
+        .Highlight(grammar) => {
+            let language = grammar.clone()
+            b.highlight_finish(language)
+        }
+        .Mermaid => b.mermaid_finish()
+    }
+    b.code_block = .None
+    b.code_mode = .None
+    b.block_first = false
+}
+
+priv fn Builder.highlight_finish(mut b: Builder, grammar: str) needs { AppKit } {
+    let deadline = b.highlight_deadline ?? highlight.document_deadline()
+    b.highlight_deadline = .Some(deadline)
+    let spans = std.hot.with_box_mut(b.options.highlighter) { mut highlighter: highlight.Highlighter => highlighter.highlight(grammar, b.code, deadline) }
+    b.code_lines_append(spans ?? [])
+    if b.code_line_count == 0 { b.code_line_append([], false) }
+}
+
+/// Appends the lines of the collected source, and colors them with the spans.
+priv fn Builder.code_lines_append(mut b: Builder, spans: [highlight.Span]) needs { AppKit } {
+    let code = std.mem.take(mut b.code)
+    let line_start: u64 = 0
+    let span_index: u64 = 0
+    while line_start < code.len() {
+        let line_end = std.bytes.find_byte(code, line_start, code.len(), '\n')
+        b.code_line_append(code[line_start..line_end], false)
+        span_index = b.code_line_color(code[line_start..line_end], line_start, spans, span_index)
+        line_start = line_end + 1
+    }
+}
+
+/// Colors the code line just appended with the spans that touch it, from `span_first` on. Returns the
+/// first span that continues on the next lines.
+priv fn Builder.code_line_color(b: Builder, line: [u8], line_start: u64, spans: [highlight.Span], span_first: u64) -> u64 needs { AppKit } {
+    let line_end = line_start + line.len()
+    let span_index = span_first
+    let byte: u64 = 0
+    let unit: u64 = 0
+    while span_index < spans.len() && spans[span_index].start < line_end {
+        let span = spans[span_index]
+        let start = std.num.max(span.start, line_start) - line_start
+        let end = std.num.min(span.end, line_end) - line_start
+        if start < end {
+            unit += utf16_length(line[byte..start])
+            let length = utf16_length(line[start..end])
+            if highlight_color(span.kind) is .Some(color) {
+                Cocoa.add_attribute(b.out.text, constant(Constants.foreground()), color, Range { location: b.paragraph_start + unit, length })
+            }
+            unit += length
+            byte = end
+        }
+        if span.end > line_end { break }
+        span_index += 1
+    }
+    span_index
+}
+
+/// The number of UTF-16 code units in UTF-8 text. Text views count in UTF-16 units, and spans count in
+/// bytes. Every byte that starts a code point is one unit, and code points of four bytes are two.
+priv fn utf16_length(bytes: [u8]) -> u64 {
+    let result: u64 = 0
+    for byte in bytes {
+        if byte & 0xC0 != 0x80 { result += 1 }
+        if byte >= 0xF0 { result += 1 }
+    }
+    result
+}
+
+/// `.None` for kinds shown in the color of the text around the block.
+priv fn highlight_color(kind: highlight.Kind) -> Option<Id> needs { Cocoa } {
+    let class = Cocoa.ns_color()
+    match kind {
+        .Keyword | .Tag => .Some(Cocoa.color_pink(class))
+        .String => .Some(Cocoa.color_red(class))
+        .Comment => .Some(Cocoa.color_label_secondary(class))
+        .Number | .Constant => .Some(Cocoa.color_orange(class))
+        .Type => .Some(Cocoa.color_teal(class))
+        .Function => .Some(Cocoa.color_blue(class))
+        .Property | .Attribute => .Some(Cocoa.color_indigo(class))
+        .Variable | .Operator | .Punctuation => .None
+    }
+}
+
+/// Lays out the collected diagram source. On failure the source is shown as a code block, with a caption
+/// that says why.
+priv fn Builder.mermaid_finish(mut b: Builder) needs { AppKit } {
+    let source = std.text.from_utf8_lossy(b.code)
+    let failure = try {
+        if b.code_overflow || b.diagram_count == DIAGRAMS_MAX { fail scene.Error.Overflow }
+        let drawn = diagram_lay_out(source)?
+        return b.diagram_append(drawn)
+    } catch {
+        scene.Error.Overflow => "Diagram not shown: it exceeds the viewer's limits."
+        scene.Error.Syntax => "Diagram not shown: the source has an error or uses unsupported syntax."
+    }
+    b.code_block_open()
+    b.code_line_append(failure, true)
+    // Blank lines at the end are left out.
+    let end = b.code.len()
+    while end > 0 && b.code[end - 1] == '\n' { end -= 1 }
+    b.code.truncate(end)
+    b.code.push('\n')
+    b.code_lines_append([])
+}
+
+priv fn diagram_lay_out(source: str) -> scene.Scene needs { AppKit } fails { scene.Error } {
+    let drawn = provide { CanvasMeasurer(DiagramFonts.new()) } { mermaid.render(source)? }
+    let fits = drawn.size.width >= 1.0 && drawn.size.width < DIAGRAM_SIDE_MAX && drawn.size.height >= 1.0 && drawn.size.height < DIAGRAM_SIDE_MAX
+    if !fits { fail .Overflow }
+    drawn
+}
+
+priv fn Builder.diagram_append(mut b: Builder, move drawn: scene.Scene) needs { AppKit } {
+    b.diagram_count += 1
+    b.paragraph_start = b.length()
+    Cocoa.append(b.out.text, diagram_string(Diagram { drawn, zoom: b.options.zoom }))
+    let indent = b.indent()
+    let before = b.gap() + b.scaled(4.0)
+    b.paragraph_finish(Paragraph { before, indent_first: indent, indent_rest: indent, alignment: ALIGN_CENTER })
+}
+
+// Tables.
+
+priv fn Builder.table_begin(mut b: Builder, column_count: u64) needs { AppKit } {
+    b.marker_flush()
+    let height = b.gap()
+    b.spacer_add(height)
+    let table = new(Cocoa.ns_text_table())
+    Cocoa.set_number_of_columns(table, column_count.to_i64())
+    Cocoa.set_collapses_borders(table, true)
+    b.table = Table { table: .Some(table), widths: Vec.filled(column_count, 0.0), word_widths: Vec.filled(column_count, 0.0), start: b.length() }
+}
+
+priv fn Builder.cell_begin(mut b: Builder) needs { AppKit } {
+    let .Some(table) = b.table.table else { return }
+    let block = Cocoa.autorelease(Cocoa.init_table_block(Cocoa.alloc(Cocoa.ns_text_table_block()), table, b.table.row, 1, b.table.column.to_i64(), 1))
+    block_layer_set(block, LAYER_BORDER, 0.5)
+    block_layer_set(block, LAYER_PADDING, b.scaled(6.0))
+    block_edge_set(block, LAYER_PADDING, EDGE_LEFT, b.scaled(TABLE_CELL_PADDING))
+    block_edge_set(block, LAYER_PADDING, EDGE_RIGHT, b.scaled(TABLE_CELL_PADDING))
+    Cocoa.set_border_color(block, Cocoa.color_separator(Cocoa.ns_color()))
+    if b.table.header { Cocoa.set_background_color(block, color_label_faint(0.055)) }
+    b.table.cells.push(block)
+    b.frames.push(.Cell(block))
+    b.paragraph_start = b.length()
+}
+
+priv fn Builder.cell_finish(mut b: Builder) needs { AppKit } {
+    let range = Range { location: b.paragraph_start, length: b.length() - b.paragraph_start }
+    let column = b.table.column
+    if range.length > 0 {
+        let text = Cocoa.attributed_substring(b.out.text, range)
+        b.table.widths[column] = b.table.widths[column].max(Cocoa.size(text).width)
+        b.table.word_widths[column] = b.table.word_widths[column].max(word_width_max(text))
+    }
+    let alignment = match b.table.align { .Default => ALIGN_NATURAL, .Left => ALIGN_LEFT, .Center => ALIGN_CENTER, .Right => ALIGN_RIGHT }
+    b.paragraph_finish(Paragraph { alignment, line_spacing: b.scaled(SIZE_BODY * 0.2) })
+    let _ = b.frames.try_pop()
+    b.table.column += 1
+}
+
+/// The width of the widest word in the text, which a column cannot be narrower than without breaking the
+/// word. Only words with at least half the characters of the longest one are measured.
+priv fn word_width_max(text: Id) -> f64 needs { Cocoa } {
+    let words = words_of(Cocoa.string(text))
+    let longest: u64 = 0
+    for word in words { longest = std.num.max(longest, word.length) }
+    let widest = 0.0
+    for word in words {
+        if word.length > 0 && word.length * 2 >= longest { widest = widest.max(Cocoa.size(Cocoa.attributed_substring(text, word)).width) }
+    }
+    widest
+}
+
+/// The ranges that TextKit does not break: it breaks lines at spaces, and after a hyphen or a slash.
+priv fn words_of(text: Id) -> Vec<Range> needs { Cocoa } {
+    let words: Vec<Range> = []
+    let length = Cocoa.length(text)
+    let start: u64 = 0
+    for index in 0..length {
+        let character = Cocoa.character_at(text, index)
+        let space = character == ' ' || character == '\t' || character == 0x2028
+        if !space && character != '-' && character != '/' { continue }
+        let end = if space { index } else { index + 1 }
+        words.push(Range { location: start, length: end - start })
+        start = index + 1
+    }
+    words.push(Range { location: start, length: length - start })
+    words
+}
+
+/// Sizes the columns like a web browser does. A small table keeps its natural width. A larger one fills
+/// the text column: each column gets a reasonable width first, and the rest goes to the columns with more
+/// text. A table whose reasonable widths do not fit scrolls sideways.
+priv fn Builder.table_finish(mut b: Builder) needs { AppKit } {
+    let chrome = b.scaled(2.0 * TABLE_CELL_PADDING) + 1.0
+    // The text column, less the line fragment padding on both sides.
+    let available = b.scaled(COLUMN_WIDTH) - b.indent() - 10.0
+    let table = std.mem.replace(mut b.table, Table {})
+    let natural: Vec<f64> = []
+    let reasonable: Vec<f64> = []
+    let natural_total = 0.0
+    let reasonable_total = 0.0
+    for column in 0..table.widths.len() {
+        let width = table.widths[column].ceil()
+        let width_reasonable = table.word_widths[column].ceil().max(width.min(b.scaled(SIZE_BODY * COLUMN_WIDTH_REASONABLE)))
+        natural.push(width)
+        reasonable.push(width_reasonable)
+        natural_total += width + chrome
+        reasonable_total += width_reasonable + chrome
+    }
+    let keeps_natural = natural_total <= b.scaled(420.0)
+    let scrolls = !keeps_natural && reasonable_total > available
+    let fills = !keeps_natural && !scrolls
+    let widths = if keeps_natural { natural } else if scrolls { reasonable } else {
+        columns_fill(natural, reasonable, available, chrome)
+    }
+    let total = 0.0
+    for width in widths { total += width + chrome }
+    for index in 0..table.cells.len() {
+        let width = widths[index % widths.len()] + chrome
+        if fills {
+            Cocoa.set_block_value(table.cells[index], width / total * 100.0, VALUE_PERCENTAGE, DIMENSION_WIDTH)
+        } else {
+            Cocoa.set_block_value(table.cells[index], width, VALUE_ABSOLUTE, DIMENSION_WIDTH)
+        }
+    }
+    if scrolls { b.table_scroll_wrap(table.start, total.ceil()) }
+    b.block_first = false
+}
+
+/// Grows the columns from their reasonable widths towards their natural widths, then shares what is left
+/// in proportion to the natural widths.
+priv fn columns_fill(natural: [f64], reasonable: [f64], available: f64, chrome: f64) -> Vec<f64> {
+    let natural_total = 0.0
+    let reasonable_total = 0.0
+    for column in 0..natural.len() {
+        natural_total += natural[column] + chrome
+        reasonable_total += reasonable[column] + chrome
+    }
+    let extra = (available - reasonable_total).max(0.0)
+    let wanted = natural_total - reasonable_total
+    let widths: Vec<f64> = []
+    for column in 0..natural.len() {
+        widths.push(if wanted > extra {
+            reasonable[column] + extra * (natural[column] - reasonable[column]) / wanted
+        } else {
+            natural[column] + (extra - wanted) * (natural[column] + chrome) / natural_total
+        })
+    }
+    widths
+}
+
+/// Moves the table out of the text into a text view of its own that scrolls sideways, and puts a
+/// placeholder in its place. Find, selection and printing in the document do not reach into such a
+/// table.
+priv fn Builder.table_scroll_wrap(mut b: Builder, table_start: u64, width: f64) needs { AppKit } {
+    let paragraph_style = constant(Constants.paragraph_style())
+    let range = Range { location: table_start, length: b.length() - table_start }
+    let table_text = Cocoa.autorelease(Cocoa.mutable_copy(Cocoa.attributed_substring(b.out.text, range)))
+    // The table view does not show the quotes around the table.
+    let index: u64 = 0
+    while index < range.length {
+        let run = Range {}
+        let .Some(style) = Cocoa.attribute_run(table_text, paragraph_style, index, mut run) else { break }
+        let cell_style = Cocoa.autorelease(Cocoa.mutable_copy(style))
+        if Cocoa.last_object(Cocoa.text_blocks(style)) is .Some(cell) { Cocoa.set_text_blocks(cell_style, array([cell])) }
+        Cocoa.add_attribute(table_text, paragraph_style, cell_style, run)
+        index = run.location + run.length
+    }
+    for mark in mut b.out.footnote_references { mark.location = std.num.min(mark.location, range.location) }
+    Cocoa.delete_characters(b.out.text, range)
+
+    let view = table_view_new(table_text, width)
+    let height = Cocoa.frame(view).size.height
+    let image = Cocoa.autorelease(Cocoa.init_size(Cocoa.alloc(Cocoa.ns_image()), Size { width: 1.0, height }))
+    let attachment = new(Cocoa.ns_text_attachment())
+    Cocoa.set_image(attachment, image)
+    Cocoa.set_bounds(attachment, rect_new(0.0, 0.0, 1.0, height))
+    let style = new(Cocoa.ns_mutable_paragraph_style())
+    Cocoa.set_minimum_line_height(style, height)
+    Cocoa.set_maximum_line_height(style, height)
+    Cocoa.set_first_line_head_indent(style, b.indent())
+    Cocoa.set_head_indent(style, b.indent())
+    Cocoa.set_text_blocks(style, b.blocks(.None))
+    let attributes = b.attributes(FontStyle { size: FONT_TINY })
+    Cocoa.set_object(attributes, style, paragraph_style)
+    Cocoa.set_object(attributes, view, table_view_key())
+    b.attachment_append(attachment, attributes)
+    b.append("\n", attributes)
+}
+
+// Inline events.
+
+priv fn Builder.code_span_append(mut b: Builder, bytes: [u8]) needs { AppKit } {
+    if bytes.len() == 0 { return }
+    let attributes = b.attributes(FontStyle { mono: true, ..b.style_current() })
+    Cocoa.set_object(attributes, color_label_faint(0.07), code_span_key())
+    // Kerning after the character before the span and after the last character of the span makes room for
+    // the padding, so the background does not cover the text around it.
+    let kern_key = constant(Constants.kern())
+    let kern = Cocoa.number_double(Cocoa.ns_number(), CODE_SPAN_PADDING)
+    let length = b.length()
+    if length > 0 {
+        let previous = Cocoa.character_at(Cocoa.string(b.out.text), length - 1)
+        if previous != '\n' && previous != 0x2028 { Cocoa.add_attribute(b.out.text, kern_key, kern, Range { location: length - 1, length: 1 }) }
+    }
+    b.append(bytes, attributes)
+    Cocoa.add_attribute(b.out.text, kern_key, kern, Range { location: b.length() - 1, length: 1 })
+}
+
+/// Adds a raised footnote number that links to the footnote.
+priv fn Builder.footnote_reference_add(mut b: Builder, number: u32) needs { AppKit } {
+    if !b.out.footnote_references.any({ mark => mark.number == number }) { b.out.footnote_references.push(FootnoteMark { number, location: b.length() }) }
+    let link = b.link
+    b.link = .Some(string("#fn-$number"))
+    let attributes = b.attributes(FontStyle { size: FONT_NOTE, ..b.style_current() })
+    b.link = link
+    let offset = b.scaled(SIZE_BODY * 0.35).round().to_i64()
+    Cocoa.set_object(attributes, Cocoa.number_integer(Cocoa.ns_number(), offset), constant(Constants.baseline_offset()))
+    b.append("$number", attributes)
+}
+
+priv fn Builder.image_begin(mut b: Builder, source: [u8], image_event: markdown.Image) needs { AppKit } {
+    let .Some(image) = b.image_load(source) else {
+        // Show the alternative text instead, as a link to the image when it has no link yet.
+        if b.link.is_none() {
+            b.link = .Some(string(source))
+            b.image_link = true
+        }
+        return
+    }
+    let size = image_size(Cocoa.size(image), image_event.width.to_f64(), image_event.height.to_f64())
+    let scale = (b.scaled(COLUMN_WIDTH - 80.0) / size.width).min(1.0)
+    let attachment = new(Cocoa.ns_text_attachment())
+    Cocoa.set_image(attachment, image)
+    Cocoa.set_bounds(attachment, rect_new(0.0, 0.0, (size.width * scale).floor(), (size.height * scale).floor()))
+    let attributes = b.attributes(b.style_current())
+    b.attachment_append(attachment, attributes)
+    b.image_hidden_depth = 1
+}
+
+/// The size that the document gives an image. A dimension that it leaves out is zero, and keeps the
+/// aspect ratio.
+priv fn image_size(natural: Size, width: f64, height: f64) -> Size {
+    if width > 0.0 && height > 0.0 { return Size { width, height } }
+    if width > 0.0 { return Size { width, height: natural.height * width / natural.width } }
+    if height > 0.0 { return Size { width: natural.width * height / natural.height, height } }
+    natural
+}
+
+/// Loads an image from a local file, or takes a remote image that was fetched before.
+priv fn Builder.image_load(mut b: Builder, source: [u8]) -> Option<Id> needs { AppKit } {
+    if address.fetchable(source) {
+        match image_find(b.options.images, std.text.from_utf8_lossy(source)) {
+            .Image(image) => return .Some(image)
+            .Missing(missing) => {
+                b.out.images_missing.push(missing)
+                return .None
+            }
+        }
+    }
+    let .Some(bytes) = image_path(source) else { return .None }
+    let raw = string(bytes)
+    let path = Cocoa.removing_percent_encoding(raw) ?? raw
+    if !Cocoa.is_absolute_path(path) { path = Cocoa.appending_path_component(b.options.directory, path) }
+    let .Some(loaded) = Cocoa.init_contents_of_file(Cocoa.alloc(Cocoa.ns_image()), path) else { return .None }
+    let image = Cocoa.autorelease(loaded)
+    let size = Cocoa.size(image)
+    if size.width >= 1.0 && size.height >= 1.0 { .Some(image) } else { .None }
+}
+
+/// The path in a local image source, still percent-encoded, or `.None` for an address.
+priv fn image_path(source: [u8]) -> Option<[u8]> {
+    let start: u64 = 0
+    if source.starts_with("file://") {
+        start = 7
+    } else if std.bytes.find(source, 0, source.len(), "://") < source.len() {
+        return .None
+    }
+    let end = start
+    while end < source.len() && source[end] != '?' && source[end] != '#' { end += 1 }
+    if end == start { .None } else { .Some(source[start..end]) }
+}
+
+priv fn Builder.notice_add(mut b: Builder) needs { AppKit } {
+    b.paragraph_start = b.length()
+    let attributes = b.attributes(FontStyle { italic: true })
+    color_set(attributes, Cocoa.color_label_secondary(Cocoa.ns_color()))
+    b.append("The rest of this document is not shown: it exceeds the viewer's limits.", attributes)
+    b.paragraph_finish(Paragraph { before: b.scaled(SIZE_BODY) })
+}

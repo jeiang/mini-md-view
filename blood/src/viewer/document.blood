@@ -1,0 +1,675 @@
+/// Documents: the open files, each with its own window.
+///
+/// A document window is a split view. The sidebar lists the headings, and the content pane is one
+/// read-only text view. The window uses the standard toolbar and sidebar, which is all that the system
+/// needs to give it the current macOS design, such as Liquid Glass.
+namespace viewer
+
+priv const DOCUMENTS_MAX: u64 = 8
+priv const ZOOM_MIN: f64 = 0.6
+priv const ZOOM_MAX: f64 = 3.0
+priv const ZOOM_STEP: f64 = 1.1
+priv const INSET_MIN: f64 = 28.0
+priv const INSET_VERTICAL: f64 = 24.0
+/// Space between the top of the visible area and a heading that the outline scrolled to.
+priv const HEADING_MARGIN: f64 = 16.0
+
+/// The controller object, through which every callback reaches the state of the app.
+@derive(Copy, Eq)
+@repr(transparent) pub struct App { priv raw: u64 }
+
+/// The state of the app. It lies in a `std.hot` box that an instance variable of the controller names.
+pub struct AppState {
+    documents: Vec<Document> = []
+    /// The zoom of every window. It is saved in the user defaults.
+    zoom: f64 = 1.0
+    /// The command line or Finder named files to open, so the last session is not reopened.
+    files_requested: bool = false
+    /// AppKit closes the windows when the app quits. Those closes keep the documents in the set that the
+    /// next launch reopens.
+    terminating: bool = false
+    /// The `std.hot` box of the `highlight.Highlighter`.
+    highlighter: u64
+    /// By address.
+    images: Map<str, Source> = Map.new()
+    /// The `NSMutableData` received so far, by task identifier.
+    downloads: Map<u64, Id> = Map.new()
+    /// The `NSURLSession`, from the first approved image on.
+    session: Option<Id> = .None
+    questions: Vec<Question> = []
+}
+
+/// An open document: the AppKit objects of its window, which it retains, and the `std.hot` box of its
+/// state.
+@derive(Copy, Eq)
+pub struct Document {
+    app: App
+    window: Id
+    scroll_view: Id
+    text_view: Id
+    /// Owns the text system: the layout manager, the container, and through them the text.
+    text_storage: Id
+    outline_view: Id
+    state: u64
+}
+
+pub struct DocumentState {
+    /// The files that the window showed. The current entry is the file that it shows.
+    history: history.History
+    file: File
+    word_count: u32 = 0
+    headings: Vec<Heading> = []
+    footnotes: Vec<FootnoteMark> = []
+    footnote_references: Vec<FootnoteMark> = []
+    /// Smallest heading level in the document, which the outline shows without indentation.
+    heading_level_min: u8 = 1
+    /// The outline row that a click selected, and the scroll position that the click gave. The row stays
+    /// selected while that position stays, even when the heading cannot reach the top of the visible area.
+    heading_clicked: Option<(u64, f64)> = .None
+    /// The outline selection changes because of scrolling, not because of the user.
+    outline_selecting: bool = false
+    /// Watches the directory of the file.
+    stream: Option<EventStream> = .None
+    /// Why the last reload failed. The subtitle says it in place of the word count, until a load succeeds.
+    notice: Option<LoadError> = .None
+    /// The last render left out remote images, which were not fetched or not approved.
+    images_missing: bool = false
+}
+
+/// Why a file is not shown.
+@derive(Copy, Eq, Show)
+pub enum LoadError {
+    Unreadable
+    TooLarge
+    /// The file is not valid UTF-8.
+    NotText
+    /// `DOCUMENTS_MAX` documents are open.
+    TooMany
+}
+
+/// The words after "the".
+pub fn LoadError.reason(error: LoadError) -> str {
+    match error {
+        .Unreadable => "file does not exist or cannot be read"
+        .TooLarge => "file is larger than 4 MB"
+        .NotText => "file is not UTF-8 text"
+        .TooMany => "limit of $DOCUMENTS_MAX open documents is reached"
+    }
+}
+
+pub fn App.id(app: App) -> Id { Id { raw: app.raw } }
+
+/// Runs `f` on the state of the app. The claim on the box is exclusive, and AppKit calls back in the
+/// middle of many messages, so `f` sends none that can lead to a callback.
+pub fn App.with<R>(app: App, f: (mut AppState) -> R from { f }) -> R needs { Runtime } {
+    std.hot.with_box_mut<AppState, R>(payload_get(app.id()), f)
+}
+
+/// `App.with` for the state of a document.
+pub fn Document.with<R>(document: Document, f: (mut DocumentState) -> R from { f }) -> R {
+    std.hot.with_box_mut<DocumentState, R>(document.state, f)
+}
+
+/// Takes the state of a document out of its box, for changes that move values into it. The same rule holds
+/// until `put`.
+priv fn Document.take(document: Document) -> DocumentState { std.hot.box_take<DocumentState>(document.state) }
+priv fn Document.put(document: Document, move state: DocumentState) { std.hot.box_put<DocumentState>(document.state, state) }
+
+pub fn App.documents(app: App) -> Vec<Document> needs { Runtime } { app.with { mut state => state.documents.clone() } }
+
+/// The open document whose window it is.
+pub fn App.document_of(app: App, window: Option<Id>) -> Option<Document> needs { Runtime } {
+    app.documents().find { document => window == .Some(document.window) }
+}
+
+/// The document of the window that has the user's focus.
+pub fn App.document_current(app: App) -> Option<Document> needs { Runtime, Cocoa } {
+    let application = Cocoa.shared_application(Cocoa.ns_application())
+    let key = Cocoa.key_window(application)
+    app.document_of(if key.is_some() { key } else { Cocoa.main_window(application) })
+}
+
+pub fn Document.path(document: Document) -> str {
+    document.with { mut state => match state.history.current() { .Some(entry) => entry.path.clone(), .None => "" } }
+}
+
+// Files.
+
+pub struct File {
+    /// The text without a byte order mark. A zoom step renders it again.
+    bytes: Vec<u8>
+    modified: std.time.Timestamp
+}
+
+/// The modification time of the file, or of the file that a symbolic link leads to.
+priv fn file_modified(path: str) -> std.time.Timestamp needs { std.sys.Fs } fails { LoadError } {
+    let stat = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) ?? fail LoadError.Unreadable
+    if stat.len > markdown.SOURCE_SIZE_MAX { fail .TooLarge }
+    stat.modified
+}
+
+priv fn file_load(path: str) -> File needs { std.sys.Fs } fails { LoadError } {
+    let modified = file_modified(path)?
+    let read = std.sys.Fs.read_regular_bounded(path, markdown.SOURCE_SIZE_MAX) ?? fail LoadError.Unreadable
+    let bytes = read.into_vec()
+    if bytes.view_of().starts_with(b"\xEF\xBB\xBF") { bytes.drop_front(3) }
+    if !std.bytes.is_valid_utf8(bytes) { fail .NotText }
+    File { bytes, modified }
+}
+
+priv fn file_name(path: str) -> str { std.path.file_name(path) ?? "" }
+
+// Opening and closing.
+
+/// Opens the file in a new window, or brings its window to the front when it is already open.
+pub fn App.open(app: App, path: str) needs { AppKit, std.sys.Fs } fails { LoadError } {
+    let documents = app.documents()
+    if documents.find({ document => document.path() == path }) is .Some(open) { return Cocoa.make_key_and_order_front(open.window, .None) }
+    if documents.len() == DOCUMENTS_MAX { fail .TooMany }
+    let state = DocumentState { history: history.History.new(), file: file_load(path)? }
+    state.history.push(path.clone())
+    let document = window_new(app, std.hot.box_new(state))
+    app.with { mut app_state => app_state.documents.push(document) }
+    document.path_shown(.None)
+    document.inset_update()
+    Cocoa.make_key_and_order_front(document.window, .None)
+}
+
+/// Shows another file in the window and adds it to the history. Then scrolls to the heading that
+/// `fragment` names, if any. On error, the window is unchanged.
+pub fn Document.navigate(document: Document, path: str, fragment: str) needs { AppKit, std.sys.Fs } fails { LoadError } {
+    let file = file_load(path)?
+    let scroll = document.scroll_get()
+    let state = document.take()
+    state.history.scroll_set(scroll)
+    state.history.push(path.clone())
+    state.file_set(file)
+    document.put(state)
+    document.path_shown(.Some(-Cocoa.content_insets(document.scroll_view).top))
+    if !fragment.is_empty() { let _ = document.anchor_show(fragment) }
+}
+
+priv fn DocumentState.file_set(mut state: DocumentState, move file: File) {
+    state.file = file
+    state.notice = .None
+}
+
+priv fn Document.file_set(document: Document, move file: File) {
+    let state = document.take()
+    state.file_set(file)
+    document.put(state)
+}
+
+/// The path of the history entry one step in the direction, or `.None` when there is none.
+pub fn Document.history_peek(document: Document, direction: history.Direction) -> Option<str> {
+    document.with { mut state => match state.history.peek(direction) { .Some(entry) => Option<str>.Some(entry.path.clone()), .None => Option<str>.None } }
+}
+
+/// Goes one step back or forward in the history, to the scroll position that the entry had. On error, the
+/// window is unchanged.
+pub fn Document.history_go(document: Document, direction: history.Direction) needs { AppKit, std.sys.Fs } fails { LoadError } {
+    let .Some(path) = document.history_peek(direction) else { return }
+    let same_file = path == document.path()
+    if !same_file {
+        let file = file_load(path)?
+        document.file_set(file)
+    }
+    let scroll = document.scroll_get()
+    let target = document.with { mut state =>
+        state.history.scroll_set(scroll)
+        state.history.step(direction)
+        match state.history.current() { .Some(entry) => entry.scroll, .None => 0.0 }
+    }
+    if same_file { document.scroll_set(target) } else { document.path_shown(.Some(target)) }
+}
+
+/// Scrolls to the heading that a `#fragment` link names, and adds the new position to the history.
+pub fn Document.fragment_follow(document: Document, fragment: str) needs { AppKit } {
+    let scroll = document.scroll_get()
+    if !document.anchor_show(fragment) { return }
+    let path = document.path()
+    let state = document.take()
+    state.history.scroll_set(scroll)
+    state.history.push(path)
+    document.put(state)
+}
+
+/// Shows the file of the current history entry from the kept bytes, and makes the watcher, the recent
+/// documents and the stored set follow it.
+priv fn Document.path_shown(document: Document, scroll: Option<f64>) needs { AppKit } {
+    document.show(scroll)
+    document.watch_start()
+    // This adds the file to File > Open Recent.
+    let url = Cocoa.file_url(Cocoa.ns_url(), string(document.path()))
+    Cocoa.note_recent_document(Cocoa.shared_document_controller(Cocoa.ns_document_controller()), url)
+    document.app.paths_store()
+}
+
+/// Releases the document's objects. The controller calls this when the window closes.
+pub fn Document.close(document: Document) needs { AppKit } {
+    document.watch_stop()
+    let remaining = document.app.documents()
+    remaining.retain { other => other != document }
+    document.app.with { mut state => state.documents = remaining.clone() }
+    std.hot.box_drop<DocumentState>(document.state)
+    let center = Cocoa.default_center(Cocoa.ns_notification_center())
+    Cocoa.remove_observer(center, document.app.id(), constant(Constants.frame_changed()), document.scroll_view)
+    Cocoa.remove_observer(center, document.app.id(), constant(Constants.bounds_changed()), Cocoa.content_view(document.scroll_view))
+    Cocoa.set_delegate(document.window, .None)
+    Cocoa.set_delegate(document.outline_view, .None)
+    Cocoa.set_data_source(document.outline_view, .None)
+    Cocoa.set_delegate(document.text_view, .None)
+    Cocoa.release(document.outline_view)
+    Cocoa.release(document.text_view)
+    Cocoa.release(document.scroll_view)
+    Cocoa.release(document.text_storage)
+    let _ = Cocoa.autorelease(document.window)
+}
+
+// The user defaults.
+
+priv fn defaults() -> Id needs { Cocoa } { Cocoa.standard_user_defaults(Cocoa.ns_user_defaults()) }
+
+priv fn zoom_saved() -> f64 needs { Cocoa } {
+    let saved = Cocoa.double_for_key(defaults(), string("Zoom"))
+    if saved >= ZOOM_MIN && saved <= ZOOM_MAX { saved } else { 1.0 }
+}
+
+/// Saves the paths of the open documents, which the next launch opens again.
+pub fn App.paths_store(app: App) needs { Runtime, Cocoa } {
+    let paths = new(Cocoa.ns_mutable_array())
+    for document in app.documents() { Cocoa.add_object(paths, string(document.path())) }
+    Cocoa.set_object(defaults(), paths, string("OpenDocuments"))
+}
+
+/// Opens the documents that were open when the app quit. Files that cannot be opened any more are skipped
+/// without an alert.
+pub fn App.reopen(app: App) needs { AppKit, std.sys.Fs } {
+    let .Some(stored) = Cocoa.string_array_for_key(defaults(), string("OpenDocuments")) else { return }
+    let paths = [text_of(Cocoa.object_at(stored, index)) for index in 0..Cocoa.count(stored)]
+    for path in paths { let _ = try app.open(path) }
+    app.paths_store()
+}
+
+// Watching the file.
+
+@derive(Copy, Eq)
+@repr(transparent) pub struct EventStream { priv raw: u64 }
+
+/// `FSEventStreamContext`, with the app as the pointer that the callback gets.
+@derive(Copy)
+@repr(C) pub struct EventStreamContext { version: i64 = 0, info: App, retain: u64 = 0, release: u64 = 0, copy_description: u64 = 0 }
+
+pub extern service FileEvents {
+    fn create(allocator: Option<std.ffi.Ptr<u8>>, callback: std.ffi.CFn<fn(EventStream, App, u64, u64, u64, u64)>, context: EventStreamContext, paths: Id, since: u64, latency: f64, flags: u32) -> Option<EventStream> = "FSEventStreamCreate"
+    fn set_queue(stream: EventStream, queue: std.ffi.Ptr<u8>) = "FSEventStreamSetDispatchQueue"
+    fn start(stream: EventStream) -> bool = "FSEventStreamStart"
+    fn stop(stream: EventStream) = "FSEventStreamStop"
+    fn invalidate(stream: EventStream) = "FSEventStreamInvalidate"
+    fn release(stream: EventStream) = "FSEventStreamRelease"
+    @c_symbol("_dispatch_main_q") fn main_queue() -> std.ffi.Ptr<u8>
+    @c_symbol("mmv_files_changed") fn changed() -> std.ffi.CFn<fn(EventStream, App, u64, u64, u64, u64)>
+}
+
+/// Watches the directory of the file rather than the file itself: editors often save by writing a new file
+/// and renaming it over the old one, which a watch on the file would lose.
+priv fn Document.watch_start(document: Document) needs { AppKit } {
+    document.watch_stop()
+    let directory = Cocoa.deleting_last_path_component(Cocoa.resolving_symlinks(string(document.path())))
+    let since_now = std.u64.MAX
+    let latency_seconds = 0.15
+    let flag_file_events: u32 = 0x10
+    let context = EventStreamContext { info: document.app }
+    let .Some(stream) = FileEvents.create(.None, FileEvents.changed(), context, array([directory]), since_now, latency_seconds, flag_file_events) else { return }
+    FileEvents.set_queue(stream, FileEvents.main_queue())
+    if FileEvents.start(stream) { return document.with { mut state => state.stream = .Some(stream) } }
+    FileEvents.invalidate(stream)
+    FileEvents.release(stream)
+}
+
+priv fn Document.watch_stop(document: Document) needs { FileEvents } {
+    let .Some(stream) = document.with({ mut state => state.stream.take() }) else { return }
+    FileEvents.stop(stream)
+    FileEvents.invalidate(stream)
+    FileEvents.release(stream)
+}
+
+/// Reloads the document when its file changed on disk. When the new file cannot be shown, the old content
+/// stays and the subtitle gives the reason. A notice is checked again on every change in the directory, so
+/// that it goes away once an editor's save completes.
+@c_fn("mmv_files_changed")
+pub fn files_changed(stream: EventStream, app: App, _count: u64, _paths: u64, _flags: u64, _ids: u64) {
+    provide { Frameworks, std.Unsafe, std.sys.SystemFs } {
+        // A callback can be queued just before its stream stops, and then finds no document.
+        let .Some(document) = app.documents().find({ document => document.with({ mut state => state.stream }) == .Some(stream) }) else { return }
+        let (known, notice) = document.with { mut state => (state.file.modified, state.notice) }
+        let unchanged = try { file_modified(document.path())? == known } catch { _ => false }
+        if unchanged && notice.is_none() { return }
+        try { document.reload()? } catch {
+            error => {
+                document.with { mut state => state.notice = .Some(error) }
+                document.title_update()
+            }
+        }
+    }
+}
+
+// Showing.
+
+/// Reads the file again and shows it at the same scroll position. On error, the view is unchanged.
+pub fn Document.reload(document: Document) needs { AppKit, std.sys.Fs } fails { LoadError } {
+    let file = file_load(document.path())?
+    document.file_set(file)
+    document.rerender()
+}
+
+/// Renders the kept bytes again, for example after a zoom step, and keeps the scroll position.
+pub fn Document.rerender(document: Document) needs { AppKit } { document.show(.Some(document.scroll_get())) }
+
+/// Asks again about the remote images of the document that the user declined or that failed.
+pub fn Document.images_retry(document: Document) needs { AppKit } {
+    document.app.with { mut state => images_forget(mut state.images) }
+    document.rerender()
+}
+
+@derive(Copy)
+pub enum ZoomChange { In, Out, Reset }
+
+/// Changes the zoom of every window and saves it.
+pub fn App.zoom(app: App, change: ZoomChange) needs { AppKit } {
+    let old = app.with { mut state => state.zoom }
+    let zoom = match change { .In => (old * ZOOM_STEP).min(ZOOM_MAX), .Out => (old / ZOOM_STEP).max(ZOOM_MIN), .Reset => 1.0 }
+    if zoom == old { return }
+    app.with { mut state => state.zoom = zoom }
+    Cocoa.set_double(defaults(), zoom, string("Zoom"))
+    for document in app.documents() {
+        document.rerender()
+        document.inset_update()
+    }
+}
+
+/// Parses and renders the kept bytes and shows the result. Then scrolls to `scroll`, the vertical origin of
+/// the visible area, unless it is `.None`.
+priv fn Document.show(document: Document, scroll: Option<f64>) needs { AppKit } {
+    let path = document.path()
+    // The old text goes away first, so that it does not take memory beside the new one.
+    Cocoa.set_attributed_string(document.text_storage, new(Cocoa.ns_attributed_string()))
+    tables_remove(document.text_view)
+    let directory = Cocoa.deleting_last_path_component(string(path))
+    let options = document.app.with { mut state => Options { zoom: state.zoom, directory, images: state.images.clone(), highlighter: state.highlighter } }
+    let parsed = markdown.parse(document.with({ mut state => state.file.bytes.clone() }))
+    let rendered = render(parsed, options)
+    let level_min: u8 = 6
+    for heading in rendered.headings { level_min = std.num.min(level_min, heading.level) }
+    let Rendered { text, headings, footnotes, footnote_references, images_missing } = rendered
+    // The outline can ask for a row while the text view takes the new text.
+    let state = document.take()
+    document.put(DocumentState {
+        headings
+        footnotes
+        footnote_references
+        heading_level_min: level_min
+        heading_clicked: .None
+        word_count: parsed.word_count
+        images_missing: !images_missing.is_empty()
+        ..state
+    })
+    Cocoa.set_attributed_string(document.text_storage, text)
+    if !images_missing.is_empty() { document.app.images_request(file_name(path), images_missing) }
+    Cocoa.reload_data(document.outline_view)
+    document.title_update()
+    if scroll is .Some(y) { document.scroll_set(y) }
+    document.outline_follow()
+}
+
+priv fn Document.scroll_get(document: Document) -> f64 needs { Cocoa } { Cocoa.bounds(Cocoa.content_view(document.scroll_view)).origin.y }
+
+priv fn Document.scroll_set(document: Document, y: f64) needs { Cocoa } {
+    Cocoa.ensure_layout(Cocoa.layout_manager(document.text_view), Cocoa.text_container(document.text_view))
+    Cocoa.scroll_point(document.text_view, Point { x: 0.0, y })
+}
+
+priv fn Document.title_update(document: Document) needs { Cocoa } {
+    let path = document.path()
+    let (notice, word_count) = document.with { mut state => (state.notice, state.word_count) }
+    Cocoa.set_title(document.window, string(file_name(path)))
+    Cocoa.set_represented_url(document.window, Cocoa.file_url(Cocoa.ns_url(), string(path)))
+    Cocoa.set_subtitle(document.window, string(match notice { .Some(error) => "Not reloaded: the ${error.reason()}", .None => reading_time(word_count) }))
+}
+
+priv fn reading_time(word_count: u32) -> str {
+    let words_per_minute: u32 = 230
+    "$word_count words · ${std.num.max((word_count + words_per_minute / 2) / words_per_minute, 1)} min read"
+}
+
+/// Centers the text column in the pane. The pane can be wider than a readable line.
+pub fn Document.inset_update(document: Document) needs { Runtime, Cocoa } {
+    let width = Cocoa.content_size(document.scroll_view).width
+    let column = COLUMN_WIDTH * document.app.with { mut state => state.zoom }
+    let inset = Size { width: ((width - column) / 2.0).max(INSET_MIN).floor(), height: INSET_VERTICAL }
+    if Cocoa.text_container_inset(document.text_view) != inset { Cocoa.set_text_container_inset(document.text_view, inset) }
+}
+
+// Headings and the outline.
+
+/// Scrolls the line at a position in the text to the top of the visible area, just below the toolbar.
+priv fn Document.location_show(document: Document, location: u64) needs { Cocoa } {
+    let manager = Cocoa.layout_manager(document.text_view)
+    let glyphs = Cocoa.glyphs_of_characters(manager, Range { location, length: 1 }, .None)
+    let line = Cocoa.bounding_rect(manager, glyphs, Cocoa.text_container(document.text_view))
+    let y = line.origin.y + Cocoa.text_container_origin(document.text_view).y - Cocoa.content_insets(document.scroll_view).top - HEADING_MARGIN
+    Cocoa.scroll_point(document.text_view, Point { x: 0.0, y })
+}
+
+/// Scrolls to the heading of the outline row that the user selected, and keeps the row selected.
+pub fn Document.heading_click(document: Document, row: i64) needs { AppKit } {
+    if row < 0 { return }
+    let index = row.to_u64()
+    let found = document.with { mut state => state.headings.get_view(index).map({ move heading => heading.location }) }
+    let .Some(location) = found else { return }
+    document.location_show(location)
+    let scroll = document.scroll_get()
+    document.with { mut state => state.heading_clicked = .Some((index, scroll)) }
+    document.outline_select(.Some(index))
+}
+
+/// Selects the outline row of the heading that the top of the visible text belongs to. The work per call is
+/// small, because it runs for every scroll event.
+pub fn Document.outline_follow(document: Document) needs { AppKit } {
+    if document.with({ mut state => state.heading_clicked }) is .Some((row, scroll)) {
+        if document.scroll_get() == scroll { return document.outline_select(.Some(row)) }
+        document.with { mut state => state.heading_clicked = .None }
+    }
+    document.outline_select(document.heading_top())
+}
+
+/// The last heading at or above the top of the visible text, or `.None` when there is none.
+priv fn Document.heading_top(document: Document) -> Option<u64> needs { Cocoa } {
+    if document.with({ mut state => state.headings.is_empty() }) { return .None }
+    let manager = Cocoa.layout_manager(document.text_view)
+    // One point below where `location_show` puts a heading, so that the heading counts.
+    let top = document.scroll_get() + Cocoa.content_insets(document.scroll_view).top + HEADING_MARGIN + 1.0 - Cocoa.text_container_origin(document.text_view).y
+    let glyph = Cocoa.glyph_at(manager, Point { x: 0.0, y: top.max(0.0) }, Cocoa.text_container(document.text_view), .None)
+    let location = Cocoa.character_of_glyph(manager, glyph)
+    let count = document.with { mut state => headings_until(state.headings, location) }
+    if count == 0 { .None } else { .Some(count - 1) }
+}
+
+/// How many headings begin at or before the location.
+priv fn headings_until(headings: [Heading], location: u64) -> u64 {
+    let low: u64 = 0
+    let high = headings.len()
+    while low < high {
+        let middle = (low + high) / 2
+        if headings[middle].location <= location { low = middle + 1 } else { high = middle }
+    }
+    low
+}
+
+priv fn Document.outline_select(document: Document, row: Option<u64>) needs { Cocoa } {
+    let table = document.outline_view
+    let wanted = match row { .Some(index) => index.to_i64(), .None => -1 }
+    // While a render is in progress, the table still shows the old headings.
+    if Cocoa.selected_row(table) == wanted || wanted >= Cocoa.number_of_rows(table) { return }
+    document.with { mut state => state.outline_selecting = true }
+    if row is .Some(index) {
+        Cocoa.select_rows(table, Cocoa.index_set(Cocoa.ns_index_set(), index), false)
+        Cocoa.scroll_row_to_visible(table, wanted)
+    } else {
+        Cocoa.deselect_all(table, .None)
+    }
+    document.with { mut state => state.outline_selecting = false }
+}
+
+/// Scrolls to the heading or footnote that a `#fragment` link names. Returns whether one matched.
+priv fn Document.anchor_show(document: Document, fragment: str) -> bool needs { Cocoa } {
+    let .Some(location) = document.with({ mut state => state.anchor_find(fragment) }) else { return false }
+    document.location_show(location)
+    true
+}
+
+/// The position that a link fragment points to: a footnote as `fn-N`, its first reference as `fnref-N`, or
+/// the name of a heading.
+priv fn DocumentState.anchor_find(state: DocumentState, fragment: str) -> Option<u64> {
+    let footnote = if fragment.starts_with("fnref-") { mark_find(state.footnote_references, fragment, 6) } else if fragment.starts_with("fn-") { mark_find(state.footnotes, fragment, 3) } else { Option<u64>.None }
+    if footnote.is_some() { return footnote }
+    let wanted = std.text.ascii_lower_str(fragment)
+    for heading in state.headings {
+        if slug(heading.title) == wanted { return .Some(heading.location) }
+    }
+    .None
+}
+
+priv fn mark_find(marks: [FootnoteMark], fragment: str, digits_start: u64) -> Option<u64> {
+    let digits: view str = fragment[digits_start..]
+    let number = std.num.parse_u32(digits.to_owned()) ?? return .None
+    for mark in marks { if mark.number == number { return .Some(mark.location) } }
+    .None
+}
+
+/// The anchor name of a heading, as GitHub derives it: lowercase, spaces become hyphens, and other
+/// punctuation is dropped.
+priv fn slug(title: str) -> str {
+    let result: Vec<u8> = []
+    for byte in std.bytes.of_str(title) {
+        if std.text.is_ascii_alnum(byte) || byte == '-' || byte == '_' || byte >= 0x80 {
+            result.push(byte)
+        } else if byte == ' ' {
+            result.push('-')
+        }
+    }
+    std.text.ascii_lower_str(std.text.from_utf8_lossy(result))
+}
+
+// Window construction.
+
+priv fn window_new(app: App, state: u64) -> Document needs { AppKit } {
+    let controller = app.id()
+    // NSWindowStyleMask: titled, closable, miniaturizable, resizable, full size content view.
+    let style_mask: u64 = 1 | 2 | 4 | 8 | (1 << 15)
+    let backing_buffered: u64 = 2
+    let frame = rect_new(0.0, 0.0, 1080.0, 780.0)
+    let window = Cocoa.init_window(Cocoa.alloc(Cocoa.ns_window()), frame, style_mask, backing_buffered, false)
+    Cocoa.set_released_when_closed(window, false)
+    Cocoa.set_delegate(window, .Some(controller))
+    Cocoa.set_tabbing_identifier(window, string("MiniMdViewDocument"))
+    // The window passes drags to its delegate, which opens the dropped files.
+    Cocoa.register_for_dragged_types(window, array([constant(Constants.pasteboard_file_url())]))
+
+    let toolbar = Cocoa.autorelease(Cocoa.init_identifier(Cocoa.alloc(Cocoa.ns_toolbar()), string("MiniMdViewDocumentToolbar")))
+    let display_icon_only: u64 = 2
+    let style_unified: i64 = 3
+    Cocoa.set_delegate(toolbar, .Some(controller))
+    Cocoa.set_display_mode(toolbar, display_icon_only)
+    Cocoa.set_toolbar(window, toolbar)
+    Cocoa.set_toolbar_style(window, style_unified)
+
+    let split = new(Cocoa.ns_split_view_controller())
+    let (outline_view, sidebar) = sidebar_new(controller)
+    let sidebar_item = Cocoa.sidebar_item(Cocoa.ns_split_view_item(), view_controller(sidebar))
+    Cocoa.set_minimum_thickness(sidebar_item, 180.0)
+    Cocoa.set_maximum_thickness(sidebar_item, 360.0)
+    let (text_storage, text_view, scroll_view) = content_new(controller)
+    let content_item = Cocoa.split_item(Cocoa.ns_split_view_item(), view_controller(scroll_view))
+    Cocoa.add_split_view_item(split, sidebar_item)
+    Cocoa.add_split_view_item(split, content_item)
+    Cocoa.set_content_view_controller(window, split)
+    Cocoa.set_content_size(window, frame.size)
+    Cocoa.set_content_min_size(window, Size { width: 520.0, height: 320.0 })
+    Cocoa.center(window)
+    let _ = Cocoa.set_frame_autosave_name(window, string("MiniMdViewDocumentWindow"))
+
+    let center = Cocoa.default_center(Cocoa.ns_notification_center())
+    let clip_view = Cocoa.content_view(scroll_view)
+    Cocoa.add_observer(center, controller, Runtime.selector(c"viewFrameChanged:"), constant(Constants.frame_changed()), scroll_view)
+    Cocoa.set_posts_bounds_changes(clip_view, true)
+    Cocoa.add_observer(center, controller, Runtime.selector(c"viewBoundsChanged:"), constant(Constants.bounds_changed()), clip_view)
+    Document { app, window, scroll_view, text_view, text_storage, outline_view, state }
+}
+
+priv fn view_controller(view: Id) -> Id needs { Cocoa } {
+    let controller = new(Cocoa.ns_view_controller())
+    Cocoa.set_view(controller, view)
+    controller
+}
+
+/// The outline, and the scroll view around it.
+priv fn sidebar_new(controller: Id) -> (Id, Id) needs { Runtime, Cocoa } {
+    let table = Cocoa.init(Cocoa.alloc(Cocoa.ns_table_view()))
+    let column = Cocoa.autorelease(Cocoa.init_identifier(Cocoa.alloc(Cocoa.ns_table_column()), string("title")))
+    let style_source_list: i64 = 3
+    let focus_ring_none: u64 = 1
+    Cocoa.add_table_column(table, column)
+    Cocoa.set_header_view(table, .None)
+    Cocoa.set_table_style(table, style_source_list)
+    Cocoa.set_row_height(table, 26.0)
+    Cocoa.set_focus_ring_type(table, focus_ring_none)
+    Cocoa.set_data_source(table, .Some(controller))
+    Cocoa.set_delegate(table, .Some(controller))
+    Cocoa.set_target(table, controller)
+    Cocoa.set_action(table, Runtime.selector(c"outlineClicked:"))
+
+    let view = new(Cocoa.ns_scroll_view())
+    Cocoa.set_draws_background(view, false)
+    Cocoa.set_has_vertical_scroller(view, true)
+    Cocoa.set_autohides_scrollers(view, true)
+    Cocoa.set_document_view(view, table)
+    Cocoa.set_frame(view, rect_new(0.0, 0.0, 240.0, 600.0))
+    (table, view)
+}
+
+/// The text storage, the text view, and the scroll view around it.
+priv fn content_new(controller: Id) -> (Id, Id, Id) needs { AppKit } {
+    let frame = rect_new(0.0, 0.0, 840.0, 780.0)
+    let text_storage = Cocoa.init(Cocoa.alloc(Cocoa.ns_text_storage()))
+    let manager = layout_manager_new()
+    Cocoa.add_layout_manager(text_storage, manager)
+    let container = Cocoa.autorelease(Cocoa.init_size(Cocoa.alloc(Cocoa.ns_text_container()), Size { width: frame.size.width, height: DIMENSION_MAX }))
+    Cocoa.set_width_tracks_text_view(container, true)
+    Cocoa.add_text_container(manager, container)
+
+    let text_view = Cocoa.init_text_view(Cocoa.alloc(Cocoa.ns_text_view()), frame, container)
+    let autoresizing_width: u64 = 2
+    Cocoa.set_editable(text_view, false)
+    Cocoa.set_selectable(text_view, true)
+    Cocoa.set_vertically_resizable(text_view, true)
+    Cocoa.set_horizontally_resizable(text_view, false)
+    Cocoa.set_autoresizing_mask(text_view, autoresizing_width)
+    Cocoa.set_max_size(text_view, Size { width: DIMENSION_MAX, height: DIMENSION_MAX })
+    Cocoa.set_background_color(text_view, Cocoa.color_text_background(Cocoa.ns_color()))
+    Cocoa.set_uses_find_bar(text_view, true)
+    Cocoa.set_incremental_searching(text_view, true)
+    Cocoa.set_displays_link_tool_tips(text_view, true)
+    Cocoa.set_delegate(text_view, .Some(controller))
+    let link_attributes = new(Cocoa.ns_mutable_dictionary())
+    color_set(link_attributes, Cocoa.color_accent(Cocoa.ns_color()))
+    Cocoa.set_object(link_attributes, Cocoa.pointing_hand_cursor(Cocoa.ns_cursor()), constant(Constants.cursor()))
+    Cocoa.set_link_text_attributes(text_view, .Some(link_attributes))
+
+    let scroll_view = Cocoa.init_frame(Cocoa.alloc(Cocoa.ns_scroll_view()), frame)
+    Cocoa.set_has_vertical_scroller(scroll_view, true)
+    Cocoa.set_autohides_scrollers(scroll_view, true)
+    Cocoa.set_draws_background(scroll_view, false)
+    Cocoa.set_document_view(scroll_view, text_view)
+    (text_storage, text_view, scroll_view)
+}

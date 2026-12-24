@@ -1,0 +1,354 @@
+/// Diagram canvas: replays a `scene.Scene` with CoreGraphics, inside the text view.
+///
+/// A diagram is embedded in the text as an attachment whose cell draws the scene directly into the
+/// text view's context. There is no intermediate image: diagrams stay sharp at every scale, and they
+/// follow the appearance and the accent color, because semantic colors are resolved at draw time.
+namespace viewer
+
+/// What the cell of a diagram owns, in a `std.hot` box that goes away with the cell.
+priv struct Diagram {
+    drawn: scene.Scene
+    /// Points on screen per scene point, before the diagram is fitted to the text width.
+    zoom: f64
+}
+
+priv const DIAGRAM_FONT_SIZE: f64 = 13.0
+priv const DIAGRAM_FONT_SIZE_SMALL: f64 = 11.0
+priv const WEIGHT_REGULAR: f64 = 0.0
+priv const WEIGHT_SEMIBOLD: f64 = 0.3
+
+/// Text attributes for each scene font. Drawing sets the color in them before each use.
+@derive(Copy)
+priv struct DiagramFonts { regular: Id, bold: Id, small: Id }
+
+pub fn DiagramFonts.new() -> DiagramFonts needs { AppKit } {
+    DiagramFonts {
+        regular: diagram_font(DIAGRAM_FONT_SIZE, WEIGHT_REGULAR)
+        bold: diagram_font(DIAGRAM_FONT_SIZE, WEIGHT_SEMIBOLD)
+        small: diagram_font(DIAGRAM_FONT_SIZE_SMALL, WEIGHT_REGULAR)
+    }
+}
+
+priv fn diagram_font(size: f64, weight: f64) -> Id needs { AppKit } {
+    let attributes = new(Cocoa.ns_mutable_dictionary())
+    Cocoa.set_object(attributes, Cocoa.system_font(Cocoa.ns_font(), size, weight), constant(Constants.font()))
+    attributes
+}
+
+priv fn DiagramFonts.of(fonts: DiagramFonts, font: scene.Font) -> Id {
+    match font { .Regular => fonts.regular, .Bold => fonts.bold, .Small => fonts.small }
+}
+
+/// Measures diagram text with the fonts that the canvas draws.
+priv layer CanvasMeasurer(move fonts: DiagramFonts): scene.Measurer needs { Cocoa } {
+    fn measure(text: str, font: scene.Font) -> scene.Size {
+        let size = Cocoa.size_with_attributes(string(text), fonts.of(font))
+        let line_height = 3.0 + if font is .Small { DIAGRAM_FONT_SIZE_SMALL } else { DIAGRAM_FONT_SIZE }
+        scene.Size { width: size.width.ceil().to_f32(), height: size.height.max(line_height).ceil().to_f32() }
+    }
+}
+
+priv fn color_of(color: scene.Color) -> Id needs { Cocoa } {
+    let class = Cocoa.ns_color()
+    match color {
+        .None => Cocoa.color_clear(class)
+        .Text => Cocoa.color_label(class)
+        .TextMuted | .Line => Cocoa.color_label_secondary(class)
+        .NodeFill => Cocoa.with_alpha(Cocoa.color_accent(class), 0.12)
+        .NodeStroke | .Accent => Cocoa.color_accent(class)
+        .GroupFill => Cocoa.with_alpha(Cocoa.color_label(class), 0.04)
+        .GroupStroke => Cocoa.color_label_tertiary(class)
+        .NoteFill => Cocoa.with_alpha(Cocoa.color_yellow(class), 0.2)
+        .NoteStroke => Cocoa.with_alpha(Cocoa.color_yellow(class), 0.8)
+        .AccentFill => Cocoa.with_alpha(Cocoa.color_accent(class), 0.3)
+        .Series(index) => match index % scene.SERIES_COUNT {
+            0 => Cocoa.color_blue(class)
+            1 => Cocoa.color_green(class)
+            2 => Cocoa.color_orange(class)
+            3 => Cocoa.color_purple(class)
+            4 => Cocoa.color_pink(class)
+            5 => Cocoa.color_teal(class)
+            6 => Cocoa.color_yellow(class)
+            _ => Cocoa.color_brown(class)
+        }
+    }
+}
+
+@derive(Copy)
+priv struct Paint { fill: scene.Color = .None, stroke: scene.Color = .None, stroke_width: f32 = 1.0, dash: scene.Dash = .Solid }
+
+/// Fills and strokes the current path, then clears it.
+priv fn path_paint(context: Context, paint: Paint) needs { Cocoa, Quartz } {
+    let filled = paint.fill != .None
+    let stroked = paint.stroke != .None && paint.stroke_width > 0.0
+    if filled { Cocoa.set_fill(color_of(paint.fill)) }
+    if stroked {
+        Cocoa.set_stroke(color_of(paint.stroke))
+        Quartz.set_line_width(context, paint.stroke_width.to_f64())
+        let width = paint.stroke_width.to_f64().max(1.0)
+        match paint.dash {
+            .Solid => Quartz.set_line_dash(context, 0.0, [], 0)
+            .Dashed => Quartz.set_line_dash(context, 0.0, [5.0 * width, 4.0 * width], 2)
+            .Dotted => Quartz.set_line_dash(context, 0.0, [1.5 * width, 3.0 * width], 2)
+        }
+    }
+    let mode_fill: i32 = 0
+    let mode_stroke: i32 = 2
+    let mode_fill_stroke: i32 = 3
+    if filled || stroked {
+        Quartz.draw_path(context, if !stroked { mode_fill } else if filled { mode_fill_stroke } else { mode_stroke })
+    } else {
+        Quartz.begin_path(context)
+    }
+}
+
+priv fn rect_of(area: scene.Rect) -> Rect {
+    rect_new(area.x.to_f64(), area.y.to_f64(), area.width.to_f64().max(0.0), area.height.to_f64().max(0.0))
+}
+
+/// Draws the scene with its origin at the origin of the current coordinate system.
+priv fn scene_draw(context: Context, drawn: scene.Scene) needs { AppKit } {
+    let cap_round: i32 = 1
+    let join_round: i32 = 1
+    let fonts = DiagramFonts.new()
+    Quartz.set_line_cap(context, cap_round)
+    Quartz.set_line_join(context, join_round)
+    for command in drawn.commands {
+        match command {
+            .Rect { rect, radius, fill, stroke, stroke_width, dash } => {
+                path_add_rounded(context, rect_of(rect), radius.to_f64())
+                path_paint(context, Paint { fill, stroke, stroke_width, dash })
+            }
+            .Ellipse { rect, fill, stroke, stroke_width } => {
+                Quartz.ellipse(context, rect_of(rect))
+                path_paint(context, Paint { fill, stroke, stroke_width })
+            }
+            .Polygon { points, fill, stroke, stroke_width } => {
+                let corners = drawn.points_at(points)
+                if corners.len() < 2 { continue }
+                Quartz.move_to(context, corners[0].x.to_f64(), corners[0].y.to_f64())
+                for index in 1..corners.len() { Quartz.line_to(context, corners[index].x.to_f64(), corners[index].y.to_f64()) }
+                Quartz.close_path(context)
+                path_paint(context, Paint { fill, stroke, stroke_width })
+            }
+            .Line { points, stroke, stroke_width, dash, smooth, head_start, head_end } => {
+                let path = drawn.points_at(points)
+                if path.len() < 2 { continue }
+                let last = path.len() - 1
+                line_add(context, path, smooth, head_start, head_end, stroke_width)
+                path_paint(context, Paint { stroke, stroke_width, dash })
+                head_draw(context, head_start, path[0], path[1], stroke, stroke_width)
+                head_draw(context, head_end, path[last], path[last - 1], stroke, stroke_width)
+            }
+            .Wedge { center, radius, angle_start, angle_end, fill, stroke } => {
+                let (x, y) = (center.x.to_f64(), center.y.to_f64())
+                Quartz.move_to(context, x, y)
+                Quartz.arc(context, x, y, radius.to_f64(), angle_start.to_f64(), angle_end.to_f64(), 0)
+                Quartz.close_path(context)
+                path_paint(context, Paint { fill, stroke })
+            }
+            .Text { origin, anchor, font, color, text } => {
+                let attributes = fonts.of(font)
+                Cocoa.set_object(attributes, color_of(color), constant(Constants.foreground()))
+                let label = string(drawn.text_at(text))
+                let size = Cocoa.size_with_attributes(label, attributes)
+                let x = origin.x.to_f64() - match anchor { .Start => 0.0, .Middle => size.width / 2.0, .End => size.width }
+                Cocoa.draw_at(label, Point { x, y: origin.y.to_f64() - size.height / 2.0 }, attributes)
+            }
+        }
+    }
+}
+
+/// How far a line is cut back at an end, so that it does not poke through the head's tip.
+priv fn head_inset(head: scene.Head) -> f32 {
+    match head {
+        .None | .ArrowOpen | .Cross => 0.0
+        .Arrow => 6.0
+        .Circle | .CircleFilled => 8.0
+        .Diamond | .DiamondFilled => 14.0
+        .Triangle => 12.0
+    }
+}
+
+/// Moves a point toward another one by a distance, but not past it.
+priv fn point_toward(point: scene.Point, toward: scene.Point, distance: f32) -> scene.Point {
+    let delta_x = toward.x - point.x
+    let delta_y = toward.y - point.y
+    let length = (delta_x * delta_x + delta_y * delta_y).sqrt()
+    if length < 0.001 { return point }
+    let fraction = (distance / length).min(1.0)
+    scene.Point { x: point.x + delta_x * fraction, y: point.y + delta_y * fraction }
+}
+
+/// Heads grow with the line, so that the head of a thick line does not look undersized.
+priv fn head_scale(stroke_width: f32) -> f32 { (0.6 + 0.4 * stroke_width).max(1.0) }
+
+/// Adds the line to the current path. A smooth line is a Catmull-Rom spline through the points,
+/// converted to cubic Bezier segments.
+priv fn line_add(context: Context, points: [scene.Point], smooth: bool, head_start: scene.Head, head_end: scene.Head, stroke_width: f32) needs { Quartz } {
+    let last = points.len() - 1
+    let scale = head_scale(stroke_width)
+    let first_point = point_toward(points[0], points[1], head_inset(head_start) * scale)
+    let last_point = point_toward(points[last], points[last - 1], head_inset(head_end) * scale)
+    Quartz.move_to(context, first_point.x.to_f64(), first_point.y.to_f64())
+    for index in 1..points.len() {
+        let to = if index == last { last_point } else { points[index] }
+        if !smooth || points.len() == 2 {
+            Quartz.line_to(context, to.x.to_f64(), to.y.to_f64())
+            continue
+        }
+        let start = if index == 1 { first_point } else { points[index - 1] }
+        let before = if index >= 2 { points[index - 2] } else { start }
+        let after = if index < last { points[index + 1] } else { to }
+        Quartz.curve_to(
+            context
+            (start.x + (to.x - before.x) / 6.0).to_f64()
+            (start.y + (to.y - before.y) / 6.0).to_f64()
+            (to.x - (after.x - start.x) / 6.0).to_f64()
+            (to.y - (after.y - start.y) / 6.0).to_f64()
+            to.x.to_f64()
+            to.y.to_f64()
+        )
+    }
+}
+
+/// Where a line ends: its tip, and two directions with the length of the head's scale, so that shapes
+/// are given in unscaled points. `along` points from the tip back along the line, and `across` is
+/// perpendicular to it.
+@derive(Copy)
+priv struct Tip { at: Point, along: Point, across: Point }
+
+/// Draws a line ending at `tip`, for a line that arrives from `start`.
+priv fn head_draw(context: Context, head: scene.Head, tip: scene.Point, start: scene.Point, color: scene.Color, stroke_width: f32) needs { Cocoa, Quartz } {
+    let delta_x = tip.x.to_f64() - start.x.to_f64()
+    let delta_y = tip.y.to_f64() - start.y.to_f64()
+    let length = (delta_x * delta_x + delta_y * delta_y).sqrt()
+    if length < 0.001 { return }
+    let scale = head_scale(stroke_width).to_f64()
+    let along = Point { x: -delta_x / length * scale, y: -delta_y / length * scale }
+    let at = Tip { at: Point { x: tip.x.to_f64(), y: tip.y.to_f64() }, along, across: Point { x: -along.y, y: along.x } }
+    let hollow = Paint { stroke: color, stroke_width }
+    let solid = Paint { fill: color, stroke: color, stroke_width }
+    match head {
+        .None => {}
+        .Arrow => {
+            head_polygon(context, at, [(0.0, 0.0), (9.0, 4.0), (9.0, -4.0)], true)
+            path_paint(context, Paint { fill: color })
+        }
+        .ArrowOpen => {
+            head_polygon(context, at, [(9.0, 4.5), (0.0, 0.0), (9.0, -4.5)], false)
+            path_paint(context, hollow)
+        }
+        .Cross => {
+            head_polygon(context, at, [(2.0, 4.5), (11.0, -4.5)], false)
+            head_polygon(context, at, [(2.0, -4.5), (11.0, 4.5)], false)
+            path_paint(context, hollow)
+        }
+        .Circle | .CircleFilled => {
+            let radius = 4.0 * scale
+            let center = Point { x: at.at.x + along.x * 4.0, y: at.at.y + along.y * 4.0 }
+            Quartz.ellipse(context, rect_new(center.x - radius, center.y - radius, 2.0 * radius, 2.0 * radius))
+            path_paint(context, if head is .Circle { hollow } else { solid })
+        }
+        .Diamond | .DiamondFilled => {
+            head_polygon(context, at, [(0.0, 0.0), (7.0, 4.5), (14.0, 0.0), (7.0, -4.5)], true)
+            path_paint(context, if head is .Diamond { hollow } else { solid })
+        }
+        .Triangle => {
+            head_polygon(context, at, [(0.0, 0.0), (12.0, 6.5), (12.0, -6.5)], true)
+            path_paint(context, hollow)
+        }
+    }
+}
+
+/// Adds a shape to the current path. Each vertex is a distance back along the line and one across it.
+priv fn head_polygon(context: Context, tip: Tip, vertices: [(f64, f64)], closed: bool) needs { Quartz } {
+    for index in 0..vertices.len() {
+        let (back, side) = vertices[index]
+        let x = tip.at.x + tip.along.x * back + tip.across.x * side
+        let y = tip.at.y + tip.along.y * back + tip.across.y * side
+        if index == 0 { Quartz.move_to(context, x, y) } else { Quartz.line_to(context, x, y) }
+    }
+    if closed { Quartz.close_path(context) }
+}
+
+// The attachment cell. AppKit can ask it for its size in the middle of any layout, so it never waits
+// for the state of the app: a diagram has a box of its own.
+
+pub extern service CellCallbacks {
+    @c_symbol("mmv_cell_size") fn size() -> std.ffi.CFn<fn(Id, Selector) -> Size>
+    @c_symbol("mmv_cell_frame") fn frame() -> std.ffi.CFn<fn(Id, Selector, Option<Id>, move Rect, move Point, u64) -> Rect>
+    @c_symbol("mmv_cell_draw") fn draw() -> std.ffi.CFn<fn(Id, Selector, move Rect, Option<Id>)>
+    @c_symbol("mmv_cell_tracks_mouse") fn tracks_mouse() -> std.ffi.CFn<fn(Id, Selector) -> bool>
+    @c_symbol("mmv_cell_dealloc") fn dealloc() -> std.ffi.CFn<fn(Id, Selector)>
+}
+
+priv fn cell_class_define() needs { Runtime, Cocoa, CellCallbacks } {
+    class_define(c"MiniMdViewDiagramCell", Cocoa.ns_text_attachment_cell(), [
+        Method { name: c"cellSize", types: c"{CGSize=dd}@:", implementation: CellCallbacks.size().raw() }
+        Method {
+            name: c"cellFrameForTextContainer:proposedLineFragment:glyphPosition:characterIndex:"
+            types: c"{CGRect={CGPoint=dd}{CGSize=dd}}@:@{CGRect={CGPoint=dd}{CGSize=dd}}{CGPoint=dd}Q"
+            implementation: CellCallbacks.frame().raw()
+        }
+        Method { name: c"drawWithFrame:inView:", types: c"v@:{CGRect={CGPoint=dd}{CGSize=dd}}@", implementation: CellCallbacks.draw().raw() }
+        Method { name: c"wantsToTrackMouse", types: c"B@:", implementation: CellCallbacks.tracks_mouse().raw() }
+        Method { name: c"dealloc", types: c"v@:", implementation: CellCallbacks.dealloc().raw() }
+    ], true)
+}
+
+/// The size on screen before the diagram is fitted. A cell that AppKit copied can outlive the box, and
+/// then has none.
+priv fn cell_size_natural(cell: Id) -> Size needs { Runtime } {
+    let size = std.hot.try_with_box(payload_get(cell)) { diagram: Diagram =>
+        Size { width: diagram.drawn.size.width.to_f64() * diagram.zoom, height: diagram.drawn.size.height.to_f64() * diagram.zoom }
+    }
+    size ?? Size { width: 1.0, height: 1.0 }
+}
+
+@c_fn("mmv_cell_size")
+pub fn cell_size(cell: Id, _cmd: Selector) -> Size { provide { Runtime } { cell_size_natural(cell) } }
+
+/// Fits the diagram to the line: it shrinks when the text column is narrower than the diagram.
+@c_fn("mmv_cell_frame")
+pub fn cell_frame(cell: Id, _cmd: Selector, _container: Option<Id>, move line: Rect, move _position: Point, _character: u64) -> Rect {
+    let natural = provide { Runtime } { cell_size_natural(cell) }
+    let width = natural.width.min((line.size.width - 2.0).max(64.0))
+    rect_new(0.0, 0.0, width.floor(), (natural.height * (width / natural.width)).ceil())
+}
+
+@c_fn("mmv_cell_draw")
+pub fn cell_draw(cell: Id, _cmd: Selector, move frame: Rect, _view: Option<Id>) {
+    if frame.size.width < 1.0 { return }
+    provide { Frameworks, std.Unsafe } {
+        let .Some(context) = context_current() else { return }
+        let _ = std.hot.try_with_box(payload_get(cell)) { diagram: Diagram =>
+            let scale = frame.size.width / diagram.drawn.size.width.to_f64()
+            Quartz.save(context)
+            Quartz.translate(context, frame.origin.x, frame.origin.y)
+            Quartz.scale(context, scale, scale)
+            scene_draw(context, diagram.drawn)
+            Quartz.restore(context)
+        }
+    }
+}
+
+@c_fn("mmv_cell_tracks_mouse")
+pub fn cell_tracks_mouse(_cell: Id, _cmd: Selector) -> bool { false }
+
+@c_fn("mmv_cell_dealloc")
+pub fn cell_dealloc(cell: Id, _cmd: Selector) {
+    provide { Runtime, Cocoa } {
+        let _ = std.hot.try_box_drop<Diagram>(payload_get(cell))
+        Cocoa.super_dealloc(cell, Runtime.class(c"MiniMdViewDiagramCell"))
+    }
+}
+
+/// An autoreleased attributed string that holds the diagram as a text attachment.
+priv fn diagram_string(move diagram: Diagram) -> Id needs { Runtime, Cocoa } {
+    let cell = new(Runtime.class(c"MiniMdViewDiagramCell"))
+    payload_set(cell, std.hot.box_new(diagram))
+    let attachment = new(Cocoa.ns_text_attachment())
+    Cocoa.set_attachment_cell(attachment, cell)
+    Cocoa.attachment_string(Cocoa.ns_attributed_string(), attachment)
+}

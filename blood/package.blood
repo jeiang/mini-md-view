@@ -5,7 +5,7 @@ Package {
     src: "src"
     toolchain: "0.0.21"
     ffi: Ffi {
-        symbols: ["mmv_*", "ts_*", "regcomp", "regexec", "malloc", "free", "memcpy", "clock_gettime_nsec_np"]
-        macos: Link { libs: ["mini-md-view-tree-sitter"] }
+        symbols: ["*", "@indirect"]
+        macos: Link { frameworks: ["AppKit", "CoreGraphics", "CoreServices", "Foundation", "UniformTypeIdentifiers"], libs: ["mini-md-view-tree-sitter"] }
     }
 }

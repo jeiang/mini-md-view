@@ -1,0 +1,271 @@
+/// Remote images: the only part of the viewer that uses the network.
+///
+/// A document can name images by `https` address (see `address.blood` for which ones). Nothing is fetched
+/// from an address until the user approves it in a warning that lists every address in full. That holds
+/// for a redirect too: the viewer does not follow it, and asks about the new address instead. A decision
+/// lasts until the app quits, so a reload does not ask again.
+///
+/// Fetched images stay in memory, by address. The renderer only looks an image up: a document with missing
+/// images is rendered again when one arrives.
+namespace viewer
+
+/// Addresses that one warning lists. A document with more gets another warning for the rest.
+priv const SOURCES_MAX: u64 = 64
+/// Addresses with a decision. Past this, further remote images are not loaded.
+priv const DECISIONS_MAX: u64 = 512
+priv const REDIRECTS_MAX: u64 = 5
+priv const IMAGE_SIZE_MAX: u64 = 16_777_216
+/// A small file can declare a huge picture, which would take gigabytes to draw.
+priv const IMAGE_PIXELS_MAX: i64 = 67_108_864
+priv const REQUEST_TIMEOUT_SECONDS: f64 = 30.0
+priv const RESOURCE_TIMEOUT_SECONDS: f64 = 120.0
+/// Images often arrive close together: one render shows all that came in this time.
+priv const ARRIVAL_DELAY_SECONDS: f64 = 0.1
+
+/// What is known about an image address.
+pub enum Source {
+    Declined
+    Fetching
+    Failed
+    /// The `NSImage`, which stays for the life of the process.
+    Image(Id)
+    /// The address that it redirects to, which needs an approval of its own.
+    Redirect(str)
+}
+
+pub enum Lookup {
+    Image(Id)
+    /// The address that has no image: the source, or the end of its redirects.
+    Missing(str)
+}
+
+/// The images that a document waits for, until the user is asked about them.
+pub struct Question { name: str, sources: Vec<str> }
+
+/// The fetched image of a fetchable address, or the address that the user must approve first.
+priv fn image_find(images: Map<str, Source>, source: str) -> Lookup {
+    let current = source.clone()
+    for _ in 0..REDIRECTS_MAX {
+        let .Some(found) = images.get_view(current) else { break }
+        let target = match found {
+            .Image(image) => return .Image(image)
+            .Redirect(target) => target.clone()
+            .Declined | .Fetching | .Failed => break
+        }
+        current = target
+    }
+    .Missing(current)
+}
+
+/// The sources that have no decision, each once, up to the limits.
+priv fn images_undecided(images: Map<str, Source>, sources: Vec<str>) -> Vec<str> {
+    let room = std.num.min(SOURCES_MAX, DECISIONS_MAX - std.num.min(DECISIONS_MAX, images.len()))
+    let result: Vec<str> = []
+    for source in sources {
+        if result.len() == room { break }
+        if !images.contains(source) && !result.contains(source) { result.push(source.clone()) }
+    }
+    result
+}
+
+/// Forgets the addresses that the user declined and the ones that failed, so that the next request asks
+/// about them again.
+priv fn images_forget(mut images: Map<str, Source>) {
+    images.retain { _, source => source is .Fetching | .Image(_) | .Redirect(_) }
+}
+
+/// Asks the user about the missing images of a document, and fetches the ones that are approved. The
+/// warning is modal and a render can run inside a callback, so the question comes after the current event.
+pub fn App.images_request(app: App, name: str, sources: Vec<str>) needs { AppKit } {
+    let asks = app.with { mut state =>
+        let found = !images_undecided(state.images, sources).is_empty()
+        if found { state.questions.push(Question { name: name.clone(), sources: sources.clone() }) }
+        found
+    }
+    if asks { Cocoa.perform_later(app.id(), Runtime.selector(c"remoteAsk:"), .None, 0.0) }
+}
+
+@c_fn("mmv_remote_ask")
+pub fn remote_ask(app: App, _cmd: Selector, _argument: Option<Id>) {
+    provide { Frameworks, std.Unsafe } {
+        // An earlier warning can have decided these sources in the meantime.
+        let .Some(question) = app.with({ mut state => state.questions.try_remove(0) }) else { return }
+        let sources = app.with { mut state => images_undecided(state.images, question.sources) }
+        if sources.is_empty() { return }
+        let approved = warning_run(question.name, sources)
+        for source in sources {
+            if approved { app.image_fetch(source) } else { app.image_set(source, .Declined) }
+        }
+    }
+}
+
+priv fn App.image_set(app: App, address: str, source: Source) needs { Runtime } {
+    app.with { mut state => state.images.insert(address.clone(), source.clone()) }
+}
+
+/// Shows the warning with the list of addresses. Returns whether the user approved them. No key approves:
+/// Return does nothing and Escape declines, because the warning can come up while the user types in
+/// another window.
+priv fn warning_run(name: str, sources: Vec<str>) -> bool needs { Cocoa } {
+    let count = sources.len()
+    let images = if count == 1 { "image" } else { "images" }
+    let alert = new(Cocoa.ns_alert())
+    Cocoa.set_message_text(alert, string("“${text_cut(name, 256)}” refers to $count $images on the network."))
+    Cocoa.set_informative_text(alert, string("Loading an image tells its server that you opened this document. Nothing is loaded unless you approve these addresses."))
+    Cocoa.set_accessory_view(alert, sources_view(sources))
+    Cocoa.set_key_equivalent(Cocoa.add_button(alert, string("Load Images")), string(""))
+    Cocoa.set_key_equivalent(Cocoa.add_button(alert, string("Don’t Load")), string("\u{1b}"))
+    let response_first_button: i64 = 1000
+    Cocoa.run_modal(alert) == response_first_button
+}
+
+/// A scrolling list of the addresses, with an empty line between them. Long addresses wrap, and the
+/// scroller always shows, so that the user can see that there is more to read.
+priv fn sources_view(sources: Vec<str>) -> Id needs { Cocoa } {
+    // Room for two lines per address, because most addresses wrap once, and the empty line.
+    let lines = std.num.min(sources.len() * 3, 12)
+    let frame = rect_new(0.0, 0.0, 460.0, lines.to_f64() * 17.0 + 8.0)
+    let text_view = Cocoa.autorelease(Cocoa.init_frame(Cocoa.alloc(Cocoa.ns_text_view()), frame))
+    let autoresizing_width: u64 = 2
+    Cocoa.set_editable(text_view, false)
+    Cocoa.set_vertically_resizable(text_view, true)
+    Cocoa.set_horizontally_resizable(text_view, false)
+    Cocoa.set_autoresizing_mask(text_view, autoresizing_width)
+    Cocoa.set_max_size(text_view, Size { width: DIMENSION_MAX, height: DIMENSION_MAX })
+    Cocoa.set_font(text_view, Cocoa.monospaced_font(Cocoa.ns_font(), 11.0, WEIGHT_REGULAR))
+    Cocoa.set_text_container_inset(text_view, Size { width: 2.0, height: 4.0 })
+    Cocoa.set_string(text_view, string(std.text.join(sources, "\n\n")))
+
+    let view = Cocoa.autorelease(Cocoa.init_frame(Cocoa.alloc(Cocoa.ns_scroll_view()), frame))
+    let border_bezel: u64 = 2
+    let scroller_style_legacy: i64 = 0
+    Cocoa.set_border_type(view, border_bezel)
+    Cocoa.set_has_vertical_scroller(view, true)
+    Cocoa.set_scroller_style(view, scroller_style_legacy)
+    Cocoa.set_document_view(view, text_view)
+    view
+}
+
+priv fn App.image_fetch(app: App, source: str) needs { AppKit } {
+    if !address.fetchable(source) { return }
+    let text = string(source)
+    let .Some(url) = Cocoa.url_with_string(Cocoa.ns_url(), text) else { return app.image_set(source, .Failed) }
+    let task = Cocoa.data_task(app.session(), url)
+    Cocoa.set_task_description(task, text)
+    let data = Cocoa.init(Cocoa.alloc(Cocoa.ns_mutable_data()))
+    app.with { mut state =>
+        state.downloads.insert(Cocoa.task_identifier(task), data)
+        state.images.insert(source.clone(), .Fetching)
+    }
+    Cocoa.resume(task)
+}
+
+/// The session keeps nothing: no cache, no cookies and no credentials, on disk or in memory. Two images
+/// from one server cannot be linked through it. Its delegate, the controller, runs on the main thread.
+priv fn App.session(app: App) -> Id needs { AppKit } {
+    if app.with({ mut state => state.session }) is .Some(session) { return session }
+    let configuration = Cocoa.ephemeral_configuration(Cocoa.ns_url_session_configuration())
+    Cocoa.set_request_timeout(configuration, REQUEST_TIMEOUT_SECONDS)
+    Cocoa.set_resource_timeout(configuration, RESOURCE_TIMEOUT_SECONDS)
+    Cocoa.set_http_should_set_cookies(configuration, false)
+    Cocoa.set_http_cookie_storage(configuration, .None)
+    Cocoa.set_url_credential_storage(configuration, .None)
+    Cocoa.set_url_cache(configuration, .None)
+    let session = Cocoa.retain(Cocoa.session(Cocoa.ns_url_session(), configuration, app.id(), Cocoa.main_queue(Cocoa.ns_operation_queue())))
+    app.with { mut state => state.session = .Some(session) }
+    session
+}
+
+priv fn App.is_fetching(app: App, source: str) -> bool needs { Runtime } {
+    app.with { mut state => state.images.get_view(source) is .Some(.Fetching) }
+}
+
+@c_fn("mmv_remote_received")
+pub fn remote_received(app: App, _cmd: Selector, _session: Id, task: Id, data: Id) {
+    provide { Runtime, Cocoa } {
+        let identifier = Cocoa.task_identifier(task)
+        let .Some(received) = app.with({ mut state => state.downloads.lookup(identifier) }) else { return }
+        Cocoa.append_data(received, data)
+        // A canceled task completes with an error, which marks the image as failed.
+        if Cocoa.length(received) > IMAGE_SIZE_MAX { Cocoa.cancel(task) }
+    }
+}
+
+/// The start of an Objective-C block, which is how the session passes its completion handler.
+@derive(Copy)
+@repr(C) pub struct Block { isa: u64, flags: i32, reserved: i32, invoke: u64 }
+
+pub extern service BlockCall { @indirect fn call(function: u64, block: std.ffi.Ptr<Block>, argument: Option<Id>) }
+
+/// The user approved one address, not the address that its server redirects to. The redirect is not
+/// followed. The new address is kept, and the next render asks the user about it.
+@c_fn("mmv_remote_redirected")
+pub fn remote_redirected(app: App, _cmd: Selector, _session: Id, task: Id, _response: Id, request: Id, handler: std.ffi.Ptr<Block>) {
+    provide { Runtime, Cocoa, std.Unsafe } {
+        provide { BlockCall } { BlockCall.call(handler.read().invoke, handler, .None) }
+        let .Some(description) = Cocoa.task_description(task) else { return }
+        let source = text_of(description)
+        if !app.is_fetching(source) { return }
+        let .Some(url) = Cocoa.url(request) else { return }
+        let .Some(absolute) = Cocoa.absolute_string(url) else { return }
+        let target = text_of(absolute)
+        if address.fetchable(target) { app.image_set(source, .Redirect(target)) }
+    }
+}
+
+@c_fn("mmv_remote_completed")
+pub fn remote_completed(app: App, _cmd: Selector, _session: Id, task: Id, failure: Option<Id>) {
+    provide { Frameworks, std.Unsafe } {
+        let identifier = Cocoa.task_identifier(task)
+        let .Some(received) = app.with({ mut state => state.downloads.remove(identifier) }) else { return }
+        let .Some(description) = Cocoa.task_description(task) else { return }
+        let source = text_of(description)
+        // A redirect has already replaced the state.
+        if app.is_fetching(source) {
+            let image = if failure.is_none() && task_succeeded(task) { image_decode(received) } else { Option<Id>.None }
+            app.image_set(source, match image { .Some(loaded) => .Image(loaded), .None => .Failed })
+        }
+        Cocoa.release(received)
+        let selector = Runtime.selector(c"remoteArrived:")
+        Cocoa.perform_cancel(Cocoa.ns_object(), app.id(), selector, .None)
+        Cocoa.perform_later(app.id(), selector, .None, ARRIVAL_DELAY_SECONDS)
+    }
+}
+
+/// Whether the server answered with the image, and not with an error page.
+priv fn task_succeeded(task: Id) -> bool needs { Cocoa } {
+    let .Some(response) = Cocoa.response(task) else { return false }
+    if !Cocoa.is_kind(response, Cocoa.ns_http_url_response()) { return false }
+    let status = Cocoa.status_code(response)
+    status >= 200 && status < 300
+}
+
+/// The image in the data, retained.
+priv fn image_decode(data: Id) -> Option<Id> needs { Cocoa } {
+    let .Some(image) = Cocoa.init_data(Cocoa.alloc(Cocoa.ns_image()), data) else { return .None }
+    let size = Cocoa.size(image)
+    let representations = Cocoa.representations(image)
+    let usable = size.width >= 1.0 && size.height >= 1.0
+    for index in 0..Cocoa.count(representations) {
+        let representation = Cocoa.object_at(representations, index)
+        // A vector representation has no pixels, and gives zero here.
+        usable = usable && pixels_allowed(Cocoa.pixels_wide(representation), Cocoa.pixels_high(representation))
+    }
+    if usable { return .Some(image) }
+    Cocoa.release(image)
+    .None
+}
+
+priv fn pixels_allowed(wide: i64, high: i64) -> bool {
+    wide >= 0 && high >= 0 && wide <= IMAGE_PIXELS_MAX && high <= IMAGE_PIXELS_MAX && wide * high <= IMAGE_PIXELS_MAX
+}
+
+/// Shows the images that arrived, in every document that waits for remote images.
+@c_fn("mmv_remote_arrived")
+pub fn remote_arrived(app: App, _cmd: Selector, _argument: Option<Id>) {
+    provide { Frameworks, std.Unsafe } {
+        for document in app.documents() {
+            if document.with({ mut state => state.images_missing }) { document.rerender() }
+        }
+    }
+}

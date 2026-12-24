@@ -1,0 +1,322 @@
+/// The parts of the text system that TextKit leaves to the app: the backgrounds of quotes, code blocks
+/// and inline code, and the scrolling views of wide tables.
+namespace viewer
+
+pub extern service LayoutCallbacks {
+    @c_symbol("mmv_quote_block_draw") fn quote_block_draw() -> std.ffi.CFn<fn(Id, Selector, move Rect, Option<Id>, move Range, Option<Id>)>
+    @c_symbol("mmv_code_block_draw") fn code_block_draw() -> std.ffi.CFn<fn(Id, Selector, move Rect, Option<Id>, move Range, Option<Id>)>
+    @c_symbol("mmv_layout_draw_background") fn draw_background() -> std.ffi.CFn<fn(Id, Selector, move Range, move Point)>
+    @c_symbol("mmv_layout_glyphs_in") fn glyphs_in() -> std.ffi.CFn<fn(Id, Selector, move Rect, Id) -> Range>
+    @c_symbol("mmv_layout_glyphs_in_without_layout") fn glyphs_in_without_layout() -> std.ffi.CFn<fn(Id, Selector, move Rect, Id) -> Range>
+    @c_symbol("mmv_layout_completed") fn completed() -> std.ffi.CFn<fn(Id, Selector, Id, Option<Id>, bool)>
+    @c_symbol("mmv_table_scroll_wheel") fn table_scroll_wheel() -> std.ffi.CFn<fn(Id, Selector, Id)>
+}
+
+priv fn layout_classes_define() needs { Runtime, Cocoa, LayoutCallbacks } {
+    let block_draw = c"drawBackgroundWithFrame:inView:characterRange:layoutManager:"
+    let block_draw_types = c"v@:{CGRect={CGPoint=dd}{CGSize=dd}}@{_NSRange=QQ}@"
+    class_define(c"MiniMdViewQuoteBlock", Cocoa.ns_text_block(), [
+        Method { name: block_draw, types: block_draw_types, implementation: LayoutCallbacks.quote_block_draw().raw() }
+    ], false)
+    class_define(c"MiniMdViewCodeBlock", Cocoa.ns_text_block(), [
+        Method { name: block_draw, types: block_draw_types, implementation: LayoutCallbacks.code_block_draw().raw() }
+    ], false)
+    let glyphs_types = c"{_NSRange=QQ}@:{CGRect={CGPoint=dd}{CGSize=dd}}@"
+    class_define(c"MiniMdViewLayoutManager", Cocoa.ns_layout_manager(), [
+        Method { name: c"drawBackgroundForGlyphRange:atPoint:", types: c"v@:{_NSRange=QQ}{CGPoint=dd}", implementation: LayoutCallbacks.draw_background().raw() }
+        Method { name: c"glyphRangeForBoundingRect:inTextContainer:", types: glyphs_types, implementation: LayoutCallbacks.glyphs_in().raw() }
+        Method {
+            name: c"glyphRangeForBoundingRectWithoutAdditionalLayout:inTextContainer:"
+            types: glyphs_types
+            implementation: LayoutCallbacks.glyphs_in_without_layout().raw()
+        }
+        Method { name: c"layoutManager:didCompleteLayoutForTextContainer:atEnd:", types: c"v@:@@B", implementation: LayoutCallbacks.completed().raw() }
+    ], false)
+    class_define(c"MiniMdViewTableScrollView", Cocoa.ns_scroll_view(), [
+        Method { name: c"scrollWheel:", types: c"v@:@", implementation: LayoutCallbacks.table_scroll_wheel().raw() }
+    ], false)
+}
+
+// Text blocks that draw their own background. TextKit calls them for every paragraph that lists the block
+// in its paragraph style.
+
+/// The frame that TextKit passes to a block includes the block's margin. This removes it.
+priv fn block_frame_inner(block: Id, frame: Rect) -> Rect needs { Cocoa } {
+    let left = Cocoa.block_width(block, LAYER_MARGIN, EDGE_LEFT)
+    let top = Cocoa.block_width(block, LAYER_MARGIN, EDGE_TOP)
+    let right = Cocoa.block_width(block, LAYER_MARGIN, EDGE_RIGHT)
+    let bottom = Cocoa.block_width(block, LAYER_MARGIN, EDGE_BOTTOM)
+    rect_new(
+        frame.origin.x + left
+        frame.origin.y + top
+        (frame.size.width - left - right).max(0.0)
+        (frame.size.height - top - bottom).max(0.0)
+    )
+}
+
+/// Fills a rounded rectangle in the view that AppKit is drawing.
+priv fn rounded_fill(area: Rect, radius: f64, color: Id) needs { Cocoa, Quartz } {
+    let .Some(context) = context_current() else { return }
+    path_add_rounded(context, area, radius)
+    Cocoa.set_fill(color)
+    Quartz.fill_path(context)
+}
+
+@c_fn("mmv_quote_block_draw")
+pub fn quote_block_draw(block: Id, _cmd: Selector, move frame: Rect, _view: Option<Id>, move _characters: Range, _manager: Option<Id>) {
+    provide { Cocoa, Quartz } {
+        let inner = block_frame_inner(block, frame)
+        let bar_width = 3.5
+        // This method replaces the background drawing, so an alert keeps its bar color there.
+        let color = Cocoa.background_color(block) ?? Cocoa.color_accent(Cocoa.ns_color())
+        rounded_fill(rect_new(inner.origin.x, inner.origin.y, bar_width, inner.size.height), bar_width / 2.0, color)
+    }
+}
+
+@c_fn("mmv_code_block_draw")
+pub fn code_block_draw(block: Id, _cmd: Selector, move frame: Rect, _view: Option<Id>, move _characters: Range, _manager: Option<Id>) {
+    provide { Cocoa, Quartz } { rounded_fill(block_frame_inner(block, frame), 9.0, color_label_faint(0.055)) }
+}
+
+// The layout manager. It draws inline code backgrounds, finds the glyphs of tall table rows, and places
+// the views of wide tables. It is its own delegate.
+
+priv fn layout_manager_new() -> Id needs { Runtime, Cocoa } {
+    let manager = new(Runtime.class(c"MiniMdViewLayoutManager"))
+    Cocoa.set_delegate(manager, .Some(manager))
+    manager
+}
+
+@c_fn("mmv_layout_completed")
+pub fn layout_completed(_delegate: Id, _cmd: Selector, manager: Id, _container: Option<Id>, _at_end: bool) {
+    provide { Frameworks, std.Unsafe } { tables_place(manager) }
+}
+
+@c_fn("mmv_layout_glyphs_in")
+pub fn layout_glyphs_in(manager: Id, _cmd: Selector, move bounds: Rect, container: Id) -> Range {
+    provide { Frameworks, std.Unsafe } {
+        let glyphs = Cocoa.super_glyphs_in(manager, Runtime.class(c"MiniMdViewLayoutManager"), bounds, container)
+        glyphs_with_tables(manager, glyphs, bounds, container)
+    }
+}
+
+@c_fn("mmv_layout_glyphs_in_without_layout")
+pub fn layout_glyphs_in_without_layout(manager: Id, _cmd: Selector, move bounds: Rect, container: Id) -> Range {
+    provide { Frameworks, std.Unsafe } {
+        let glyphs = Cocoa.super_glyphs_in_without_layout(manager, Runtime.class(c"MiniMdViewLayoutManager"), bounds, container)
+        glyphs_with_tables(manager, glyphs, bounds, container)
+    }
+}
+
+/// TextKit finds no glyphs for a thin rectangle inside a table row when the rectangle meets only the
+/// padding of the cells, for example below the last line of most cells in a tall row. A text view then
+/// draws nothing there, not even the cell borders, and scrolling leaves gaps. So the range grows to every
+/// table that the top or the bottom edge of the rectangle is in.
+priv fn glyphs_with_tables(manager: Id, glyphs: Range, bounds: Rect, container: Id) -> Range needs { AppKit } {
+    let .Some(storage) = Cocoa.text_storage(manager) else { return glyphs }
+    let length = Cocoa.length(storage)
+    let result = glyphs
+    for y in [bounds.origin.y, bounds.origin.y + bounds.size.height] {
+        let character = Cocoa.character_of_glyph(manager, Cocoa.glyph_at(manager, Point { x: bounds.origin.x, y }, container, .None))
+        if character >= length { continue }
+        let .Some(table) = text_table_at(storage, character) else { continue }
+        result = range_union(result, Cocoa.glyphs_of_characters(manager, Cocoa.range_of_text_table(storage, table, character), .None))
+    }
+    result
+}
+
+/// The innermost table that the paragraph at a position is in.
+priv fn text_table_at(storage: Id, location: u64) -> Option<Id> needs { AppKit } {
+    let .Some(style) = Cocoa.attribute(storage, constant(Constants.paragraph_style()), location, .None) else { return .None }
+    let blocks = Cocoa.text_blocks(style)
+    let index = Cocoa.count(blocks)
+    while index > 0 {
+        index -= 1
+        let block = Cocoa.object_at(blocks, index)
+        if Cocoa.is_kind(block, Cocoa.ns_text_table_block()) { return .Some(Cocoa.table(block)) }
+    }
+    .None
+}
+
+priv fn range_union(a: Range, b: Range) -> Range {
+    if a.length == 0 { return b }
+    if b.length == 0 { return a }
+    let start = std.num.min(a.location, b.location)
+    let end = std.num.max(a.location + a.length, b.location + b.length)
+    Range { location: start, length: end - start }
+}
+
+// Inline code. `NSBackgroundColorAttributeName` fills whole line fragments, so a span that wraps fills to
+// the end of the line and into the line gap. The layout manager draws the spans instead.
+
+priv const CODE_SPAN_PADDING: f64 = 3.0
+priv const CODE_SPAN_PADDING_VERTICAL: f64 = 1.0
+priv const CODE_SPAN_RADIUS: f64 = 4.0
+
+/// Marks inline code. The value is the fill color of the span background.
+priv fn code_span_key() -> Id needs { Cocoa } { string("MiniMdCodeSpan") }
+
+@c_fn("mmv_layout_draw_background")
+pub fn layout_draw_background(manager: Id, _cmd: Selector, move glyphs: Range, move origin: Point) {
+    provide { Frameworks, std.Unsafe } {
+        // Text blocks draw their backgrounds here, so the spans go on top of table cells and quotes.
+        Cocoa.super_draw_background(manager, Runtime.class(c"MiniMdViewLayoutManager"), glyphs, origin)
+        let .Some(storage) = Cocoa.text_storage(manager) else { return }
+        let characters = Cocoa.characters_of_glyphs(manager, glyphs, .None)
+        let key = code_span_key()
+        let index = characters.location
+        while index < characters.location + characters.length {
+            let run = Range {}
+            let fill = Cocoa.attribute_longest_run(storage, key, index, mut run, characters)
+            if run.length == 0 { break }
+            index = run.location + run.length
+            if fill is .Some(color) { code_span_draw(manager, storage, run, color, origin) }
+        }
+    }
+}
+
+/// Draws one rounded background for each line that a code span is on.
+priv fn code_span_draw(manager: Id, storage: Id, run: Range, fill: Id, origin: Point) needs { AppKit } {
+    let run_glyphs = Cocoa.glyphs_of_characters(manager, run, .None)
+    let glyph_end = run_glyphs.location + run_glyphs.length
+    let glyph = run_glyphs.location
+    while glyph < glyph_end {
+        let line = Range {}
+        let line_rect = Cocoa.line_rect(manager, glyph, mut line)
+        let part_end = std.num.min(glyph_end, line.location + line.length)
+        if part_end <= glyph { return }
+        let characters = Cocoa.characters_of_glyphs(manager, Range { location: glyph, length: part_end - glyph }, .None)
+        glyph = part_end
+        let part = spaces_trim(Cocoa.string(storage), characters)
+        if part.length == 0 { continue }
+        let glyphs = Cocoa.glyphs_of_characters(manager, part, .None)
+        let .Some(container) = Cocoa.container_of_glyph(manager, glyphs.location, .None) else { continue }
+        let .Some(font) = Cocoa.attribute(storage, constant(Constants.font()), part.location, .None) else { continue }
+        let bounds = Cocoa.bounding_rect(manager, glyphs, container)
+        // The kerning after the last character is padding, which the width already includes.
+        let kern = match Cocoa.attribute(storage, constant(Constants.kern()), part.location + part.length - 1, .None) {
+            .Some(value) => Cocoa.double_value(value)
+            .None => 0.0
+        }
+        let ascender = Cocoa.ascender(font)
+        let baseline = origin.y + line_rect.origin.y + Cocoa.glyph_location(manager, glyphs.location).y
+        let area = rect_new(
+            origin.x + bounds.origin.x - CODE_SPAN_PADDING
+            baseline - ascender - CODE_SPAN_PADDING_VERTICAL
+            (bounds.size.width - kern).max(0.0) + CODE_SPAN_PADDING * 2.0
+            ascender - Cocoa.descender(font) + CODE_SPAN_PADDING_VERTICAL * 2.0
+        )
+        rounded_fill(area, CODE_SPAN_RADIUS, fill)
+    }
+}
+
+/// A span that wraps at a space keeps the space at the end of the line. It gets no fill.
+priv fn spaces_trim(text: Id, characters: Range) -> Range needs { Cocoa } {
+    let start = characters.location
+    let end = characters.location + characters.length
+    while start < end && is_space(Cocoa.character_at(text, start)) { start += 1 }
+    while start < end && is_space(Cocoa.character_at(text, end - 1)) { end -= 1 }
+    Range { location: start, length: end - start }
+}
+
+priv fn is_space(character: u16) -> bool { character == ' ' || character == '\t' || character == 0xA0 }
+
+// Tables that are wider than the text column.
+
+/// Attribute that holds the scroll view of a wide table. Its character is a placeholder as tall as the
+/// view, and the view lies on top of it.
+priv fn table_view_key() -> Id needs { Cocoa } { string("MiniMdTableView") }
+
+/// An autoreleased scroll view that shows the table text at its full width, and scrolls it sideways only.
+priv fn table_view_new(table_text: Id, width: f64) -> Id needs { AppKit } {
+    let text_view = Cocoa.autorelease(Cocoa.init_frame(Cocoa.alloc(Cocoa.ns_text_view()), rect_new(0.0, 0.0, width, DIMENSION_MAX)))
+    let container = Cocoa.text_container(text_view)
+    Cocoa.replace_layout_manager(container, layout_manager_new())
+    Cocoa.set_width_tracks_text_view(container, false)
+    Cocoa.set_line_fragment_padding(container, 0.0)
+    Cocoa.set_container_size(container, Size { width, height: DIMENSION_MAX })
+    Cocoa.set_text_container_inset(text_view, Size {})
+    Cocoa.set_editable(text_view, false)
+    Cocoa.set_selectable(text_view, true)
+    Cocoa.set_draws_background(text_view, false)
+    Cocoa.set_displays_link_tool_tips(text_view, true)
+    Cocoa.set_vertically_resizable(text_view, false)
+    Cocoa.set_horizontally_resizable(text_view, false)
+    if Cocoa.text_storage(text_view) is .Some(storage) { Cocoa.set_attributed_string(storage, table_text) }
+    let manager = Cocoa.layout_manager(text_view)
+    Cocoa.ensure_layout(manager, container)
+    let height = Cocoa.used_rect(manager, container).size.height.ceil()
+    Cocoa.set_frame_size(text_view, Size { width, height })
+
+    // Legacy scrollers take room below the table; overlay scrollers lie on top of it.
+    let style_legacy: i64 = 0
+    let control_size_regular: u64 = 0
+    let style = Cocoa.preferred_scroller_style(Cocoa.ns_scroller())
+    let scroller_height = if style == style_legacy { Cocoa.scroller_width(Cocoa.ns_scroller(), control_size_regular, style) } else { 0.0 }
+    let class = Runtime.class(c"MiniMdViewTableScrollView")
+    let view = Cocoa.autorelease(Cocoa.init_frame(Cocoa.alloc(class), rect_new(0.0, 0.0, width, height + scroller_height)))
+    let elasticity_none: i64 = 1
+    Cocoa.set_document_view(view, text_view)
+    Cocoa.set_has_horizontal_scroller(view, true)
+    Cocoa.set_has_vertical_scroller(view, false)
+    Cocoa.set_autohides_scrollers(view, true)
+    Cocoa.set_draws_background(view, false)
+    Cocoa.set_vertical_scroll_elasticity(view, elasticity_none)
+    view
+}
+
+/// Passes mostly vertical scrolling on to the document, so that the table does not stop it.
+@c_fn("mmv_table_scroll_wheel")
+pub fn table_scroll_wheel(view: Id, _cmd: Selector, event: Id) {
+    provide { Runtime, Cocoa } {
+        if Cocoa.scrolling_delta_y(event).abs() > Cocoa.scrolling_delta_x(event).abs() {
+            if Cocoa.next_responder(view) is .Some(next) { return Cocoa.scroll_wheel(next, event) }
+        }
+        Cocoa.super_scroll_wheel(view, Runtime.class(c"MiniMdViewTableScrollView"), event)
+    }
+}
+
+/// Puts the scroll view of each wide table on its placeholder. Called after every layout pass, because a
+/// placeholder moves when the text above it changes height.
+priv fn tables_place(manager: Id) needs { AppKit } {
+    let .Some(text_view) = Cocoa.first_text_view(manager) else { return }
+    let .Some(storage) = Cocoa.text_storage(manager) else { return }
+    let padding = Cocoa.line_fragment_padding(Cocoa.text_container(text_view))
+    let origin = Cocoa.text_container_origin(text_view)
+    let all = Range { location: 0, length: Cocoa.length(storage) }
+    let key = table_view_key()
+    let index: u64 = 0
+    while index < all.length {
+        let run = Range {}
+        let found = Cocoa.attribute_longest_run(storage, key, index, mut run, all)
+        if run.length == 0 { return }
+        index = run.location + run.length
+        let .Some(view) = found else { continue }
+        let line = Cocoa.line_rect_without_layout(manager, Cocoa.glyph_of_character(manager, run.location), .None, true)
+        if line.size.height == 0.0 { continue }
+        let .Some(style) = Cocoa.attribute(storage, constant(Constants.paragraph_style()), run.location, .None) else { continue }
+        let indent = Cocoa.head_indent(style)
+        Cocoa.set_frame(view, rect_new(
+            origin.x + line.origin.x + padding + indent
+            origin.y + line.origin.y
+            (line.size.width - 2.0 * padding - indent).max(0.0)
+            Cocoa.frame(view).size.height
+        ))
+        if Cocoa.superview(view) != .Some(text_view) {
+            let table_text_view = Cocoa.document_view(view)
+            Cocoa.set_delegate(table_text_view, Cocoa.delegate(text_view))
+            Cocoa.set_link_text_attributes(table_text_view, Cocoa.link_text_attributes(text_view))
+            Cocoa.add_subview(text_view, view)
+        }
+    }
+}
+
+/// Removes the table views of the old text. Call before the text view gets a new one.
+priv fn tables_remove(text_view: Id) needs { Runtime, Cocoa } {
+    let class = Runtime.class(c"MiniMdViewTableScrollView")
+    let subviews = Cocoa.autorelease(Cocoa.copy(Cocoa.subviews(text_view)))
+    for index in 0..Cocoa.count(subviews) {
+        let view = Cocoa.object_at(subviews, index)
+        if Cocoa.is_kind(view, class) { Cocoa.remove_from_superview(view) }
+    }
+}

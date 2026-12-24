@@ -1,0 +1,671 @@
+/// mini-md-view: a native macOS viewer for Markdown files.
+///
+/// This file is the application shell: the controller object that AppKit calls back, the menu bar, and the
+/// launch sequence. One controller serves as the delegate of the application, of every window and toolbar,
+/// and of every outline and text view. It finds the document that a callback is about by the view or
+/// window that sent it.
+namespace viewer
+
+/// The files that a link shows in the viewer.
+priv const EXTENSIONS: [str; 6] = ["md", "markdown", "mdown", "mkd", "mdx", "txt"]
+
+pub fn main() {
+    provide { Frameworks, std.Unsafe, CellCallbacks, LayoutCallbacks, Callbacks } {
+        let _ = Runtime.pool_push()
+        cell_class_define()
+        layout_classes_define()
+        controller_class_define()
+        let controller = Cocoa.init(Cocoa.alloc(Runtime.class(c"MiniMdViewController")))
+        let highlighter = std.hot.box_new(highlight.Highlighter.new())
+        payload_set(controller, std.hot.box_new(AppState { zoom: zoom_saved(), highlighter }))
+        let application = Cocoa.shared_application(Cocoa.ns_application())
+        let activation_policy_regular: i64 = 0
+        let _ = Cocoa.set_activation_policy(application, activation_policy_regular)
+        Cocoa.set_delegate(application, .Some(controller))
+        menu_bar_create(application, controller)
+        Cocoa.run(application)
+    }
+}
+
+pub extern service Callbacks {
+    @c_symbol("mmv_launched") fn launched() -> std.ffi.CFn<fn(App, Selector, Option<Id>)>
+    @c_symbol("mmv_open_files") fn open_files() -> std.ffi.CFn<fn(App, Selector, Option<Id>, Id)>
+    @c_symbol("mmv_should_reopen") fn should_reopen() -> std.ffi.CFn<fn(App, Selector, Option<Id>, bool) -> bool>
+    @c_symbol("mmv_should_terminate") fn should_terminate() -> std.ffi.CFn<fn(App, Selector, Option<Id>) -> u64>
+    @c_symbol("mmv_supports_secure_state") fn supports_secure_state() -> std.ffi.CFn<fn(App, Selector, Option<Id>) -> bool>
+    @c_symbol("mmv_open_document") fn open_document() -> std.ffi.CFn<fn(App, Selector, Option<Id>)>
+    @c_symbol("mmv_open_urls") fn open_urls() -> std.ffi.CFn<fn(App, Selector, Id)>
+    @c_symbol("mmv_open_recent") fn open_recent() -> std.ffi.CFn<fn(App, Selector, Id)>
+    @c_symbol("mmv_clear_recent") fn clear_recent() -> std.ffi.CFn<fn(App, Selector, Option<Id>)>
+    @c_symbol("mmv_recent_menu_update") fn recent_menu_update() -> std.ffi.CFn<fn(App, Selector, Id)>
+    @c_symbol("mmv_drag_entered") fn drag_entered() -> std.ffi.CFn<fn(App, Selector, Id) -> u64>
+    @c_symbol("mmv_drag_perform") fn drag_perform() -> std.ffi.CFn<fn(App, Selector, Id) -> bool>
+    @c_symbol("mmv_reload_document") fn reload_document() -> std.ffi.CFn<fn(App, Selector, Option<Id>)>
+    @c_symbol("mmv_zoom_in") fn zoom_in() -> std.ffi.CFn<fn(App, Selector, Option<Id>)>
+    @c_symbol("mmv_zoom_out") fn zoom_out() -> std.ffi.CFn<fn(App, Selector, Option<Id>)>
+    @c_symbol("mmv_zoom_reset") fn zoom_reset() -> std.ffi.CFn<fn(App, Selector, Option<Id>)>
+    @c_symbol("mmv_go_back") fn go_back() -> std.ffi.CFn<fn(App, Selector, Option<Id>)>
+    @c_symbol("mmv_go_forward") fn go_forward() -> std.ffi.CFn<fn(App, Selector, Option<Id>)>
+    @c_symbol("mmv_load_remote_images") fn load_remote_images() -> std.ffi.CFn<fn(App, Selector, Option<Id>)>
+    @c_symbol("mmv_validate_item") fn validate_item() -> std.ffi.CFn<fn(App, Selector, Id) -> bool>
+    @c_symbol("mmv_window_will_close") fn window_will_close() -> std.ffi.CFn<fn(App, Selector, Id)>
+    @c_symbol("mmv_outline_row_count") fn outline_row_count() -> std.ffi.CFn<fn(App, Selector, Option<Id>) -> i64>
+    @c_symbol("mmv_outline_row_view") fn outline_row_view() -> std.ffi.CFn<fn(App, Selector, Option<Id>, Option<Id>, i64) -> Option<Id>>
+    @c_symbol("mmv_outline_selection_changed") fn outline_selection_changed() -> std.ffi.CFn<fn(App, Selector, Id)>
+    @c_symbol("mmv_outline_clicked") fn outline_clicked() -> std.ffi.CFn<fn(App, Selector, Id)>
+    @c_symbol("mmv_link_clicked") fn link_clicked() -> std.ffi.CFn<fn(App, Selector, Id, Id, u64) -> bool>
+    @c_symbol("mmv_toolbar_identifiers") fn toolbar_identifiers() -> std.ffi.CFn<fn(App, Selector, Option<Id>) -> Id>
+    @c_symbol("mmv_toolbar_item") fn toolbar_item() -> std.ffi.CFn<fn(App, Selector, Option<Id>, Id, bool) -> Option<Id>>
+    @c_symbol("mmv_view_frame_changed") fn view_frame_changed() -> std.ffi.CFn<fn(App, Selector, Id)>
+    @c_symbol("mmv_view_bounds_changed") fn view_bounds_changed() -> std.ffi.CFn<fn(App, Selector, Id)>
+    @c_symbol("mmv_remote_ask") fn remote_ask() -> std.ffi.CFn<fn(App, Selector, Option<Id>)>
+    @c_symbol("mmv_remote_arrived") fn remote_arrived() -> std.ffi.CFn<fn(App, Selector, Option<Id>)>
+    @c_symbol("mmv_remote_received") fn remote_received() -> std.ffi.CFn<fn(App, Selector, Id, Id, Id)>
+    @c_symbol("mmv_remote_redirected") fn remote_redirected() -> std.ffi.CFn<fn(App, Selector, Id, Id, Id, Id, std.ffi.Ptr<Block>)>
+    @c_symbol("mmv_remote_completed") fn remote_completed() -> std.ffi.CFn<fn(App, Selector, Id, Id, Option<Id>)>
+}
+
+priv fn controller_class_define() needs { Runtime, Cocoa, Callbacks } {
+    let action = c"v@:@"
+    let question = c"B@:@"
+    class_define(c"MiniMdViewController", Cocoa.ns_object(), [
+        Method { name: c"applicationDidFinishLaunching:", types: action, implementation: Callbacks.launched().raw() }
+        Method { name: c"application:openFiles:", types: c"v@:@@", implementation: Callbacks.open_files().raw() }
+        Method { name: c"applicationShouldHandleReopen:hasVisibleWindows:", types: c"B@:@B", implementation: Callbacks.should_reopen().raw() }
+        Method { name: c"applicationShouldTerminate:", types: c"Q@:@", implementation: Callbacks.should_terminate().raw() }
+        Method { name: c"applicationSupportsSecureRestorableState:", types: question, implementation: Callbacks.supports_secure_state().raw() }
+        Method { name: c"openDocument:", types: action, implementation: Callbacks.open_document().raw() }
+        Method { name: c"openURLs:", types: action, implementation: Callbacks.open_urls().raw() }
+        Method { name: c"openRecent:", types: action, implementation: Callbacks.open_recent().raw() }
+        Method { name: c"clearRecent:", types: action, implementation: Callbacks.clear_recent().raw() }
+        Method { name: c"menuNeedsUpdate:", types: action, implementation: Callbacks.recent_menu_update().raw() }
+        Method { name: c"draggingEntered:", types: c"Q@:@", implementation: Callbacks.drag_entered().raw() }
+        Method { name: c"performDragOperation:", types: question, implementation: Callbacks.drag_perform().raw() }
+        Method { name: c"reloadDocument:", types: action, implementation: Callbacks.reload_document().raw() }
+        Method { name: c"zoomIn:", types: action, implementation: Callbacks.zoom_in().raw() }
+        Method { name: c"zoomOut:", types: action, implementation: Callbacks.zoom_out().raw() }
+        Method { name: c"zoomReset:", types: action, implementation: Callbacks.zoom_reset().raw() }
+        Method { name: c"goBack:", types: action, implementation: Callbacks.go_back().raw() }
+        Method { name: c"goForward:", types: action, implementation: Callbacks.go_forward().raw() }
+        Method { name: c"loadRemoteImages:", types: action, implementation: Callbacks.load_remote_images().raw() }
+        Method { name: c"validateMenuItem:", types: question, implementation: Callbacks.validate_item().raw() }
+        Method { name: c"validateToolbarItem:", types: question, implementation: Callbacks.validate_item().raw() }
+        Method { name: c"windowWillClose:", types: action, implementation: Callbacks.window_will_close().raw() }
+        Method { name: c"numberOfRowsInTableView:", types: c"q@:@", implementation: Callbacks.outline_row_count().raw() }
+        Method { name: c"tableView:viewForTableColumn:row:", types: c"@@:@@q", implementation: Callbacks.outline_row_view().raw() }
+        Method { name: c"tableViewSelectionDidChange:", types: action, implementation: Callbacks.outline_selection_changed().raw() }
+        Method { name: c"outlineClicked:", types: action, implementation: Callbacks.outline_clicked().raw() }
+        Method { name: c"textView:clickedOnLink:atIndex:", types: c"B@:@@Q", implementation: Callbacks.link_clicked().raw() }
+        Method { name: c"toolbarDefaultItemIdentifiers:", types: c"@@:@", implementation: Callbacks.toolbar_identifiers().raw() }
+        Method { name: c"toolbarAllowedItemIdentifiers:", types: c"@@:@", implementation: Callbacks.toolbar_identifiers().raw() }
+        Method { name: c"toolbar:itemForItemIdentifier:willBeInsertedIntoToolbar:", types: c"@@:@@B", implementation: Callbacks.toolbar_item().raw() }
+        Method { name: c"viewFrameChanged:", types: action, implementation: Callbacks.view_frame_changed().raw() }
+        Method { name: c"viewBoundsChanged:", types: action, implementation: Callbacks.view_bounds_changed().raw() }
+        Method { name: c"remoteAsk:", types: action, implementation: Callbacks.remote_ask().raw() }
+        Method { name: c"remoteArrived:", types: action, implementation: Callbacks.remote_arrived().raw() }
+        Method { name: c"URLSession:dataTask:didReceiveData:", types: c"v@:@@@", implementation: Callbacks.remote_received().raw() }
+        Method {
+            name: c"URLSession:task:willPerformHTTPRedirection:newRequest:completionHandler:"
+            types: c"v@:@@@@@?"
+            implementation: Callbacks.remote_redirected().raw()
+        }
+        Method { name: c"URLSession:task:didCompleteWithError:", types: c"v@:@@@", implementation: Callbacks.remote_completed().raw() }
+    ], true)
+}
+
+// Application delegate.
+
+@c_fn("mmv_launched")
+pub fn launched(app: App, _cmd: Selector, _notification: Option<Id>) {
+    provide { Frameworks, std.Unsafe, std.sys.SystemFs } {
+        app.arguments_open()
+        if !app.with({ mut state => state.files_requested }) { app.reopen() }
+        Cocoa.activate(Cocoa.shared_application(Cocoa.ns_application()), true)
+        if app.documents().is_empty() { app.open_panel_run() }
+    }
+}
+
+/// Opens the files that were named on the command line. Arguments that start with a dash are AppKit
+/// defaults overrides, which come in pairs.
+priv fn App.arguments_open(app: App) needs { AppKit, std.sys.Fs } {
+    let arguments = Cocoa.arguments(Cocoa.process_info(Cocoa.ns_process_info()))
+    let index: u64 = 1
+    while index < Cocoa.count(arguments) {
+        let path = Cocoa.object_at(arguments, index)
+        let argument = text_of(path)
+        index += if argument.starts_with("-") { 2 } else { 1 }
+        if argument.is_empty() || argument.starts_with("-") { continue }
+        app.with { mut state => state.files_requested = true }
+        app.path_open(path_absolute(path))
+    }
+}
+
+/// Resolves a path from the command line against the working directory. AppKit also passes such paths to
+/// `application:openFiles:` as they were typed.
+priv fn path_absolute(path: Id) -> Id needs { Cocoa } {
+    let absolute = if Cocoa.is_absolute_path(path) { path } else {
+        Cocoa.appending_path_component(Cocoa.current_directory(Cocoa.default_manager(Cocoa.ns_file_manager())), path)
+    }
+    Cocoa.standardizing_path(absolute)
+}
+
+@c_fn("mmv_open_files")
+pub fn open_files(app: App, _cmd: Selector, _sender: Option<Id>, names: Id) {
+    provide { Frameworks, std.Unsafe, std.sys.SystemFs } {
+        app.with { mut state => state.files_requested = true }
+        for index in 0..Cocoa.count(names) { app.path_open(path_absolute(Cocoa.object_at(names, index))) }
+        let reply_success: u64 = 0
+        Cocoa.reply_to_open(Cocoa.shared_application(Cocoa.ns_application()), reply_success)
+    }
+}
+
+@c_fn("mmv_should_terminate")
+pub fn should_terminate(app: App, _cmd: Selector, _sender: Option<Id>) -> u64 {
+    provide { Runtime } { app.with { mut state => state.terminating = true } }
+    let terminate_now: u64 = 1
+    terminate_now
+}
+
+@c_fn("mmv_should_reopen")
+pub fn should_reopen(app: App, _cmd: Selector, _sender: Option<Id>, has_visible_windows: bool) -> bool {
+    provide { Frameworks, std.Unsafe, std.sys.SystemFs } {
+        if !has_visible_windows && app.documents().is_empty() { app.open_panel_run() }
+    }
+    true
+}
+
+@c_fn("mmv_supports_secure_state")
+pub fn supports_secure_state(_app: App, _cmd: Selector, _sender: Option<Id>) -> bool { true }
+
+// Opening documents.
+
+priv fn App.path_open(app: App, path: Id) needs { AppKit, std.sys.Fs } {
+    let text = text_of(path)
+    if text.is_empty() { return }
+    try { app.open(text)? } catch { error => open_alert_show(text, error) }
+}
+
+priv fn open_alert_show(path: str, error: LoadError) needs { Cocoa } {
+    alert_show("“${text_cut(file_name(path), 256)}” could not be opened.", error)
+}
+
+priv fn alert_show(message: str, error: LoadError) needs { Cocoa } {
+    let alert = new(Cocoa.ns_alert())
+    Cocoa.set_message_text(alert, string(message))
+    Cocoa.set_informative_text(alert, string("The ${error.reason()}."))
+    let _ = Cocoa.run_modal(alert)
+}
+
+priv fn App.open_panel_run(app: App) needs { AppKit, std.sys.Fs } {
+    let panel = Cocoa.open_panel(Cocoa.ns_open_panel())
+    let types = new(Cocoa.ns_mutable_array())
+    for index in 0..EXTENSIONS.len() {
+        if Cocoa.type_for_extension(Cocoa.ut_type(), string(EXTENSIONS[index])) is .Some(found) { Cocoa.add_object(types, found) }
+    }
+    Cocoa.set_allowed_content_types(panel, types)
+    Cocoa.set_allows_multiple_selection(panel, true)
+    let response_ok: i64 = 1
+    if Cocoa.run_modal(panel) == response_ok { app.urls_open(Cocoa.urls(panel)) }
+}
+
+priv fn App.urls_open(app: App, urls: Id) needs { AppKit, std.sys.Fs } {
+    for index in 0..Cocoa.count(urls) {
+        if Cocoa.path(Cocoa.object_at(urls, index)) is .Some(path) { app.path_open(path) }
+    }
+}
+
+// Dropping files on a window.
+
+/// The file URLs of a drag, or `.None` when it carries none.
+priv fn drag_urls(info: Id) -> Option<Id> needs { AppKit } {
+    let yes = Cocoa.number_bool(Cocoa.ns_number(), true)
+    let options = Cocoa.dictionary_with_object(Cocoa.ns_dictionary(), yes, constant(Constants.pasteboard_file_urls_only()))
+    let .Some(urls) = Cocoa.read_objects(Cocoa.dragging_pasteboard(info), array([Cocoa.ns_url()]), options) else { return .None }
+    if Cocoa.count(urls) == 0 { .None } else { .Some(urls) }
+}
+
+@c_fn("mmv_drag_entered")
+pub fn drag_entered(_app: App, _cmd: Selector, info: Id) -> u64 {
+    let drag_operation_none: u64 = 0
+    let drag_operation_copy: u64 = 1
+    provide { Frameworks, std.Unsafe } { if drag_urls(info).is_some() { drag_operation_copy } else { drag_operation_none } }
+}
+
+@c_fn("mmv_drag_perform")
+pub fn drag_perform(app: App, _cmd: Selector, info: Id) -> bool {
+    provide { Frameworks, std.Unsafe } {
+        let .Some(urls) = drag_urls(info) else { return false }
+        // The files open after the drag ends: an alert during the drag would stall Finder.
+        Cocoa.perform_later(app.id(), Runtime.selector(c"openURLs:"), .Some(urls), 0.0)
+        true
+    }
+}
+
+@c_fn("mmv_open_urls")
+pub fn open_urls(app: App, _cmd: Selector, urls: Id) { provide { Frameworks, std.Unsafe, std.sys.SystemFs } { app.urls_open(urls) } }
+
+// Menu and toolbar actions.
+
+@c_fn("mmv_open_document")
+pub fn open_document(app: App, _cmd: Selector, _sender: Option<Id>) { provide { Frameworks, std.Unsafe, std.sys.SystemFs } { app.open_panel_run() } }
+
+@c_fn("mmv_reload_document")
+pub fn reload_document(app: App, _cmd: Selector, _sender: Option<Id>) {
+    provide { Frameworks, std.Unsafe, std.sys.SystemFs } {
+        let .Some(document) = app.document_current() else { return }
+        try { document.reload()? } catch { error => alert_show("The document could not be reloaded.", error) }
+    }
+}
+
+@c_fn("mmv_zoom_in")
+pub fn zoom_in(app: App, _cmd: Selector, _sender: Option<Id>) { provide { Frameworks, std.Unsafe } { app.zoom(.In) } }
+
+@c_fn("mmv_zoom_out")
+pub fn zoom_out(app: App, _cmd: Selector, _sender: Option<Id>) { provide { Frameworks, std.Unsafe } { app.zoom(.Out) } }
+
+@c_fn("mmv_zoom_reset")
+pub fn zoom_reset(app: App, _cmd: Selector, _sender: Option<Id>) { provide { Frameworks, std.Unsafe } { app.zoom(.Reset) } }
+
+@c_fn("mmv_go_back")
+pub fn go_back(app: App, _cmd: Selector, sender: Option<Id>) { provide { Frameworks, std.Unsafe, std.sys.SystemFs } { app.go(sender, .Back) } }
+
+@c_fn("mmv_go_forward")
+pub fn go_forward(app: App, _cmd: Selector, sender: Option<Id>) { provide { Frameworks, std.Unsafe, std.sys.SystemFs } { app.go(sender, .Forward) } }
+
+priv fn App.go(app: App, sender: Option<Id>, direction: history.Direction) needs { AppKit, std.sys.Fs } {
+    let .Some(document) = app.sender_document(sender) else { return }
+    let .Some(path) = document.history_peek(direction) else { return }
+    try { document.history_go(direction)? } catch { error => open_alert_show(path, error) }
+}
+
+@c_fn("mmv_load_remote_images")
+pub fn load_remote_images(app: App, _cmd: Selector, sender: Option<Id>) {
+    provide { Frameworks, std.Unsafe } {
+        if app.sender_document(sender) is .Some(document) { document.images_retry() }
+    }
+}
+
+/// A toolbar button acts on the window of its toolbar, which need not be the key window. A menu item acts
+/// on the key window.
+priv fn App.sender_document(app: App, sender: Option<Id>) -> Option<Document> needs { Runtime, Cocoa } {
+    let .Some(item) = sender else { return app.document_current() }
+    if !Cocoa.is_kind(item, Cocoa.ns_toolbar_item()) { return app.document_current() }
+    let .Some(toolbar) = Cocoa.toolbar(item) else { return .None }
+    app.documents().find { document => Cocoa.toolbar(document.window) == .Some(toolbar) }
+}
+
+@c_fn("mmv_open_recent")
+pub fn open_recent(app: App, _cmd: Selector, item: Id) {
+    provide { Frameworks, std.Unsafe, std.sys.SystemFs } {
+        let .Some(url) = Cocoa.represented_object(item) else { return }
+        if Cocoa.path(url) is .Some(path) { app.path_open(path) }
+    }
+}
+
+@c_fn("mmv_clear_recent")
+pub fn clear_recent(_app: App, _cmd: Selector, _sender: Option<Id>) {
+    provide { Cocoa } { Cocoa.clear_recent_documents(Cocoa.shared_document_controller(Cocoa.ns_document_controller()), .None) }
+}
+
+priv fn recent_urls() -> Id needs { Cocoa } { Cocoa.recent_documents(Cocoa.shared_document_controller(Cocoa.ns_document_controller())) }
+
+/// Document actions need a document, and Back and Forward need a history entry to go to. Opening a file is
+/// always possible.
+@c_fn("mmv_validate_item")
+pub fn validate_item(app: App, _cmd: Selector, item: Id) -> bool {
+    provide { Frameworks, std.Unsafe } {
+        let action = Cocoa.action(item)
+        if action == .Some(Runtime.selector(c"openDocument:")) || action == .Some(Runtime.selector(c"openRecent:")) { return true }
+        if action == .Some(Runtime.selector(c"clearRecent:")) { return Cocoa.count(recent_urls()) > 0 }
+        let .Some(document) = app.sender_document(.Some(item)) else { return false }
+        if action == .Some(Runtime.selector(c"goBack:")) { return document.history_peek(.Back).is_some() }
+        if action == .Some(Runtime.selector(c"goForward:")) { return document.history_peek(.Forward).is_some() }
+        if action == .Some(Runtime.selector(c"loadRemoteImages:")) { return document.with({ mut state => state.images_missing }) }
+        true
+    }
+}
+
+/// Fills the Open Recent menu when it opens, newest document first.
+@c_fn("mmv_recent_menu_update")
+pub fn recent_menu_update(app: App, _cmd: Selector, menu: Id) {
+    provide { Runtime, Cocoa } {
+        Cocoa.remove_all_items(menu)
+        let urls = recent_urls()
+        for index in 0..Cocoa.count(urls) {
+            let url = Cocoa.object_at(urls, index)
+            let .Some(title) = Cocoa.last_path_component(url) else { continue }
+            let item = Cocoa.add_menu_item(menu, title, .Some(Runtime.selector(c"openRecent:")), string(""))
+            Cocoa.set_target(item, app.id())
+            Cocoa.set_represented_object(item, url)
+        }
+        if Cocoa.count(urls) > 0 { Cocoa.add_item(menu, Cocoa.separator_item(Cocoa.ns_menu_item())) }
+        let clear = Cocoa.add_menu_item(menu, string("Clear Menu"), .Some(Runtime.selector(c"clearRecent:")), string(""))
+        Cocoa.set_target(clear, app.id())
+    }
+}
+
+// Window, outline and text view delegates.
+
+@c_fn("mmv_window_will_close")
+pub fn window_will_close(app: App, _cmd: Selector, notification: Id) {
+    provide { Frameworks, std.Unsafe } {
+        let .Some(document) = app.document_of(Cocoa.notification_object(notification)) else { return }
+        document.close()
+        if !app.with({ mut state => state.terminating }) { app.paths_store() }
+    }
+}
+
+@c_fn("mmv_view_frame_changed")
+pub fn view_frame_changed(app: App, _cmd: Selector, notification: Id) {
+    provide { Runtime, Cocoa } {
+        let view = Cocoa.notification_object(notification)
+        if app.documents().find({ document => view == .Some(document.scroll_view) }) is .Some(document) { document.inset_update() }
+    }
+}
+
+@c_fn("mmv_view_bounds_changed")
+pub fn view_bounds_changed(app: App, _cmd: Selector, notification: Id) {
+    provide { Frameworks, std.Unsafe } {
+        let .Some(clip_view) = Cocoa.notification_object(notification) else { return }
+        let view = Cocoa.superview(clip_view)
+        if app.documents().find({ document => view == .Some(document.scroll_view) }) is .Some(document) { document.outline_follow() }
+    }
+}
+
+priv fn App.outline_document(app: App, table: Option<Id>) -> Option<Document> needs { Runtime } {
+    app.documents().find { document => table == .Some(document.outline_view) }
+}
+
+@c_fn("mmv_outline_row_count")
+pub fn outline_row_count(app: App, _cmd: Selector, table: Option<Id>) -> i64 {
+    provide { Runtime } {
+        let .Some(document) = app.outline_document(table) else { return 0 }
+        document.with { mut state => state.headings.len().to_i64() }
+    }
+}
+
+@c_fn("mmv_outline_row_view")
+pub fn outline_row_view(app: App, _cmd: Selector, table: Option<Id>, _column: Option<Id>, row: i64) -> Option<Id> {
+    provide { Runtime, Cocoa } {
+        let .Some(document) = app.outline_document(table) else { return .None }
+        if row < 0 { return .None }
+        let (heading, level_min) = document.with { mut state => (state.headings.get_cloned(row.to_u64()), state.heading_level_min) }
+        let .Some(found) = heading else { return .None }
+        .Some(outline_cell_new(found.title, found.level - level_min))
+    }
+}
+
+priv fn outline_cell_new(title: str, depth: u8) -> Id needs { Cocoa } {
+    let label = Cocoa.label(Cocoa.ns_text_field(), string(title))
+    let line_break_truncate_tail: u64 = 4
+    Cocoa.set_line_break_mode(label, line_break_truncate_tail)
+    Cocoa.set_translates_autoresizing_mask(label, false)
+    Cocoa.set_text_color(label, if depth == 0 { Cocoa.color_label(Cocoa.ns_color()) } else { Cocoa.color_label_secondary(Cocoa.ns_color()) })
+    let cell = new(Cocoa.ns_table_cell_view())
+    Cocoa.add_subview(cell, label)
+    Cocoa.set_text_field(cell, label)
+    let indent = depth.to_u64().to_f64() * 12.0
+    Cocoa.set_active(Cocoa.constraint_equal(Cocoa.leading_anchor(label), Cocoa.leading_anchor(cell), 2.0 + indent), true)
+    Cocoa.set_active(Cocoa.constraint_equal(Cocoa.trailing_anchor(cell), Cocoa.trailing_anchor(label), 2.0), true)
+    Cocoa.set_active(Cocoa.constraint_equal(Cocoa.center_y_anchor(label), Cocoa.center_y_anchor(cell), 0.0), true)
+    cell
+}
+
+@c_fn("mmv_outline_selection_changed")
+pub fn outline_selection_changed(app: App, _cmd: Selector, notification: Id) {
+    provide { Frameworks, std.Unsafe } {
+        let .Some(table) = Cocoa.notification_object(notification) else { return }
+        let .Some(document) = app.outline_document(.Some(table)) else { return }
+        if !document.with({ mut state => state.outline_selecting }) { document.heading_click(Cocoa.selected_row(table)) }
+    }
+}
+
+/// A click on the row that is already selected changes no selection, but still goes to the heading. The
+/// sidebar selects the current section on its own, so this is the common click.
+@c_fn("mmv_outline_clicked")
+pub fn outline_clicked(app: App, _cmd: Selector, table: Id) {
+    provide { Frameworks, std.Unsafe } {
+        if app.outline_document(.Some(table)) is .Some(document) { document.heading_click(Cocoa.clicked_row(table)) }
+    }
+}
+
+/// Where a link in a document leads.
+@derive(Eq, Show)
+priv enum Link {
+    /// A heading or footnote of the same document.
+    Fragment(str)
+    /// An address for the default application.
+    Address(str)
+    /// A local file. The path is still percent-encoded, and can be relative.
+    File { path: str, fragment: str }
+    /// Nothing that a click may open.
+    Refused
+}
+
+/// A document is untrusted input, so a link must not be able to start an arbitrary URL handler: only web
+/// and mail addresses go to another application.
+priv fn link_parse(destination: str) -> Link {
+    if destination.is_empty() { return .Refused }
+    if destination.starts_with("#") { return .Fragment(destination[1..].clone()) }
+    let path_end = std.text.find_byte_from(destination, 0, { byte => byte == '/' || byte == '?' || byte == '#' }) ?? destination.len()
+    let head: view str = destination[..path_end]
+    if std.text.find_sub_in(destination, 0, path_end, ":") is .Some(scheme_end) {
+        let scheme = std.text.ascii_lower_str(destination[..scheme_end].clone())
+        return match scheme {
+            "http" | "https" | "mailto" => .Address(destination.clone())
+            "file" => {
+                let rest: view str = destination[scheme_end + 1..]
+                file_link(if rest.starts_with("//") { rest[2..] } else { rest })
+            }
+            _ => .Refused
+        }
+    }
+    if head.contains("@") && path_end == destination.len() { return .Address("mailto:$destination") }
+    file_link(destination)
+}
+
+priv fn file_link(destination: view str) -> Link {
+    let path_end = std.text.find_byte_from(destination, 0, { byte => byte == '?' || byte == '#' }) ?? destination.len()
+    if path_end == 0 { return .Refused }
+    let fragment = match std.text.find_sub_in(destination, path_end, destination.len(), "#") {
+        .Some(start) => destination[start + 1..].clone()
+        .None => ""
+    }
+    .File { path: destination[..path_end].clone(), fragment }
+}
+
+/// Links inside the document scroll to their heading, links to other Markdown files show them in the same
+/// window, and web and mail links go to the default application.
+@c_fn("mmv_link_clicked")
+pub fn link_clicked(app: App, _cmd: Selector, text_view: Id, link: Id, _character: u64) -> bool {
+    provide { Frameworks, std.Unsafe, std.sys.SystemFs } {
+        // A wide table has a text view of its own, so the window identifies the document.
+        let .Some(document) = app.document_of(Cocoa.window(text_view)) else { return false }
+        if !Cocoa.is_kind(link, Cocoa.ns_string()) { return false }
+        match link_parse(text_of(link)) {
+            .Fragment(fragment) => document.fragment_follow(fragment)
+            .Address(target) => if Cocoa.url_with_string(Cocoa.ns_url(), string(target)) is .Some(url) {
+                let _ = Cocoa.open_url(Cocoa.shared_workspace(Cocoa.ns_workspace()), url)
+            }
+            .File { path, fragment } => document.file_link_open(path, fragment)
+            .Refused => {}
+        }
+        true
+    }
+}
+
+/// Follows a link to a local file, relative to the directory of the document. A Markdown file replaces the
+/// document in the window. Any other file is shown in Finder and not opened: opening it would let a
+/// document run a script or an application with one click.
+priv fn Document.file_link_open(document: Document, encoded: str, fragment: str) needs { AppKit, std.sys.Fs } {
+    let raw = string(encoded)
+    let path = Cocoa.removing_percent_encoding(raw) ?? raw
+    if !Cocoa.is_absolute_path(path) {
+        path = Cocoa.appending_path_component(Cocoa.deleting_last_path_component(string(document.path())), path)
+    }
+    path = Cocoa.standardizing_path(path)
+    let extension = std.text.ascii_lower_str(text_of(Cocoa.path_extension(path)))
+    let text = text_of(path)
+    for index in 0..EXTENSIONS.len() {
+        if EXTENSIONS[index] != extension { continue }
+        if text.is_empty() { return }
+        return try { document.navigate(text, fragment)? } catch { error => open_alert_show(text, error) }
+    }
+    let url = Cocoa.file_url(Cocoa.ns_url(), path)
+    Cocoa.show_in_finder(Cocoa.shared_workspace(Cocoa.ns_workspace()), array([url]))
+}
+
+// Toolbar.
+
+priv struct ToolbarButton {
+    identifier: str
+    label: str
+    symbol: str
+    action: std.ffi.CStr
+    /// The toolbar puts navigational items before the window title.
+    navigational: bool = false
+}
+
+priv fn toolbar_buttons() -> [ToolbarButton; 4] {
+    [
+        ToolbarButton { identifier: "MiniMdViewBack", label: "Back", symbol: "chevron.left", action: c"goBack:", navigational: true }
+        ToolbarButton { identifier: "MiniMdViewForward", label: "Forward", symbol: "chevron.right", action: c"goForward:", navigational: true }
+        ToolbarButton { identifier: "MiniMdViewZoomOut", label: "Zoom Out", symbol: "textformat.size.smaller", action: c"zoomOut:" }
+        ToolbarButton { identifier: "MiniMdViewZoomIn", label: "Zoom In", symbol: "textformat.size.larger", action: c"zoomIn:" }
+    ]
+}
+
+@c_fn("mmv_toolbar_identifiers")
+pub fn toolbar_identifiers(_app: App, _cmd: Selector, _toolbar: Option<Id>) -> Id {
+    provide { Frameworks, std.Unsafe } {
+        array([
+            constant(Constants.toolbar_toggle_sidebar())
+            constant(Constants.toolbar_sidebar_separator())
+            string("MiniMdViewBack")
+            string("MiniMdViewForward")
+            constant(Constants.toolbar_flexible_space())
+            string("MiniMdViewZoomOut")
+            string("MiniMdViewZoomIn")
+        ])
+    }
+}
+
+@c_fn("mmv_toolbar_item")
+pub fn toolbar_item(app: App, _cmd: Selector, _toolbar: Option<Id>, identifier: Id, _inserted: bool) -> Option<Id> {
+    provide { Runtime, Cocoa } {
+        let name = text_of(identifier)
+        let buttons = toolbar_buttons()
+        for index in 0..buttons.len() {
+            if buttons[index].identifier != name { continue }
+            let item = Cocoa.autorelease(Cocoa.init_toolbar_item(Cocoa.alloc(Cocoa.ns_toolbar_item()), identifier))
+            let label = string(buttons[index].label)
+            Cocoa.set_label(item, label)
+            Cocoa.set_tool_tip(item, label)
+            if symbol(buttons[index].symbol) is .Some(image) { Cocoa.set_image(item, image) }
+            Cocoa.set_bordered(item, true)
+            Cocoa.set_navigational(item, buttons[index].navigational)
+            Cocoa.set_target(item, app.id())
+            Cocoa.set_action(item, Runtime.selector(buttons[index].action))
+            return .Some(item)
+        }
+        .None
+    }
+}
+
+// Menu bar.
+
+/// `NSEventModifierFlags`.
+priv const SHIFT: u64 = 1 << 17
+priv const CONTROL: u64 = 1 << 18
+priv const OPTION: u64 = 1 << 19
+priv const COMMAND: u64 = 1 << 20
+
+priv struct Item {
+    /// Empty for a separator.
+    title: str = ""
+    action: std.ffi.CStr = c""
+    key: str = ""
+    modifiers: u64 = COMMAND
+    /// `NSTextFinderAction` for the find commands, which share one action.
+    tag: i64 = 0
+}
+
+priv fn menu_add(bar: Id, title: str, items: [Item]) -> Id needs { Runtime, Cocoa } {
+    let menu = Cocoa.autorelease(Cocoa.init_title(Cocoa.alloc(Cocoa.ns_menu()), string(title)))
+    for item in items {
+        if item.title.is_empty() {
+            Cocoa.add_item(menu, Cocoa.separator_item(Cocoa.ns_menu_item()))
+            continue
+        }
+        let added = Cocoa.add_menu_item(menu, string(item.title), .Some(Runtime.selector(item.action)), string(item.key))
+        Cocoa.set_key_modifiers(added, item.modifiers)
+        Cocoa.set_tag(added, item.tag)
+    }
+    Cocoa.set_submenu(Cocoa.add_menu_item(bar, string(title), .None, string("")), menu)
+    menu
+}
+
+/// Adds File > Open Recent. Its items are made when it opens, from the list of recent documents that
+/// `NSDocumentController` keeps.
+priv fn menu_recent_add(file_menu: Id, controller: Id) needs { Runtime, Cocoa } {
+    let title = string("Open Recent")
+    let menu = Cocoa.autorelease(Cocoa.init_title(Cocoa.alloc(Cocoa.ns_menu()), title))
+    Cocoa.set_delegate(menu, .Some(controller))
+    let item = Cocoa.autorelease(Cocoa.init_menu_item(Cocoa.alloc(Cocoa.ns_menu_item()), title, .None, string("")))
+    Cocoa.set_submenu(item, menu)
+    Cocoa.insert_item(file_menu, item, 1)
+}
+
+priv fn menu_bar_create(application: Id, controller: Id) needs { Runtime, Cocoa } {
+    let bar = new(Cocoa.ns_menu())
+    let _ = menu_add(bar, "mini-md-view", [
+        Item { title: "About mini-md-view", action: c"orderFrontStandardAboutPanel:" }
+        Item {}
+        Item { title: "Hide mini-md-view", action: c"hide:", key: "h" }
+        Item { title: "Hide Others", action: c"hideOtherApplications:", key: "h", modifiers: COMMAND | OPTION }
+        Item { title: "Show All", action: c"unhideAllApplications:" }
+        Item {}
+        Item { title: "Quit mini-md-view", action: c"terminate:", key: "q" }
+    ])
+    let file_menu = menu_add(bar, "File", [
+        Item { title: "Open…", action: c"openDocument:", key: "o" }
+        Item {}
+        Item { title: "Close", action: c"performClose:", key: "w" }
+        Item { title: "Reload", action: c"reloadDocument:", key: "r" }
+        Item {}
+        Item { title: "Print…", action: c"print:", key: "p" }
+    ])
+    menu_recent_add(file_menu, controller)
+    let _ = menu_add(bar, "Edit", [
+        Item { title: "Copy", action: c"copy:", key: "c" }
+        Item { title: "Select All", action: c"selectAll:", key: "a" }
+        Item {}
+        Item { title: "Find…", action: c"performTextFinderAction:", key: "f", tag: 1 }
+        Item { title: "Find Next", action: c"performTextFinderAction:", key: "g", tag: 2 }
+        Item { title: "Find Previous", action: c"performTextFinderAction:", key: "g", modifiers: COMMAND | SHIFT, tag: 3 }
+        Item { title: "Use Selection for Find", action: c"performTextFinderAction:", key: "e", tag: 7 }
+    ])
+    let _ = menu_add(bar, "View", [
+        Item { title: "Show Sidebar", action: c"toggleSidebar:", key: "s", modifiers: COMMAND | CONTROL }
+        Item {}
+        Item { title: "Actual Size", action: c"zoomReset:", key: "0" }
+        Item { title: "Zoom In", action: c"zoomIn:", key: "+" }
+        Item { title: "Zoom Out", action: c"zoomOut:", key: "-" }
+        Item {}
+        Item { title: "Load Remote Images", action: c"loadRemoteImages:" }
+        Item {}
+        Item { title: "Enter Full Screen", action: c"toggleFullScreen:", key: "f", modifiers: COMMAND | CONTROL }
+    ])
+    let _ = menu_add(bar, "Go", [
+        Item { title: "Back", action: c"goBack:", key: "[" }
+        Item { title: "Forward", action: c"goForward:", key: "]" }
+    ])
+    let window_menu = menu_add(bar, "Window", [
+        Item { title: "Minimize", action: c"performMiniaturize:", key: "m" }
+        Item { title: "Zoom", action: c"performZoom:" }
+        Item {}
+        Item { title: "Bring All to Front", action: c"arrangeInFront:" }
+    ])
+    Cocoa.set_main_menu(application, bar)
+    Cocoa.set_windows_menu(application, window_menu)
+}
