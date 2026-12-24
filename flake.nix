@@ -76,7 +76,7 @@
           ];
           buildPhase = ''
             cd blood
-            blood build viewer.main --opt s --lto full -o mini-md-view
+            blood build viewer.main --opt 3 --lto full -o mini-md-view
           '';
           doCheck = true;
           checkPhase = "blood test";
