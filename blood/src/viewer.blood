@@ -182,17 +182,20 @@ pub fn supports_secure_state(_app: App, _cmd: Selector, _sender: Option<Id>) -> 
 priv fn App.path_open(app: App, path: Id) needs { AppKit, std.sys.Fs } {
     let text = text_of(path)
     if text.is_empty() { return }
-    try { app.open(text)? } catch { error => open_alert_show(text, error) }
+    try { app.open(text)? } catch {
+        TooManyDocuments {} => open_alert_show(text, "Too many documents are open. Close a window and try again.")
+        error => open_alert_show(text, "The ${error.reason()}.")
+    }
 }
 
-priv fn open_alert_show(path: str, error: LoadError) needs { Cocoa } {
-    alert_show("“${text_cut(file_name(path), 256)}” could not be opened.", error)
+priv fn open_alert_show(path: str, information: str) needs { Cocoa } {
+    alert_show("“${text_cut(file_name(path), 256)}” could not be opened.", information)
 }
 
-priv fn alert_show(message: str, error: LoadError) needs { Cocoa } {
+priv fn alert_show(message: str, information: str) needs { Cocoa } {
     let alert = new(Cocoa.ns_alert())
     Cocoa.set_message_text(alert, string(message))
-    Cocoa.set_informative_text(alert, string("The ${error.reason()}."))
+    Cocoa.set_informative_text(alert, string(information))
     let _ = Cocoa.run_modal(alert)
 }
 
@@ -253,7 +256,7 @@ pub fn open_document(app: App, _cmd: Selector, _sender: Option<Id>) { provide { 
 pub fn reload_document(app: App, _cmd: Selector, _sender: Option<Id>) {
     provide { Frameworks, std.Unsafe, std.sys.SystemFs } {
         let .Some(document) = app.document_current() else { return }
-        try { document.reload()? } catch { error => alert_show("The document could not be reloaded.", error) }
+        try { document.reload()? } catch { _ => alert_show("The document could not be reloaded.", "The file is missing or is no longer text.") }
     }
 }
 
@@ -275,7 +278,7 @@ pub fn go_forward(app: App, _cmd: Selector, sender: Option<Id>) { provide { Fram
 priv fn App.go(app: App, sender: Option<Id>, direction: history.Direction) needs { AppKit, std.sys.Fs } {
     let .Some(document) = app.sender_document(sender) else { return }
     let .Some(path) = document.history_peek(direction) else { return }
-    try { document.history_go(direction)? } catch { error => open_alert_show(path, error) }
+    try { document.history_go(direction)? } catch { error => open_alert_show(path, "The ${error.reason()}.") }
 }
 
 @c_fn("mmv_load_remote_images")
@@ -509,7 +512,7 @@ priv fn Document.file_link_open(document: Document, encoded: str, fragment: str)
     for index in 0..EXTENSIONS.len() {
         if EXTENSIONS[index] != extension { continue }
         if text.is_empty() { return }
-        return try { document.navigate(text, fragment)? } catch { error => open_alert_show(text, error) }
+        return try { document.navigate(text, fragment)? } catch { error => open_alert_show(text, "The ${error.reason()}.") }
     }
     let url = Cocoa.file_url(Cocoa.ns_url(), path)
     Cocoa.show_in_finder(Cocoa.shared_workspace(Cocoa.ns_workspace()), array([url]))

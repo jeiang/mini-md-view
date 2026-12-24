@@ -76,6 +76,8 @@ pub struct DocumentState {
     images_missing: bool = false
 }
 
+pub struct TooManyDocuments {}
+
 /// Why a file is not shown.
 @derive(Copy, Eq, Show)
 pub enum LoadError {
@@ -83,8 +85,6 @@ pub enum LoadError {
     TooLarge
     /// The file is not valid UTF-8.
     NotText
-    /// `DOCUMENTS_MAX` documents are open.
-    TooMany
 }
 
 /// The words after "the".
@@ -93,7 +93,6 @@ pub fn LoadError.reason(error: LoadError) -> str {
         .Unreadable => "file does not exist or cannot be read"
         .TooLarge => "file is larger than 4 MB"
         .NotText => "file is not UTF-8 text"
-        .TooMany => "limit of $DOCUMENTS_MAX open documents is reached"
     }
 }
 
@@ -162,10 +161,10 @@ priv fn file_name(path: str) -> str { std.path.file_name(path) ?? "" }
 // Opening and closing.
 
 /// Opens the file in a new window, or brings its window to the front when it is already open.
-pub fn App.open(app: App, path: str) needs { AppKit, std.sys.Fs } fails { LoadError } {
+pub fn App.open(app: App, path: str) needs { AppKit, std.sys.Fs } fails { TooManyDocuments, LoadError } {
     let documents = app.documents()
     if documents.find({ document => document.path() == path }) is .Some(open) { return Cocoa.make_key_and_order_front(open.window, .None) }
-    if documents.len() == DOCUMENTS_MAX { fail .TooMany }
+    if documents.len() == DOCUMENTS_MAX { fail TooManyDocuments {} }
     let state = DocumentState { history: history.History.new(), file: file_load(path)? }
     state.history.push(path.clone())
     let document = window_new(app, std.hot.box_new(state))
@@ -287,7 +286,7 @@ pub fn App.paths_store(app: App) needs { Runtime, Cocoa } {
 pub fn App.reopen(app: App) needs { AppKit, std.sys.Fs } {
     let .Some(stored) = Cocoa.string_array_for_key(defaults(), string("OpenDocuments")) else { return }
     let paths = [text_of(Cocoa.object_at(stored, index)) for index in 0..Cocoa.count(stored)]
-    for path in paths { let _ = try app.open(path) }
+    for path in paths { app.open(path) ?? () }
     app.paths_store()
 }
 
