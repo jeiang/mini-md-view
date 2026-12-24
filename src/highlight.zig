@@ -110,11 +110,12 @@ pub fn document_deadline() u64 {
     return clock_gettime_nsec_np(clock_uptime_raw) + document_time_max_ns;
 }
 
-/// A highlighted block. A zoom step or a reload asks for most of the same blocks again.
+/// A block and its spans, or null when it is over a limit. A zoom step or a reload asks for most
+/// of the same blocks again.
 const Known = struct {
     language: Language,
     source: []const u8,
-    spans: []const Span,
+    spans: ?[]const Span,
 };
 
 /// Slots by hash, with linear probing. At least half of them are free.
@@ -152,7 +153,9 @@ pub fn highlight(language: Language, source: []const u8, deadline_document: u64)
         known_spans_count = 0;
     }
     const spans_free = known_spans[known_spans_count..][0..spans_max];
-    const spans = spans_find(language, source, spans_free, deadline_document) orelse return null;
+    const spans = spans_find(language, source, spans_free, deadline_document);
+    // The next build has time again.
+    if (deadline_passed) return null;
     const source_known = known_sources[known_sources_size..][0..source.len];
     @memcpy(source_known, source);
     known_slot(language, source).* = .{
@@ -162,7 +165,7 @@ pub fn highlight(language: Language, source: []const u8, deadline_document: u64)
     };
     known_count += 1;
     known_sources_size += @intCast(source.len);
-    known_spans_count += @intCast(spans.len);
+    if (spans) |found| known_spans_count += @intCast(found.len);
     return spans;
 }
 
@@ -180,9 +183,9 @@ fn spans_find(
     assert(ts_parser_set_language(tree_parser, grammars[index]()));
 
     const now = clock_gettime_nsec_np(clock_uptime_raw);
-    if (now >= deadline_document) return null;
+    deadline_passed = now >= deadline_document;
+    if (deadline_passed) return null;
     deadline = @min(now + block_time_max_ns, deadline_document);
-    deadline_passed = false;
     var source_input = source;
     const tree = ts_parser_parse_with_options(tree_parser, null, .{
         .payload = @ptrCast(&source_input),
