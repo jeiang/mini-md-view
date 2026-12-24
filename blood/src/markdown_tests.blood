@@ -1,0 +1,336 @@
+/// Tests for the Markdown parser. Events are printed in an HTML-like notation and compared.
+namespace markdown
+
+priv fn events_text(document: Document) -> str {
+    let out = std.bytes.Bytes.new()
+    for event in document.events {
+        match event {
+            .BlockquoteStart(alert) => {
+                out.push_str("<quote")
+                out.push_str(match alert {
+                    .None => ""
+                    .Note => " note"
+                    .Tip => " tip"
+                    .Important => " important"
+                    .Warning => " warning"
+                    .Caution => " caution"
+                })
+                out.push_byte('>')
+            }
+            .BlockquoteEnd => out.push_str("</quote>")
+            .ListStart(list) => {
+                out.push_str(if list.ordered { "<ol" } else { "<ul" })
+                if !list.tight { out.push_str(" loose ") }
+                out.push_u64(list.start.to_u64())
+                out.push_byte('>')
+            }
+            .ListEnd => out.push_str("</list>")
+            .ItemStart(task) => out.push_str(match task { .None => "<li>", .Unchecked => "<li todo>", .Checked => "<li done>" })
+            .ItemEnd => out.push_str("</li>")
+            .ParagraphStart => out.push_str("<p>")
+            .ParagraphEnd => out.push_str("</p>")
+            .HeadingStart(level) => push_number(mut out, "<h", level.to_u32())
+            .HeadingEnd => out.push_str("</h>")
+            .CodeBlockStart(info) => push_span(mut out, "<pre ", document.at(info), ">")
+            .CodeLine(line) => push_span(mut out, "", document.at(line), "|")
+            .CodeBlockEnd => out.push_str("</pre>")
+            .ThematicBreak => out.push_str("<hr>")
+            .TableStart(columns) => push_number(mut out, "<table ", columns)
+            .TableEnd => out.push_str("</table>")
+            .RowStart(header) => out.push_str(if header { "<tr head>" } else { "<tr>" })
+            .RowEnd => out.push_str("</tr>")
+            .CellStart(align) => out.push_str(match align {
+                .Default => "<td default>"
+                .Left => "<td left>"
+                .Center => "<td center>"
+                .Right => "<td right>"
+            })
+            .CellEnd => out.push_str("</td>")
+            .FootnoteStart(number) => push_number(mut out, "<fn ", number)
+            .FootnoteEnd => out.push_str("</fn>")
+            .FootnoteReference(number) => push_number(mut out, "<ref ", number)
+            .Text(text) => out.push_bytes(document.at(text))
+            .Code(code) => push_span(mut out, "<code>", document.at(code), "</code>")
+            .SoftBreak => out.push_str("<soft>")
+            .HardBreak => out.push_str("<br>")
+            .EmphasisStart => out.push_str("<em>")
+            .EmphasisEnd => out.push_str("</em>")
+            .StrongStart => out.push_str("<b>")
+            .StrongEnd => out.push_str("</b>")
+            .StrikeStart => out.push_str("<s>")
+            .StrikeEnd => out.push_str("</s>")
+            .LinkStart(destination) => push_span(mut out, "<a ", document.at(destination), ">")
+            .LinkEnd => out.push_str("</a>")
+            .ImageStart(image) => {
+                push_span(mut out, "<img ", document.at(image.source), "")
+                if image.width > 0 || image.height > 0 { out.push_str(" ${image.width}x${image.height}") }
+                out.push_byte('>')
+            }
+            .ImageEnd => out.push_str("</img>")
+        }
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn push_number(mut out: std.bytes.Bytes, start: str, number: u32) {
+    out.push_str(start)
+    out.push_u64(number.to_u64())
+    out.push_byte('>')
+}
+
+priv fn push_span(mut out: std.bytes.Bytes, start: str, bytes: [u8], end: str) {
+    out.push_str(start)
+    out.push_bytes(bytes)
+    out.push_str(end)
+}
+
+priv fn check_events(source: str, expected: str) {
+    let document = parse(std.bytes.of_str(source))
+    assert !document.truncated
+    assert events_text(document) == expected
+}
+
+/// Whether start and end events nest properly.
+priv fn balanced(events: [Event]) -> bool {
+    let ends: Vec<Event> = []
+    for event in events {
+        match event {
+            .BlockquoteStart(_) => ends.push(.BlockquoteEnd)
+            .ListStart(_) => ends.push(.ListEnd)
+            .ItemStart(_) => ends.push(.ItemEnd)
+            .ParagraphStart => ends.push(.ParagraphEnd)
+            .HeadingStart(_) => ends.push(.HeadingEnd)
+            .CodeBlockStart(_) => ends.push(.CodeBlockEnd)
+            .TableStart(_) => ends.push(.TableEnd)
+            .RowStart(_) => ends.push(.RowEnd)
+            .CellStart(_) => ends.push(.CellEnd)
+            .FootnoteStart(_) => ends.push(.FootnoteEnd)
+            .EmphasisStart => ends.push(.EmphasisEnd)
+            .StrongStart => ends.push(.StrongEnd)
+            .StrikeStart => ends.push(.StrikeEnd)
+            .LinkStart(_) => ends.push(.LinkEnd)
+            .ImageStart(_) => ends.push(.ImageEnd)
+            .CodeLine(_) | .ThematicBreak | .FootnoteReference(_) | .Text(_) | .Code(_) | .SoftBreak | .HardBreak => {}
+            _ => if ends.try_pop() != .Some(event) { return false }
+        }
+    }
+    ends.is_empty()
+}
+
+/// Parses every prefix of the sample, and the sample with every byte replaced by each mutation.
+priv fn check_robust(sample: [u8], mutations: [u8]) {
+    for length in 0..=sample.len() {
+        let document = parse(std.slice.to_vec(sample[..length]))
+        assert !document.truncated
+        assert balanced(document.events)
+    }
+    for index in 0..sample.len() {
+        for mutation in mutations {
+            let source = std.slice.to_vec(sample)
+            source[index] = mutation
+            assert balanced(parse(move source).events)
+        }
+    }
+}
+
+test "paragraphs and headings" {
+    check_events("hello\nworld\n\nnext", "<p>hello<soft>world</p><p>next</p>")
+    check_events("# One\n## Two ##\n#nope", "<h1>One</h><h2>Two</h><p>#nope</p>")
+    check_events("Title\n=====\nSub\n---\n", "<h1>Title</h><h2>Sub</h>")
+    check_events("a\n\n---\n\nb", "<p>a</p><hr><p>b</p>")
+    check_events("line  \nbreak\\\nagain", "<p>line<br>break<br>again</p>")
+}
+
+test "emphasis" {
+    check_events("*a* **b** ***c*** ~~d~~", "<p><em>a</em> <b>b</b> <em><b>c</b></em> <s>d</s></p>")
+    check_events("snake_case_name and _em_", "<p>snake_case_name and <em>em</em></p>")
+    check_events("**a *b* c**", "<p><b>a <em>b</em> c</b></p>")
+    check_events("2 * 3 * 4", "<p>2 * 3 * 4</p>")
+    check_events("\\*not\\* `co*de` ``a ` b``", "<p>*not* <code>co*de</code> <code>a ` b</code></p>")
+    check_events("*unclosed", "<p>*unclosed</p>")
+}
+
+test "links and images" {
+    check_events("[text](http://a.b/c \"title\") end", "<p><a http://a.b/c>text</a> end</p>")
+    check_events("![alt *x*](img.png)", "<p><img img.png>alt <em>x</em></img></p>")
+    check_events(
+        "[ref][id] [id] [no]\n\n[id]: <http://x.y>",
+        "<p><a http://x.y>ref</a> <a http://x.y>id</a> [no]</p>"
+    )
+    check_events(
+        "see https://a.b/c. and <http://d.e>",
+        "<p>see <a https://a.b/c>https://a.b/c</a>. and <a http://d.e>http://d.e</a></p>"
+    )
+    check_events("[a](b) ] [", "<p><a b>a</a> ] [</p>")
+    check_events("[![badge](i.svg)](http://x)", "<p><a http://x><img i.svg>badge</img></a></p>")
+    check_events("&amp; &#65; &#x1F600; &nope;", "<p>& A \u{1F600} &nope;</p>")
+}
+
+test "lists" {
+    check_events("- a\n- b\n", "<ul1><li><p>a</p></li><li><p>b</p></li></list>")
+    check_events("- a\n\n- b\n", "<ul loose 1><li><p>a</p></li><li><p>b</p></li></list>")
+    check_events(
+        "1. a\n   - x\n   - y\n2. b",
+        "<ol1><li><p>a</p><ul1><li><p>x</p></li><li><p>y</p></li></list></li><li><p>b</p></li></list>"
+    )
+    check_events("- [ ] todo\n- [x] done", "<ul1><li todo><p>todo</p></li><li done><p>done</p></li></list>")
+    check_events("- a\nlazy\n\npara", "<ul1><li><p>a<soft>lazy</p></li></list><p>para</p>")
+    check_events("- a\n+ b", "<ul1><li><p>a</p></li></list><ul1><li><p>b</p></li></list>")
+    check_events(
+        "- a\n\n1. b\n2. c",
+        "<ul1><li><p>a</p></li></list><ol1><li><p>b</p></li><li><p>c</p></li></list>"
+    )
+    check_events("text\n- item", "<p>text</p><ul1><li><p>item</p></li></list>")
+    check_events("text\n2. not a list", "<p>text<soft>2. not a list</p>")
+}
+
+test "blockquotes and code" {
+    check_events("> a\n> b\n\nc", "<quote><p>a<soft>b</p></quote><p>c</p>")
+    check_events(
+        "> - a\n>   b\n> > c",
+        "<quote><ul1><li><p>a<soft>b</p></li></list><quote><p>c</p></quote></quote>"
+    )
+    check_events("```zig\nconst a = 1;\n\n  b\n```\nx", "<pre zig>const a = 1;||  b|</pre><p>x</p>")
+    check_events("    code\n\n    more\n\nx", "<pre >code||more|</pre><p>x</p>")
+    check_events("- item\n  ```\n  in\n  ```", "<ul1><li><p>item</p><pre >in|</pre></li></list>")
+    check_events("```\nunclosed", "<pre >unclosed|</pre>")
+}
+
+test "tables" {
+    check_events(
+        "| a | b |\n|:--|--:|\n| 1 | `x\\|y` |\n| only |\n\nafter",
+        "<table 2><tr head><td left>a</td><td right>b</td></tr><tr><td left>1</td><td right><code>x\\|y</code></td></tr><tr><td left>only</td><td right></td></tr></table><p>after</p>"
+    )
+    check_events("a | b\n--|--", "<table 2><tr head><td default>a</td><td default>b</td></tr></table>")
+    check_events("a | b\n---", "<h2>a | b</h>")
+}
+
+test "footnotes" {
+    check_events(
+        "A[^b] and[^a] again[^B].\n\n[^a]: First.\n[^b]: Second *x*.\n",
+        "<p>A<ref 1> and<ref 2> again<ref 1>.</p><hr><fn 1><p>Second <em>x</em>.</p></fn><fn 2><p>First.</p></fn>"
+    )
+    check_events(
+        "[^n]: One\n    two\n\n    Para.\n\n        code\nAfter[^n]",
+        "<p>After<ref 1></p><hr><fn 1><p>One<soft>two</p><p>Para.</p><pre >code|</pre></fn>"
+    )
+    check_events("Text\n[^n]: Note\n\n[^n]", "<p>Text</p><p><ref 1></p><hr><fn 1><p>Note</p></fn>")
+    check_events(
+        "- a\n[^n]: Note\n\nb[^n]",
+        "<ul1><li><p>a</p></li></list><p>b<ref 1></p><hr><fn 1><p>Note</p></fn>"
+    )
+    check_events("[^u]: Unused\n\nNo[^x] [^] x[^a b]", "<p>No[^x] [^] x[^a b]</p>")
+    check_events("[^a]: One\n[^A]: Two\n\nx[^a]", "<p>x<ref 1></p><hr><fn 1><p>One</p></fn>")
+    check_events("[^a]:\n\nx[^a]", "<p>x<ref 1></p><hr><fn 1></fn>")
+    check_events(" [^a]: x\n\n[^a]", "<p>[^a]: x</p><p>[^a]</p>")
+    check_events("```\n[^a]: x\n```\n[^a]", "<pre >[^a]: x|</pre><p>[^a]</p>")
+    check_events("<!--\n[^a]: x\n-->\n[^a]", "<p>[^a]</p>")
+    check_events("`[^a]` [^a]\n\n[^a]: x", "<p><code>[^a]</code> <ref 1></p><hr><fn 1><p>x</p></fn>")
+    check_events("> q[^a]\n\n[^a]: x[^a]", "<quote><p>q<ref 1></p></quote><hr><fn 1><p>x<ref 1></p></fn>")
+    // Numbers follow the order in which references are parsed.
+    check_events(
+        "[^a]: x[^b]\n[^b]: y\n\nz[^a]",
+        "<p>z<ref 2></p><hr><fn 1><p>y</p></fn><fn 2><p>x<ref 1></p></fn>"
+    )
+    check_events("[link [^a]](u)\n\n[^a]: x", "<p><a u>link <ref 1></a></p><hr><fn 1><p>x</p></fn>")
+}
+
+test "HTML comments" {
+    check_events("a <!-- hidden --> b", "<p>a  b</p>")
+    check_events("a <!-- one\ntwo --> b", "<p>a  b</p>")
+    check_events("a\n\n<!--\nhidden\n\n[r]: <u>\nhidden -->\nb [r]", "<p>a</p><p>b [r]</p>")
+    check_events("<!-- one line --> rest\nb", "<p>b</p>")
+    check_events("a\n<!-- in paragraph -->\nb", "<p>a<soft><soft>b</p>")
+    check_events("a\n\n<!-- open\n\n# hidden", "<p>a</p>")
+    check_events("> <!--\n> x\n\ny", "<quote></quote><p>y</p>")
+    check_events("a <!-- open", "<p>a <!-- open</p>")
+    check_events("`<!-- x -->`", "<p><code><!-- x --></code></p>")
+    check_events("```\n<!--\n```\nb", "<pre ><!--|</pre><p>b</p>")
+    assert parse(b"<!--\nmany words here\n-->\none two").word_count == 2
+}
+
+test "HTML tags" {
+    check_events("a<br>b<br/>c<BR />d", "<p>a<br>b<br>c<br>d</p>")
+    check_events("a<br x>b</br>", "<p>a<br x>b</br></p>")
+    check_events(
+        "<img src=\"a.png\" alt=\"A b\"> <IMG SRC='b c.png' width=96> <img src=d.png height=\"20\">",
+        "<p><img a.png>A b</img> <img b c.png 96x0></img> <img d.png 0x20></img></p>"
+    )
+    check_events(
+        "<img src=\"a.png\" width=\"50%\" height=\"10em\"/> <img alt=\"x\"> <img src=\"\">",
+        "<p><img a.png></img> <img alt=\"x\"> <img src=\"\"></p>"
+    )
+    check_events("<img\nsrc=\"a.png\"\nwidth=8 height=9>", "<p><img a.png 8x9></img></p>")
+    check_events("<img src=\"a.png\" alt=\"x>", "<p><img src=\"a.png\" alt=\"x></p>")
+    check_events("<a href=\"http://x\">link *em*</a> end", "<p><a http://x>link <em>em</em></a> end</p>")
+    check_events("<A HREF='#t'>t</A>", "<p><a #t>t</a></p>")
+    check_events("<a href=\"x\">open", "<p><a href=\"x\">open</p>")
+    check_events("close</a>", "<p>close</a></p>")
+    check_events("<a name=\"x\">t</a>", "<p><a name=\"x\">t</a></p>")
+    check_events("<a href=x>a\n\nb</a>", "<p><a href=x>a</p><p>b</a></p>")
+    check_events("*a <a href=x>b* c</a>", "<p>*a <a x>b* c</a></p>")
+    check_events("[a <a href=x>b](u) c</a>", "<p><a u>a <a href=x>b</a> c</a></p>")
+    check_events("<a href=x>[a](u)</a>", "<p><a x>a</a></p>")
+    check_events("<a href=x><img src=i.png></a>", "<p><a x><img i.png></img></a></p>")
+    check_events(
+        "<p align=\"center\">\n  <img src=\"icon.png\" width=\"96\">\n</p>",
+        "<p><img icon.png 96x0></img></p>"
+    )
+    check_events("<div align=\"center\">\n\n# T\n\n</div>", "<h1>T</h>")
+    check_events("a <span class=x>*b*</span> <center>c</center>", "<p>a <em>b</em> c</p>")
+    check_events("a\n<div>\nb", "<p>a<soft>b</p>")
+    check_events("<picture><img src=p.png></picture>", "<p><img p.png></img></p>")
+    check_events("<details><summary>s</summary>", "<p><details><summary>s</summary></p>")
+    check_events("<span", "<p><span</p>")
+    check_events("<span x=\"1\"y>a", "<p><span x=\"1\"y>a</p>")
+    check_events("`<br><img src=a> <a href=b>c</a>`", "<p><code><br><img src=a> <a href=b>c</a></code></p>")
+    check_events("```\n<img src=a>\n<p>\n```", "<pre ><img src=a>|<p>|</pre>")
+}
+
+test "alerts" {
+    check_events("> [!NOTE]\n> Body *x*.", "<quote note><p>Body <em>x</em>.</p></quote>")
+    check_events("> [!tip]  \n> a", "<quote tip><p>a</p></quote>")
+    check_events("> [!Important]\n>\n> a", "<quote important><p>a</p></quote>")
+    check_events("> [!WARNING]\n> - a", "<quote warning><ul1><li><p>a</p></li></list></quote>")
+    check_events("> [!CAUTION]", "<quote caution></quote>")
+    check_events("> [!x]\n> a", "<quote><p>[!x]<soft>a</p></quote>")
+    check_events("> [!NOTE] a", "<quote><p>[!NOTE] a</p></quote>")
+    check_events("> a\n> [!NOTE]", "<quote><p>a<soft>[!NOTE]</p></quote>")
+    check_events("- > [!TIP]\n  > a", "<ul1><li><quote tip><p>a</p></quote></li></list>")
+    check_events("> > [!NOTE]\n> > a", "<quote><quote note><p>a</p></quote></quote>")
+    check_events("    > [!NOTE]", "<pre >> [!NOTE]|</pre>")
+    check_events("`> [!NOTE]`", "<p><code>> [!NOTE]</code></p>")
+}
+
+test "front matter" {
+    check_events("---\ntitle: A\ntags: [x]\n---\n# T", "<pre yaml>title: A|tags: [x]|</pre><h1>T</h>")
+    check_events("---\r\na: 1\r\n...\r\nb", "<pre yaml>a: 1|</pre><p>b</p>")
+    check_events("---\n---\nb", "<pre yaml></pre><p>b</p>")
+    check_events("---\na: 1\n\nb", "<hr><p>a: 1</p><p>b</p>")
+    check_events("x\n\n---\na: 1\n---\n", "<p>x</p><hr><h2>a: 1</h>")
+    check_events("---\n[r]: <u>\n---\n[r]", "<pre yaml>[r]: <u>|</pre><p>[r]</p>")
+    assert parse(b"---\nmany words here\n---\none two").word_count == 2
+}
+
+test "every prefix and every single-byte mutation parses" {
+    check_robust(
+        "# T\n> - [x] *a* **b** `c` [d](e) ![f](g)\n>   1. x\n\n```m\ny\n```\n| a | b |\n|---|:-:|\n| 1 | 2 |\n\n[r]: <u>\n<br>&amp;~~z~~ https://q.r\n",
+        "*_`[]()<>!#-|~&\\ \n"
+    )
+}
+
+test "extensions survive every prefix and every single-byte mutation" {
+    check_robust(
+        "---\na: b\n---\n> [!NOTE]\n> n[^x]\n\n<!--\nc\n-->\n<p align=\"center\"><img src='i.png' width=9 alt=\"q\"></p>\n<a href=\"u\">*l*</a> t[^y]\n\n[^x]: one\n    two[^y]\n\n- i\n[^y]: three\n",
+        "[]^:<>!-\"'= \n"
+    )
+}
+
+test "pathological input stays bounded" {
+    let patterns: [str; 8] = ["*a ", "[", "`` ` ", "> ", "- ", "](", "a_b ", "|"]
+    for pattern in patterns {
+        let source: Vec<u8> = []
+        while source.len() < 262_144 { source.push_bytes(pattern) }
+        assert balanced(parse(move source).events)
+    }
+}

@@ -1,0 +1,52 @@
+/// The back and forward history of a window: the files that it showed and where each was scrolled
+/// to.
+namespace history
+
+priv const ENTRIES_MAX: u64 = 32
+
+pub struct Entry {
+    pub path: str
+    /// The vertical origin of the visible area when the window left this entry.
+    pub scroll: f64 = 0.0
+}
+
+@derive(Copy, Eq)
+pub enum Direction { Back, Forward }
+
+/// When it is full, a new entry drops the oldest one.
+pub struct History {
+    priv entries: Vec<Entry>
+    /// The current entry, counted from the oldest.
+    priv index: u64
+}
+
+pub fn History.new() -> History { History { entries: [], index: 0 } }
+
+/// Adds an entry after the current one and makes it current. The entries in front of the current one
+/// go away.
+pub fn History.push(mut h: History, move path: str) {
+    h.entries.truncate(h.index + 1)
+    if h.entries.len() == ENTRIES_MAX { h.entries.drop_front(1) }
+    h.entries.push(Entry { path })
+    h.index = h.entries.len() - 1
+}
+
+/// The current entry, or `.None` before the first `push`.
+pub fn History.current(h: History) -> Option<view Entry> { h.entries.get_view(h.index) }
+
+pub fn History.scroll_set(mut h: History, scroll: f64) {
+    if h.index < h.entries.len() { h.entries[h.index].scroll = scroll }
+}
+
+/// The entry one step in the direction, or `.None` when there is none.
+pub fn History.peek(h: History, direction: Direction) -> Option<view Entry> {
+    if direction is .Back && h.index == 0 { return .None }
+    h.entries.get_view(h.stepped(direction))
+}
+
+/// Goes one step in the direction. `peek` must find an entry there.
+pub fn History.step(mut h: History, direction: Direction) requires h.peek(direction).is_some() { h.index = h.stepped(direction) }
+
+priv fn History.stepped(h: History, direction: Direction) -> u64 {
+    match direction { .Back => h.index - 1, .Forward => h.index + 1 }
+}

@@ -1,0 +1,34 @@
+namespace history
+
+priv fn path_of(entry: Option<view Entry>) -> str {
+    let .Some(found) = entry else { return "none" }
+    found.path.clone()
+}
+
+test "moves back and forward and drops forward entries on push" {
+    let h = History.new()
+    h.push("a.md")
+    assert h.peek(.Back).is_none() && h.peek(.Forward).is_none()
+    h.scroll_set(10.0)
+    h.push("b.md")
+    h.push("c.md")
+    h.step(.Back)
+    assert path_of(h.current()) == "b.md"
+    h.step(.Back)
+    assert path_of(h.current()) == "a.md"
+    if h.current() is .Some(entry) { assert entry.scroll == 10.0 }
+    assert path_of(h.peek(.Forward)) == "b.md"
+    h.push("d.md")
+    assert h.peek(.Forward).is_none()
+    h.step(.Back)
+    assert path_of(h.current()) == "a.md"
+}
+
+test "drops the oldest entry when full" {
+    let h = History.new()
+    for index in 0..ENTRIES_MAX + 3 { h.push("$index.md") }
+    assert path_of(h.current()) == "34.md"
+    for _ in 1..ENTRIES_MAX { h.step(.Back) }
+    assert path_of(h.current()) == "3.md"
+    assert h.peek(.Back).is_none()
+}

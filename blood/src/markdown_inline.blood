@@ -1,0 +1,818 @@
+/// Markdown inline parser: one block of text to inline events.
+///
+/// It works in three passes over a token array, without recursion:
+/// 1. Scan the text into tokens. Links are resolved here, with a backward search for the opener.
+/// 2. Match emphasis delimiters, which records on each delimiter run the spans it opens and closes.
+/// 3. Emit events in token order.
+///
+/// Entities are decoded in place, which works because an entity is never shorter than its UTF-8
+/// encoding.
+///
+/// HTML is interpreted only for a small subset: comments are hidden, `<br>` is a line break, `<img>`
+/// is an image, `<a href>` is a link, and the wrapper tags `p`, `div`, `span`, `center` and
+/// `picture` are dropped. Any other tag is text.
+namespace markdown
+
+priv const TOKENS_MAX: u64 = 32_768
+/// Spans that one delimiter run can open or close. Further delimiters stay literal.
+priv const MARKS_MAX: u32 = 4
+/// How far back a closing delimiter searches for its opener, in tokens.
+priv const OPENER_DISTANCE_MAX: u64 = 1024
+priv const CODE_SPAN_SIZE_MAX: u32 = 65_536
+priv const ENTITY_SIZE_MAX: u32 = 32
+priv const HTML_TAG_SIZE_MAX: u32 = 2048
+priv const FOOTNOTE_LABEL_SIZE_MAX: u32 = 128
+
+@derive(Copy, Eq)
+priv enum Mark { Emphasis, Strong, Strike }
+
+@derive(Copy, Eq)
+priv enum Kind {
+    Text
+    Code
+    SoftBreak
+    HardBreak
+    Delimiter
+    /// `[` or `![` that has not found its closing bracket yet.
+    LinkOpen
+    ImageOpen
+    /// `<a href>` that has not found its `</a>` yet.
+    AnchorOpen
+    LinkStart
+    LinkEnd
+    ImageStart
+    ImageEnd
+    /// `[^label]` with a footnote definition.
+    Footnote
+    /// A token that was cancelled, such as an autolink inside a link.
+    Skip
+}
+
+/// The marks that a delimiter run opens or closes, in the order of the matches.
+@derive(Copy)
+priv struct Marks { items: [Mark; 4] = [.Emphasis, .Emphasis, .Emphasis, .Emphasis], count: u32 = 0 }
+
+priv fn Marks.add(mut marks: Marks, mark: Mark) {
+    marks.items[marks.count] = mark
+    marks.count += 1
+}
+
+@derive(Copy)
+priv struct Token {
+    kind: Kind
+    /// Byte range in the text.
+    start: u32
+    end: u32
+    destination: Span = Span {}
+    /// Images only: the display size in pixels, or zero when the source does not give it.
+    width: u32 = 0
+    height: u32 = 0
+    /// Footnotes only: the index of the footnote.
+    footnote: u32 = 0
+    /// Delimiters only: the delimiter character, and how many are not yet matched.
+    marker: u8 = 0
+    count: u32 = 0
+    can_open: bool = false
+    can_close: bool = false
+    /// Delimiters and bracket openers: whether the token can still take part in a match.
+    active: bool = true
+    opens: Marks = Marks {}
+    closes: Marks = Marks {}
+}
+
+/// Turns `text` into tokens in `Parser.tokens`.
+priv struct Scanner {
+    text: Span
+    position: u32
+    /// Start of the pending run of plain text.
+    run_start: u32
+    /// Bracket openers that have not been matched or cancelled.
+    opener_count: u32 = 0
+    overflow: bool = false
+}
+
+@derive(Copy)
+priv struct Target { destination: Span, end: u32 }
+
+/// Appends the events of a block of text. A block that needs more than `free` events is plain text.
+priv fn inlines_parse(mut p: Parser, text: Span, free: u32) {
+    p.tokens.clear()
+    let s = Scanner { text, position: text.start, run_start: text.start }
+    s.scan(mut p)
+    emphasis_process(mut p.tokens, 0)
+
+    let events_needed: u32 = 0
+    for token in p.tokens { events_needed += token.event_count() }
+    if s.overflow || events_needed > free {
+        // The block is too complex: show it as plain text instead of dropping it.
+        if free > 0 { text_emit(mut p, text) }
+        p.truncated = true
+        return
+    }
+    for index in 0..p.tokens.len() {
+        let token = p.tokens[index]
+        token_emit(mut p, token)
+    }
+}
+
+priv fn Scanner.token_add(mut s: Scanner, mut p: Parser, token: Token) {
+    if p.tokens.len() == TOKENS_MAX { s.overflow = true } else { p.tokens.push(token) }
+}
+
+/// Emits the pending text up to `end`. The caller then moves `run_start`.
+priv fn Scanner.run_flush(mut s: Scanner, mut p: Parser, end: u32) {
+    if end <= s.run_start { return }
+    s.token_add(mut p, Token { kind: .Text, start: s.run_start, end })
+    s.run_start = end
+}
+
+/// Moves past a construct that produced tokens, so that the next text run starts after it.
+priv fn Scanner.advance_to(mut s: Scanner, position: u32) {
+    s.position = position
+    s.run_start = position
+}
+
+priv fn Scanner.byte_at(s: Scanner, bytes: [u8], position: u32) -> u8 {
+    if position < s.text.end { bytes[position] } else { 0 }
+}
+
+/// The text from the position on.
+priv fn Scanner.rest(s: Scanner) -> Span { Span { start: s.position, end: s.text.end } }
+
+priv fn Scanner.scan(mut s: Scanner, mut p: Parser) {
+    while s.position < s.text.end && !s.overflow {
+        match p.bytes[s.position] {
+            '\\' => s.scan_escape(mut p)
+            '`' => s.scan_code(mut p)
+            '*' | '_' | '~' => s.scan_delimiter(mut p)
+            '[' => if !s.scan_footnote(mut p) { s.scan_bracket_open(mut p, .LinkOpen, 1) }
+            '!' => if s.byte_at(p.bytes, s.position + 1) == '[' { s.scan_bracket_open(mut p, .ImageOpen, 2) } else { s.position += 1 }
+            ']' => s.scan_bracket_close(mut p)
+            '<' => s.scan_angle(mut p)
+            '&' => s.scan_entity(mut p)
+            '\n' => s.scan_break(mut p)
+            ':' => s.scan_url(mut p)
+            _ => s.position += 1
+        }
+    }
+    if !s.overflow { s.run_flush(mut p, s.text.end) }
+}
+
+priv fn Scanner.scan_escape(mut s: Scanner, mut p: Parser) {
+    let next = s.byte_at(p.bytes, s.position + 1)
+    if next == '\n' {
+        s.run_flush(mut p, s.position)
+        s.token_add(mut p, Token { kind: .HardBreak, start: s.position, end: s.position })
+        s.advance_to(s.position + 2)
+    } else if is_punctuation(next) {
+        // Drop the backslash. The escaped character starts the next text run.
+        s.run_flush(mut p, s.position)
+        s.run_start = s.position + 1
+        s.position += 2
+    } else {
+        s.position += 1
+    }
+}
+
+priv fn Scanner.scan_code(mut s: Scanner, mut p: Parser) {
+    let open_start = s.position
+    let length = run_length(p.bytes, s.rest(), '`')
+    let content = Span { start: open_start + length, end: open_start + length }
+    let search_end = std.num.min(s.text.end, content.start + CODE_SPAN_SIZE_MAX)
+    while content.end < search_end {
+        if p.bytes[content.end] != '`' {
+            content.end += 1
+            continue
+        }
+        let close_length = run_length(p.bytes, Span { start: content.end, end: s.text.end }, '`')
+        if close_length != length {
+            content.end += close_length
+            continue
+        }
+        s.run_flush(mut p, open_start)
+        let blank = true
+        for at in content.start..content.end {
+            if p.bytes[at] == '\n' { p.bytes[at] = ' ' }
+            if p.bytes[at] != ' ' { blank = false }
+        }
+        let close = content.end
+        if !blank && content.len() >= 2 && p.bytes[content.start] == ' ' && p.bytes[content.end - 1] == ' ' {
+            content = Span { start: content.start + 1, end: content.end - 1 }
+        }
+        s.token_add(mut p, Token { kind: .Code, start: content.start, end: content.end })
+        return s.advance_to(close + length)
+    }
+    s.position += length
+}
+
+priv fn Scanner.scan_delimiter(mut s: Scanner, mut p: Parser) {
+    let marker = p.bytes[s.position]
+    let length = std.num.min(run_length(p.bytes, s.rest(), marker), 255)
+    let before = if s.position == s.text.start { ' ' } else { p.bytes[s.position - 1] }
+    let after = s.byte_at(p.bytes, s.position + length)
+    let after_space = after == 0 || is_space(after)
+    let before_space = is_space(before)
+    let after_punctuation = is_punctuation(after)
+    let before_punctuation = is_punctuation(before)
+    let left = !after_space && (!after_punctuation || before_space || before_punctuation)
+    let right = !before_space && (!before_punctuation || after_space || after_punctuation)
+    // Underscores inside a word are not emphasis, so that snake_case stays intact.
+    let can_open = if marker == '_' { left && (!right || before_punctuation) } else { left }
+    let can_close = if marker == '_' { right && (!left || after_punctuation) } else { right }
+    if (!can_open && !can_close) || (marker == '~' && length > 2) {
+        s.position += length
+        return
+    }
+    let end = s.position + length
+    s.run_flush(mut p, s.position)
+    s.token_add(mut p, Token { kind: .Delimiter, start: s.position, end, marker, count: length, can_open, can_close })
+    s.advance_to(end)
+}
+
+priv fn Scanner.scan_footnote(mut s: Scanner, mut p: Parser) -> bool {
+    let .Some(label) = footnote_label_match(p.bytes, s.rest()) else { return false }
+    let .Some(index) = footnote_find(p, label) else { return false }
+    s.run_flush(mut p, s.position)
+    s.token_add(mut p, Token { kind: .Footnote, start: s.position, end: label.end + 1, footnote: index.to_u32() })
+    s.advance_to(label.end + 1)
+    true
+}
+
+priv fn Scanner.scan_bracket_open(mut s: Scanner, mut p: Parser, kind: Kind, length: u32) {
+    s.run_flush(mut p, s.position)
+    s.token_add(mut p, Token { kind, start: s.position, end: s.position + length })
+    if !s.overflow { s.opener_count += 1 }
+    s.advance_to(s.position + length)
+}
+
+priv fn Scanner.scan_bracket_close(mut s: Scanner, mut p: Parser) {
+    let .Some(opener_index) = s.opener_find(p) else {
+        s.position += 1
+        return
+    }
+    let opener = p.tokens[opener_index]
+    s.opener_count -= 1
+    let label = Span { start: opener.end, end: s.position }
+    let found: Option<Target> = if opener.active { s.target_parse(p, label) } else { .None }
+    let .Some(target) = found else {
+        p.tokens[opener_index].kind = .Text
+        s.position += 1
+        return
+    }
+    s.run_flush(mut p, s.position)
+    let image = opener.kind is .ImageOpen
+    emphasis_process(mut p.tokens, opener_index + 1)
+    for index in (opener_index + 1)..p.tokens.len() {
+        p.tokens[index].active = false
+        // A link cannot contain another link, which only an autolink could create here.
+        if !image && p.tokens[index].kind is .LinkStart | .LinkEnd { p.tokens[index].kind = .Skip }
+    }
+    p.tokens[opener_index].kind = if image { .ImageStart } else { .LinkStart }
+    p.tokens[opener_index].destination = target.destination
+    s.token_add(mut p, Token { kind: if image { .ImageEnd } else { .LinkEnd }, start: s.position, end: s.position })
+    if !image {
+        for index in 0..opener_index {
+            if p.tokens[index].kind is .LinkOpen { p.tokens[index].active = false }
+        }
+    }
+    s.advance_to(target.end)
+}
+
+priv fn Scanner.opener_find(s: Scanner, p: Parser) -> Option<u64> {
+    if s.opener_count == 0 { return .None }
+    let index = p.tokens.len()
+    while index > 0 {
+        index -= 1
+        if p.tokens[index].kind is .LinkOpen | .ImageOpen { return .Some(index) }
+    }
+    .None
+}
+
+/// Parses what follows a closing bracket at the position: an inline destination, a reference label,
+/// or nothing, in which case the bracket text itself is the reference label.
+priv fn Scanner.target_parse(s: Scanner, p: Parser, label: Span) -> Option<Target> {
+    let after = s.position + 1
+    if s.byte_at(p.bytes, after) == '(' {
+        let target = s.target_inline_parse(p.bytes, after + 1)
+        if target.is_some() { return target }
+    }
+    if s.byte_at(p.bytes, after) == '[' {
+        let reference = Span { start: after + 1, end: s.text.end }
+        let .Some(close) = find_byte(p.bytes, reference, ']') else { return .None }
+        reference.end = close
+        let .Some(destination) = definition_find(p, if reference.is_empty() { label } else { reference }) else { return .None }
+        return .Some(Target { destination, end: close + 1 })
+    }
+    let .Some(destination) = definition_find(p, label) else { return .None }
+    .Some(Target { destination, end: after })
+}
+
+/// Parses `destination "title")`, starting after the opening parenthesis.
+priv fn Scanner.target_inline_parse(s: Scanner, bytes: [u8], start: u32) -> Option<Target> {
+    let cursor = space_skip(bytes, start, s.text.end)
+    let destination = Span { start: cursor, end: cursor }
+    if s.byte_at(bytes, cursor) == '<' {
+        destination.start = cursor + 1
+        cursor += 1
+        while cursor < s.text.end && bytes[cursor] != '>' && bytes[cursor] != '\n' { cursor += 1 }
+        if s.byte_at(bytes, cursor) != '>' { return .None }
+        destination.end = cursor
+        cursor += 1
+    } else {
+        let depth: u32 = 0
+        while cursor < s.text.end {
+            let byte = bytes[cursor]
+            if is_space(byte) { break }
+            if byte == '(' { depth += 1 }
+            if byte == ')' {
+                if depth == 0 { break }
+                depth -= 1
+            }
+            cursor += 1
+        }
+        destination.end = cursor
+    }
+    cursor = space_skip(bytes, cursor, s.text.end)
+    let quote = s.byte_at(bytes, cursor)
+    if quote == '"' || quote == '\'' || quote == '(' {
+        let title = Span { start: cursor + 1, end: s.text.end }
+        let .Some(close) = find_byte(bytes, title, if quote == '(' { ')' } else { quote }) else { return .None }
+        cursor = space_skip(bytes, close + 1, s.text.end)
+    }
+    if s.byte_at(bytes, cursor) != ')' { return .None }
+    .Some(Target { destination, end: cursor + 1 })
+}
+
+priv fn definition_find(p: Parser, raw: Span) -> Option<Span> {
+    let label = raw
+    while !label.is_empty() && is_blank_or_newline(p.bytes[label.start]) { label.start += 1 }
+    while !label.is_empty() && is_blank_or_newline(p.bytes[label.end - 1]) { label.end -= 1 }
+    if label.is_empty() { return .None }
+    for definition in p.definitions {
+        if spans_eq_fold(p.bytes, definition.label, label) { return .Some(definition.destination) }
+    }
+    .None
+}
+
+priv fn Scanner.scan_angle(mut s: Scanner, mut p: Parser) {
+    let rest = s.rest()
+    if bytes_start_with(p.bytes, rest, "<!--") {
+        let close = std.bytes.find(p.bytes, rest.start.to_u64(), rest.end.to_u64(), "-->").to_u32()
+        if close < rest.end {
+            s.run_flush(mut p, s.position)
+            return s.advance_to(close + 3)
+        }
+    }
+    if tag_parse(p.bytes, rest) is .Some(tag) {
+        if s.scan_tag(mut p, tag) { return }
+    }
+    let content = Span { start: rest.start + 1, end: rest.start + 1 }
+    while content.end < rest.end {
+        let byte = p.bytes[content.end]
+        if byte == '>' || byte == ' ' || byte == '\t' || byte == '\n' { break }
+        content.end += 1
+    }
+    if s.byte_at(p.bytes, content.end) != '>' || !is_address(p.bytes[content.start..content.end]) {
+        s.position += 1
+        return
+    }
+    s.link_add(mut p, s.position, content)
+    s.advance_to(content.end + 1)
+}
+
+priv fn is_address(content: [u8]) -> bool {
+    if std.bytes.find(content, 0, content.len(), "://") < content.len() { return true }
+    if std.bytes.starts_with(content, "mailto:") { return true }
+    std.bytes.find_byte_opt(content, '@').is_some() && std.bytes.find_byte_opt(content, '<').is_none()
+}
+
+/// Handles a tag of the HTML subset. Returns false for any other tag, which stays text.
+priv fn Scanner.scan_tag(mut s: Scanner, mut p: Parser, tag: Tag) -> bool {
+    let start = s.position
+    let end = start + tag.size
+    if name_eq(p.bytes, tag.name, "br") {
+        if tag.closing || tag.attribute_count > 0 { return false }
+        s.run_flush(mut p, start)
+        s.token_add(mut p, Token { kind: .HardBreak, start, end: start })
+    } else if name_eq(p.bytes, tag.name, "img") {
+        if tag.closing || tag.source.is_empty() { return false }
+        s.run_flush(mut p, start)
+        s.token_add(mut p, Token { kind: .ImageStart, start, end: start, destination: tag.source, width: tag.width, height: tag.height })
+        let alternative = tag.alternative
+        if !alternative.is_empty() { s.token_add(mut p, Token { kind: .Text, start: alternative.start, end: alternative.end }) }
+        s.token_add(mut p, Token { kind: .ImageEnd, start: end, end })
+    } else if name_eq(p.bytes, tag.name, "a") {
+        if tag.closing { return s.anchor_close(mut p, end) }
+        let .Some(href) = tag.href else { return false }
+        s.run_flush(mut p, start)
+        s.token_add(mut p, Token { kind: .AnchorOpen, start, end, destination: href })
+    } else if is_wrapper(p.bytes, tag.name) {
+        s.wrapper_drop(mut p, end)
+        return true
+    } else {
+        return false
+    }
+    s.advance_to(end)
+    true
+}
+
+/// HTML tags that are dropped, while their content stays.
+priv fn is_wrapper(bytes: [u8], name: Span) -> bool {
+    name_eq(bytes, name, "p") || name_eq(bytes, name, "div") || name_eq(bytes, name, "span") || name_eq(bytes, name, "center") || name_eq(bytes, name, "picture")
+}
+
+/// Drops a wrapper tag. A tag on a line of its own takes one line break with it, so that it leaves
+/// no space behind.
+priv fn Scanner.wrapper_drop(mut s: Scanner, mut p: Parser, end: u32) {
+    let start = s.position
+    let break_before = p.tokens.len() > 0 && p.tokens[p.tokens.len() - 1].kind is .SoftBreak
+    let line_start = s.run_start == start && (start == s.text.start || break_before)
+    s.run_flush(mut p, start)
+    if line_start && s.byte_at(p.bytes, end) == '\n' {
+        s.advance_to(blank_skip(p.bytes, end + 1, s.text.end))
+        return
+    }
+    if line_start && end == s.text.end && break_before {
+        let last = p.tokens.len() - 1
+        p.tokens[last].kind = .Skip
+    }
+    s.advance_to(end)
+}
+
+/// Pairs `</a>` with the nearest open `<a href>`, as a closing bracket pairs with its opener.
+priv fn Scanner.anchor_close(mut s: Scanner, mut p: Parser, end: u32) -> bool {
+    let .Some(opener_index) = anchor_opener_find(p.tokens) else { return false }
+    s.run_flush(mut p, s.position)
+    emphasis_process(mut p.tokens, opener_index + 1)
+    for index in (opener_index + 1)..p.tokens.len() {
+        p.tokens[index].active = false
+        if p.tokens[index].kind is .LinkStart | .LinkEnd { p.tokens[index].kind = .Skip }
+    }
+    p.tokens[opener_index].kind = .LinkStart
+    s.token_add(mut p, Token { kind: .LinkEnd, start: s.position, end: s.position })
+    s.advance_to(end)
+    true
+}
+
+priv fn anchor_opener_find(tokens: [Token]) -> Option<u64> {
+    let index = tokens.len()
+    let index_min = if index > OPENER_DISTANCE_MAX { index - OPENER_DISTANCE_MAX } else { 0 }
+    while index > index_min {
+        index -= 1
+        if tokens[index].kind is .AnchorOpen && tokens[index].active { return .Some(index) }
+    }
+    .None
+}
+
+/// Adds a link whose text is its own destination.
+priv fn Scanner.link_add(mut s: Scanner, mut p: Parser, flush_end: u32, address: Span) {
+    s.run_flush(mut p, flush_end)
+    s.token_add(mut p, Token { kind: .LinkStart, start: address.start, end: address.start, destination: address })
+    s.token_add(mut p, Token { kind: .Text, start: address.start, end: address.end })
+    s.token_add(mut p, Token { kind: .LinkEnd, start: address.end, end: address.end })
+}
+
+priv fn Scanner.scan_entity(mut s: Scanner, mut p: Parser) {
+    let window = Span { start: s.position + 1, end: std.num.min(s.position + ENTITY_SIZE_MAX, s.text.end) }
+    let .Some(close) = find_byte(p.bytes, window, ';') else {
+        s.position += 1
+        return
+    }
+    let value = entity_decode(p.bytes[window.start..close])
+    // The decoded bytes replace the entity in place, so they must not be longer than it.
+    if value.is_empty() || value.len() > close + 1 - s.position {
+        s.position += 1
+        return
+    }
+    s.run_flush(mut p, s.position)
+    p.bytes.copy_from_str(s.position.to_u64(), value, 0, value.len())
+    s.token_add(mut p, Token { kind: .Text, start: s.position, end: s.position + value.len().to_u32() })
+    s.advance_to(close + 1)
+}
+
+priv fn Scanner.scan_break(mut s: Scanner, mut p: Parser) {
+    let content_end = s.position
+    while content_end > s.run_start && p.bytes[content_end - 1] == ' ' { content_end -= 1 }
+    let kind: Kind = if s.position - content_end >= 2 { .HardBreak } else { .SoftBreak }
+    s.run_flush(mut p, content_end)
+    s.token_add(mut p, Token { kind, start: s.position, end: s.position })
+    s.advance_to(blank_skip(p.bytes, s.position + 1, s.text.end))
+}
+
+/// Recognizes a bare `http://` or `https://` address. The scanner stops at the colon, so the scheme
+/// is found by looking back into the pending text run.
+priv fn Scanner.scan_url(mut s: Scanner, mut p: Parser) {
+    if !bytes_start_with(p.bytes, s.rest(), "://") {
+        s.position += 1
+        return
+    }
+    let pending = p.bytes[s.run_start..s.position]
+    let scheme_length: u32 = if std.bytes.ends_with(pending, "https") { 5 } else if std.bytes.ends_with(pending, "http") { 4 } else { 0 }
+    let address = Span { start: s.position - scheme_length, end: s.position }
+    let boundary = address.start == s.text.start || !is_alphanumeric(p.bytes[address.start - 1])
+    if scheme_length == 0 || !boundary {
+        s.position += 1
+        return
+    }
+    while address.end < s.text.end && p.bytes[address.end] != '<' && !is_blank_or_newline(p.bytes[address.end]) { address.end += 1 }
+    while address.end > s.position + 3 {
+        match p.bytes[address.end - 1] {
+            '.' | ',' | ';' | ':' | '!' | '?' | '*' | '_' | '~' | '\'' | '"' => {}
+            ')' => if find_byte(p.bytes, address, '(').is_some() { break }
+            _ => break
+        }
+        address.end -= 1
+    }
+    if address.end <= s.position + 3 {
+        s.position += 1
+        return
+    }
+    s.link_add(mut p, address.start, address)
+    s.advance_to(address.end)
+}
+
+priv fn space_skip(bytes: [u8], start: u32, end: u32) -> u32 {
+    let cursor = start
+    while cursor < end && is_space(bytes[cursor]) { cursor += 1 }
+    cursor
+}
+
+priv fn blank_skip(bytes: [u8], start: u32, end: u32) -> u32 {
+    let cursor = start
+    while cursor < end && is_blank_byte(bytes[cursor]) { cursor += 1 }
+    cursor
+}
+
+priv const ENTITIES: [(str, str); 27] = [
+    ("amp", "&"), ("lt", "<"), ("gt", ">"), ("quot", "\""), ("apos", "'"), ("nbsp", "\u{a0}"), ("copy", "©"), ("reg", "®")
+    ("trade", "™"), ("mdash", "—"), ("ndash", "–"), ("hellip", "…"), ("larr", "←"), ("rarr", "→"), ("uarr", "↑"), ("darr", "↓")
+    ("times", "×"), ("middot", "·"), ("bull", "•"), ("laquo", "«"), ("raquo", "»"), ("lsquo", "‘"), ("rsquo", "’"), ("ldquo", "“")
+    ("rdquo", "”"), ("deg", "°"), ("plusmn", "±")
+]
+
+/// Decodes the name of an entity, without the `&` and `;`. Empty when there is none.
+priv fn entity_decode(name: [u8]) -> str {
+    if name.len() == 0 { return "" }
+    if name[0] != '#' {
+        for index in 0..ENTITIES.len() {
+            if std.bytes.eq(name, ENTITIES[index].0) { return ENTITIES[index].1 }
+        }
+        return ""
+    }
+    let hexadecimal = name.len() > 1 && (name[1] == 'x' || name[1] == 'X')
+    let digits = if hexadecimal { name[2..] } else { name[1..] }
+    if digits.len() == 0 || digits.len() > 7 { return "" }
+    let code_point: u32 = 0
+    for digit in digits {
+        let value = std.num.digit_value(digit)
+        if value >= (if hexadecimal { 16 } else { 10 }) { return "" }
+        code_point = code_point * (if hexadecimal { 16 } else { 10 }) + value.to_u32()
+    }
+    if code_point == 0 || code_point > 0x10FFFF || (code_point >= 0xD800 && code_point < 0xE000) { return "" }
+    std.text.from_scalar(code_point)
+}
+
+@derive(Copy)
+priv struct Tag {
+    name: Span
+    closing: bool
+    /// Bytes from `<` to `>`.
+    size: u32 = 0
+    attribute_count: u32 = 0
+    source: Span = Span {}
+    alternative: Span = Span {}
+    href: Option<Span> = .None
+    width: u32 = 0
+    height: u32 = 0
+}
+
+/// Parses a well-formed HTML tag at the start of the text. Attribute values are not decoded, as link
+/// destinations are not.
+priv fn tag_parse(bytes: [u8], text: Span) -> Option<Tag> {
+    let end = std.num.min(text.end, text.start + HTML_TAG_SIZE_MAX)
+    if end - text.start < 3 { return .None }
+    let cursor = text.start + 1
+    let closing = bytes[cursor] == '/'
+    if closing { cursor += 1 }
+    let name_start = cursor
+    if !is_alphabetic(bytes[name_start]) { return .None }
+    while cursor < end && is_alphanumeric(bytes[cursor]) { cursor += 1 }
+    let tag = Tag { name: Span { start: name_start, end: cursor }, closing }
+    while cursor < end {
+        let space_start = cursor
+        cursor = space_skip(bytes, cursor, end)
+        if cursor == end { return .None }
+        if bytes[cursor] == '>' {
+            tag.size = cursor + 1 - text.start
+            return .Some(tag)
+        }
+        if bytes[cursor] == '/' && !closing {
+            if cursor + 1 == end || bytes[cursor + 1] != '>' { return .None }
+            tag.size = cursor + 2 - text.start
+            return .Some(tag)
+        }
+        // An attribute follows white space, and a closing tag has none.
+        if closing || cursor == space_start { return .None }
+        let first = bytes[cursor]
+        if !is_alphabetic(first) && first != '_' && first != ':' { return .None }
+        let name = Span { start: cursor, end: cursor }
+        while name.end < end && is_attribute_byte(bytes[name.end]) { name.end += 1 }
+        cursor = name.end
+        let value = Span {}
+        let equals = space_skip(bytes, cursor, end)
+        if equals < end && bytes[equals] == '=' {
+            cursor = space_skip(bytes, equals + 1, end)
+            if cursor == end { return .None }
+            let quote = bytes[cursor]
+            if quote == '"' || quote == '\'' {
+                value = Span { start: cursor + 1, end }
+                let .Some(close) = find_byte(bytes, value, quote) else { return .None }
+                value.end = close
+                cursor = close + 1
+            } else {
+                value = Span { start: cursor, end: cursor }
+                while value.end < end && is_value_byte(bytes[value.end]) { value.end += 1 }
+                if value.is_empty() { return .None }
+                cursor = value.end
+            }
+        }
+        tag.attribute_count += 1
+        if name_eq(bytes, name, "src") { tag.source = value }
+        if name_eq(bytes, name, "alt") { tag.alternative = value }
+        if name_eq(bytes, name, "href") { tag.href = .Some(value) }
+        if name_eq(bytes, name, "width") { tag.width = pixels_parse(bytes, value) }
+        if name_eq(bytes, name, "height") { tag.height = pixels_parse(bytes, value) }
+    }
+    .None
+}
+
+priv fn is_attribute_byte(byte: u8) -> bool { is_alphanumeric(byte) || byte == '_' || byte == '.' || byte == ':' || byte == '-' }
+
+/// Whether the byte can be in an attribute value without quotes.
+priv fn is_value_byte(byte: u8) -> bool {
+    match byte {
+        ' ' | '\t' | '\n' | '\r' | '"' | '\'' | '=' | '<' | '>' | '`' => false
+        _ => true
+    }
+}
+
+/// A size in pixels from an attribute value of digits only. Zero for other units or no value.
+priv fn pixels_parse(bytes: [u8], value: Span) -> u32 {
+    if value.len() > 5 { return 0 }
+    let pixels: u32 = 0
+    for at in value.start..value.end {
+        if !is_digit(bytes[at]) { return 0 }
+        pixels = pixels * 10 + (bytes[at] - '0').to_u32()
+    }
+    pixels
+}
+
+/// Matches closing delimiters with openers from the token `first` on, as CommonMark's "process
+/// emphasis" does. Each match is recorded on both runs. Runs inside a matched pair are deactivated,
+/// which keeps the resulting spans well nested.
+priv fn emphasis_process(mut tokens: Vec<Token>, first: u64) {
+    for closer_index in first..tokens.len() {
+        if !(tokens[closer_index].kind is .Delimiter) { continue }
+        let closer = tokens[closer_index]
+        if !closer.active || !closer.can_close { continue }
+        let matched = false
+        while closer.count > 0 && closer.closes.count < MARKS_MAX {
+            let .Some(opener_index) = emphasis_opener_find(tokens, first, closer_index, closer) else { break }
+            let opener = tokens[opener_index]
+            let strike = closer.marker == '~'
+            let used: u32 = if strike { closer.count } else if opener.count >= 2 && closer.count >= 2 { 2 } else { 1 }
+            let mark: Mark = if strike { .Strike } else if used == 2 { .Strong } else { .Emphasis }
+            opener.opens.add(mark)
+            closer.closes.add(mark)
+            opener.count -= used
+            closer.count -= used
+            tokens[opener_index] = opener
+            for between in (opener_index + 1)..closer_index { tokens[between].active = false }
+            matched = true
+        }
+        if !matched && !closer.can_open { closer.active = false }
+        tokens[closer_index] = closer
+    }
+}
+
+priv fn emphasis_opener_find(tokens: Vec<Token>, first: u64, closer_index: u64, closer: Token) -> Option<u64> {
+    let index = closer_index
+    let index_min = if closer_index - first > OPENER_DISTANCE_MAX { closer_index - OPENER_DISTANCE_MAX } else { first }
+    while index > index_min {
+        index -= 1
+        if !(tokens[index].kind is .Delimiter) || !tokens[index].active || !tokens[index].can_open { continue }
+        let opener = tokens[index]
+        if opener.count == 0 || opener.opens.count == MARKS_MAX { continue }
+        if opener.marker != closer.marker { continue }
+        if opener.marker == '~' {
+            // Strikethrough: both runs must have the same length.
+            if opener.count == closer.count { return .Some(index) }
+            continue
+        }
+        // The "rule of three" keeps `*a**b*` from pairing the first and second runs.
+        let both = opener.can_close || closer.can_open
+        let length_opener = opener.end - opener.start
+        let length_closer = closer.end - closer.start
+        let sum_multiple = (length_opener + length_closer) % 3 == 0
+        let each_multiple = length_opener % 3 == 0 && length_closer % 3 == 0
+        if both && sum_multiple && !each_multiple { continue }
+        return .Some(index)
+    }
+    .None
+}
+
+priv fn Token.event_count(token: Token) -> u32 {
+    match token.kind {
+        .Skip => 0
+        .Delimiter => token.closes.count + token.opens.count + (if token.count > 0 { 1 } else { 0 })
+        _ => 1
+    }
+}
+
+priv fn text_emit(mut p: Parser, text: Span) {
+    if text.is_empty() { return }
+    p.events.push(.Text(text))
+    let inside = false
+    for at in text.start..text.end {
+        let blank = is_blank_or_newline(p.bytes[at])
+        if inside && blank { inside = false } else if !inside && !blank {
+            inside = true
+            p.word_count += 1
+        }
+    }
+}
+
+priv fn token_emit(mut p: Parser, token: Token) {
+    let bytes = Span { start: token.start, end: token.end }
+    match token.kind {
+        .Text | .LinkOpen | .ImageOpen | .AnchorOpen => text_emit(mut p, bytes)
+        .Code => p.events.push(.Code(bytes))
+        .SoftBreak => p.events.push(.SoftBreak)
+        .HardBreak => p.events.push(.HardBreak)
+        .LinkStart => p.events.push(.LinkStart(token.destination))
+        .LinkEnd => p.events.push(.LinkEnd)
+        .ImageStart => p.events.push(.ImageStart(Image { source: token.destination, width: token.width, height: token.height }))
+        .ImageEnd => p.events.push(.ImageEnd)
+        .Footnote => {
+            if p.footnotes[token.footnote].number == 0 {
+                p.footnote_count += 1
+                p.footnotes[token.footnote].number = p.footnote_count
+            }
+            p.events.push(.FootnoteReference(p.footnotes[token.footnote].number))
+        }
+        .Skip => {}
+        .Delimiter => {
+            for index in 0..token.closes.count {
+                p.events.push(match token.closes.items[index] { .Emphasis => .EmphasisEnd, .Strong => .StrongEnd, .Strike => .StrikeEnd })
+            }
+            text_emit(mut p, Span { start: token.start, end: token.start + token.count })
+            // The first match of an opener is its innermost span, so it is emitted last.
+            let index = token.opens.count
+            while index > 0 {
+                index -= 1
+                p.events.push(match token.opens.items[index] { .Emphasis => .EmphasisStart, .Strong => .StrongStart, .Strike => .StrikeStart })
+            }
+        }
+    }
+}
+
+/// Matches `[^label]` at the start of the text. Returns the label, which `]` follows.
+priv fn footnote_label_match(bytes: [u8], text: Span) -> Option<Span> {
+    if !bytes_start_with(bytes, text, "[^") { return .None }
+    let label = Span { start: text.start + 2, end: text.start + 2 }
+    let end = std.num.min(text.end, label.start + FOOTNOTE_LABEL_SIZE_MAX + 1)
+    while label.end < end {
+        let byte = bytes[label.end]
+        if byte == ']' { return if label.is_empty() { .None } else { .Some(label) } }
+        if byte == '[' || is_space(byte) { return .None }
+        label.end += 1
+    }
+    .None
+}
+
+/// Returns the index of the footnote with the label, ignoring case.
+priv fn footnote_find(p: Parser, label: Span) -> Option<u64> {
+    for index in 0..p.footnotes.len() {
+        if spans_eq_fold(p.bytes, p.footnotes[index].label, label) { return .Some(index) }
+    }
+    .None
+}
+
+priv fn spans_eq_fold(bytes: [u8], a: Span, b: Span) -> bool {
+    if a.len() != b.len() { return false }
+    for offset in 0..a.len() {
+        if std.text.ascii_lower(bytes[a.start + offset]) != std.text.ascii_lower(bytes[b.start + offset]) { return false }
+    }
+    true
+}
+
+/// Whether the span is the name, in any letter case.
+priv fn name_eq(bytes: [u8], span: Span, name: str) -> bool {
+    std.bytes.eq_ignore_ascii_case(bytes, span.start.to_u64(), span.end.to_u64(), name)
+}
+
+priv fn is_digit(byte: u8) -> bool { byte >= '0' && byte <= '9' }
+priv fn is_alphabetic(byte: u8) -> bool { (byte >= 'a' && byte <= 'z') || (byte >= 'A' && byte <= 'Z') }
+priv fn is_alphanumeric(byte: u8) -> bool { is_digit(byte) || is_alphabetic(byte) }
+priv fn is_space(byte: u8) -> bool { byte == ' ' || (byte >= 9 && byte <= 13) }
+priv fn is_punctuation(byte: u8) -> bool { byte > ' ' && byte < 127 && !is_alphanumeric(byte) }

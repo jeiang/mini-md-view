@@ -1,0 +1,1008 @@
+/// Markdown parser: source bytes to a flat stream of events.
+///
+/// It handles the CommonMark block structure (containers and leaf blocks) plus the GFM tables, task
+/// lists, strikethrough, autolinks and alerts, footnotes, and YAML front matter. Of HTML it
+/// interprets only comments and a few tags (see `markdown_inline.blood`); all other HTML is passed
+/// through as text. The output is a flat, well-nested event stream instead of a tree, so that
+/// consumers iterate it with a small explicit stack and no recursion.
+namespace markdown
+
+pub const SOURCE_SIZE_MAX: u64 = 4_194_304
+priv const EVENTS_MAX: u32 = 262_144
+priv const DEFINITIONS_MAX: u64 = 512
+priv const DEPTH_MAX: u64 = 16
+priv const TABLE_COLUMNS_MAX: u32 = 32
+/// Footnote definitions that references can find. Further references stay text.
+priv const FOOTNOTES_MAX: u64 = 256
+/// Events that one line can emit outside of inline content: closing and opening every container,
+/// a leaf block, and one table row.
+priv const EVENTS_RESERVE: u32 = 144
+/// Footnote definitions continue on lines indented by this many columns.
+priv const FOOTNOTE_INDENT: u32 = 4
+
+/// A range of `Document.bytes`.
+@derive(Copy, Eq)
+pub struct Span { pub start: u32 = 0, pub end: u32 = 0 }
+
+pub fn Span.len(s: Span) -> u32 { s.end - s.start }
+pub fn Span.is_empty(s: Span) -> bool { s.start == s.end }
+
+@derive(Copy, Eq)
+pub enum Align { Default, Left, Center, Right }
+
+@derive(Copy, Eq)
+pub enum Task { None, Unchecked, Checked }
+
+/// The kind of a GFM alert, a block quote that starts with a marker such as `[!NOTE]`.
+@derive(Copy, Eq)
+pub enum Alert { None, Note, Tip, Important, Warning, Caution }
+
+@derive(Copy, Eq)
+pub struct List { pub ordered: bool, pub start: u32, pub tight: bool }
+
+/// The display size is in pixels, and zero where the source does not give it.
+@derive(Copy, Eq)
+pub struct Image { pub source: Span, pub width: u32, pub height: u32 }
+
+@derive(Copy, Eq)
+pub enum Event {
+    BlockquoteStart(Alert)
+    BlockquoteEnd
+    ListStart(List)
+    ListEnd
+    ItemStart(Task)
+    ItemEnd
+    ParagraphStart
+    ParagraphEnd
+    /// The level is 1 to 6.
+    HeadingStart(u8)
+    HeadingEnd
+    /// The info string of a fenced block, or empty.
+    CodeBlockStart(Span)
+    CodeLine(Span)
+    CodeBlockEnd
+    ThematicBreak
+    /// The column count.
+    TableStart(u32)
+    TableEnd
+    /// True for the header row.
+    RowStart(bool)
+    RowEnd
+    CellStart(Align)
+    CellEnd
+    /// A footnote definition, which the parser moves to the end of the document, and its number
+    /// from 1.
+    FootnoteStart(u32)
+    FootnoteEnd
+
+    Text(Span)
+    Code(Span)
+    SoftBreak
+    HardBreak
+    FootnoteReference(u32)
+    EmphasisStart
+    EmphasisEnd
+    StrongStart
+    StrongEnd
+    StrikeStart
+    StrikeEnd
+    /// The link destination.
+    LinkStart(Span)
+    LinkEnd
+    /// The events up to `ImageEnd` are the alternative text.
+    ImageStart(Image)
+    ImageEnd
+}
+
+pub struct Document {
+    /// The source, and after it the text of paragraphs, headings and tables without the prefixes of
+    /// their containers.
+    pub bytes: Vec<u8>
+    pub events: Vec<Event>
+    /// The document is over a limit, and the events cover only a prefix of it.
+    pub truncated: bool
+    pub word_count: u32
+}
+
+/// The bytes of a span.
+pub fn Document.at(d: Document, span: Span) -> [u8] { d.bytes[span.start..span.end] }
+
+@derive(Copy)
+priv struct Definition { label: Span, destination: Span }
+
+@derive(Copy)
+priv struct Footnote {
+    label: Span
+    /// The footnote number, by first reference, or zero while it has no reference.
+    number: u32 = 0
+    /// The definition's events, from its `FootnoteStart` to after its `FootnoteEnd`. The end is
+    /// zero until the definition was parsed.
+    event_start: u32 = 0
+    event_end: u32 = 0
+}
+
+@derive(Copy)
+priv struct Item { content_indent: u32, event_index: u32, child_count: u32 }
+
+@derive(Copy)
+priv enum Container {
+    Blockquote
+    List { ordered: bool, marker: u8, event_index: u32 }
+    Item(Item)
+    /// The index of the footnote that the definition belongs to. A definition without a footnote,
+    /// such as a repeated one, is parsed and then dropped.
+    Footnote(Option<u64>)
+}
+
+@derive(Copy, Eq)
+priv enum Leaf {
+    None
+    Paragraph
+    Fenced
+    IndentedCode
+    Table
+    /// An HTML comment block, which is not shown.
+    Comment
+}
+
+@derive(Copy)
+priv struct Paragraph { text_start: u32 = 0, line_count: u32 = 0, heading_level: u8 = 0, first_in_item: bool = false }
+
+@derive(Copy)
+priv struct Fence { marker: u8 = 0, length: u32 = 0, indent: u32 = 0, info: Span = Span {} }
+
+@derive(Copy)
+priv struct Indent { columns: u32, bytes: u32 }
+
+@derive(Copy)
+priv struct Marker {
+    ordered: bool
+    start: u32
+    /// The bullet character, or the delimiter of an ordered marker.
+    marker: u8
+    /// Bytes from the marker's first byte up to the item's content.
+    content_offset: u32
+    /// Columns from the marker's first byte up to the item's content.
+    content_columns: u32
+    empty: bool
+}
+
+priv struct Parser {
+    bytes: Vec<u8>
+    events: Vec<Event>
+    tokens: Vec<Token>
+    definitions: Vec<Definition>
+    footnotes: Vec<Footnote>
+    /// Footnote numbers given out so far.
+    footnote_count: u32 = 0
+    word_count: u32 = 0
+    truncated: bool = false
+    containers: Vec<Container>
+    leaf: Leaf = .None
+    /// The state of the open leaf block, by its kind.
+    paragraph: Paragraph = Paragraph {}
+    fence: Fence = Fence {}
+    code_blank_count: u32 = 0
+    table_aligns: Vec<Align>
+    /// A blank line was seen inside a list. The next block decides whether that list is loose.
+    blank_pending: bool = false
+    blank_event_count: u32 = 0
+    /// The innermost container that the current line opened is a block quote.
+    quote_opened: bool = false
+}
+
+pub fn parse(move source: Vec<u8>) -> Document requires source.len() <= SOURCE_SIZE_MAX {
+    let size = source.len().to_u32()
+    let p = Parser {
+        bytes: source
+        events: Vec.with_capacity(size.to_u64() / 12 + 64)
+        tokens: []
+        definitions: []
+        footnotes: []
+        containers: []
+        table_aligns: []
+    }
+    p.bytes.reserve(size.to_u64() + 16)
+    let line_start = p.front_matter_add(size)
+    p.definitions_collect(Span { start: line_start, end: size })
+    while line_start < size {
+        if p.events_free() < 4 * EVENTS_RESERVE {
+            p.truncated = true
+            break
+        }
+        let line = line_at(p.bytes, line_start, size)
+        p.line_process(trim_returns(p.bytes, line))
+        line_start = line.end + 1
+    }
+    p.leaf_close()
+    p.containers_close(0)
+    p.footnotes_finish()
+    Document { bytes: p.bytes, events: p.events, truncated: p.truncated, word_count: p.word_count }
+}
+
+priv fn Parser.events_free(p: Parser) -> u32 { EVENTS_MAX - p.events.len().to_u32() }
+priv fn Parser.event_count(p: Parser) -> u32 { p.events.len().to_u32() }
+priv fn Parser.text_end(p: Parser) -> u32 { p.bytes.len().to_u32() }
+
+/// Copies a range of the source behind the text, and returns where it went.
+priv fn Parser.text_add(mut p: Parser, span: Span) -> Span {
+    let start = p.bytes.len()
+    p.bytes.resize_u8(start + span.len().to_u64(), 0)
+    p.bytes.copy_within(start, span.start.to_u64(), span.len().to_u64())
+    Span { start: start.to_u32(), end: p.text_end() }
+}
+
+priv fn Parser.inlines_add(mut p: Parser, text: Span) {
+    if p.events_free() < 2 * EVENTS_RESERVE {
+        p.truncated = true
+        return
+    }
+    let free = p.events_free() - EVENTS_RESERVE
+    inlines_parse(mut p, text, free)
+}
+
+/// Matches the open containers against the start of the line. Returns how many containers the line
+/// continues, and the line without their prefixes.
+priv fn Parser.containers_match(p: Parser, line: Span) -> (u64, Span) {
+    let rest = line
+    let count: u64 = 0
+    while count < p.containers.len() {
+        let indent = indent_of(p.bytes, rest)
+        match p.containers[count] {
+            .Blockquote => {
+                if indent.columns >= 4 { break }
+                let at = rest.start + indent.bytes
+                if at == rest.end || p.bytes[at] != '>' { break }
+                rest.start = at + 1
+                if !rest.is_empty() && p.bytes[rest.start] == ' ' { rest.start += 1 }
+            }
+            // A list continues as long as one of its items does, which the item decides.
+            .List { .. } => {}
+            .Item(item) => {
+                if !is_blank(p.bytes, rest) {
+                    if indent.columns < item.content_indent { break }
+                    rest = columns_skip(p.bytes, rest, item.content_indent)
+                }
+            }
+            .Footnote(_) => {
+                if !is_blank(p.bytes, rest) {
+                    if indent.columns < FOOTNOTE_INDENT { break }
+                    rest = columns_skip(p.bytes, rest, FOOTNOTE_INDENT)
+                }
+            }
+        }
+        count += 1
+    }
+    (count, rest)
+}
+
+priv fn Parser.containers_close(mut p: Parser, count_target: u64) {
+    while p.containers.len() > count_target {
+        let container = p.containers[p.containers.len() - 1]
+        p.containers.truncate(p.containers.len() - 1)
+        match container {
+            .Blockquote => p.events.push(.BlockquoteEnd)
+            .List { .. } => p.events.push(.ListEnd)
+            .Item(_) => p.events.push(.ItemEnd)
+            .Footnote(owner) => {
+                p.events.push(.FootnoteEnd)
+                if owner is .Some(index) { p.footnotes[index].event_end = p.event_count() }
+            }
+        }
+    }
+}
+
+priv fn Parser.list_open(p: Parser) -> bool {
+    p.containers.len() > 0 && p.containers[p.containers.len() - 1] is .List { .. }
+}
+
+/// A list whose last item was closed stays open until the next line shows whether it gets another
+/// item. This closes it when it did not.
+priv fn Parser.list_dangling_close(mut p: Parser) {
+    if p.list_open() { p.containers_close(p.containers.len() - 1) }
+}
+
+/// Opens the containers that start on this line. Returns the line after their markers.
+priv fn Parser.containers_open(mut p: Parser, line: Span) -> Span {
+    let rest = line
+    p.quote_opened = false
+    for iteration in 0..DEPTH_MAX {
+        if p.containers.len() + 2 > DEPTH_MAX { break }
+        // Only a dangling list can be open when the line is at the top level.
+        let top_level = p.containers.len() == 0 || (p.containers.len() == 1 && p.list_open())
+        if top_level && iteration == 0 {
+            if footnote_definition_match(p.bytes, rest) is .Some(label) {
+                p.leaf_close()
+                p.list_dangling_close()
+                p.footnote_open(label)
+                rest = trim_start(p.bytes, Span { start: label.end + 2, end: rest.end })
+                continue
+            }
+        }
+        let indent = indent_of(p.bytes, rest)
+        if indent.columns >= 4 { break }
+        let content = Span { start: rest.start + indent.bytes, end: rest.end }
+        if !content.is_empty() && p.bytes[content.start] == '>' {
+            p.leaf_close()
+            p.list_dangling_close()
+            p.containers.push(.Blockquote)
+            p.events.push(.BlockquoteStart(.None))
+            p.quote_opened = true
+            rest = Span { start: content.start + 1, end: content.end }
+            if !rest.is_empty() && p.bytes[rest.start] == ' ' { rest.start += 1 }
+            continue
+        }
+        if thematic_break_match(p.bytes, content) { break }
+        let .Some(marker) = list_marker_match(p.bytes, content) else { break }
+        if p.leaf is .Paragraph {
+            // Only a non-empty item that starts at 1 can interrupt a paragraph.
+            if marker.empty { break }
+            if marker.ordered && marker.start != 1 { break }
+        }
+        p.leaf_close()
+        p.item_open(marker, indent.columns)
+        p.quote_opened = false
+        rest = Span { start: content.start + marker.content_offset, end: content.end }
+    }
+    rest
+}
+
+/// Opens a footnote definition. Definitions are only at the top level, so they never nest.
+priv fn Parser.footnote_open(mut p: Parser, label: Span) {
+    let owner = footnote_find(p, label)
+    if owner is .Some(index) {
+        // Only the first definition of a label is shown.
+        if p.footnotes[index].event_end != 0 { owner = .None } else { p.footnotes[index].event_start = p.event_count() }
+    }
+    p.containers.push(.Footnote(owner))
+    p.events.push(.FootnoteStart(0))
+}
+
+priv fn Parser.item_open(mut p: Parser, marker: Marker, indent_columns: u32) {
+    if p.containers.len() > 0 {
+        if p.containers[p.containers.len() - 1] is .List { ordered, marker: bullet, .. } {
+            if ordered != marker.ordered || bullet != marker.marker { p.list_dangling_close() }
+        }
+    }
+    if !p.list_open() {
+        p.containers.push(.List { ordered: marker.ordered, marker: marker.marker, event_index: p.event_count() })
+        p.events.push(.ListStart(List { ordered: marker.ordered, start: marker.start, tight: true }))
+    }
+    let content_indent = indent_columns + marker.content_columns
+    p.containers.push(.Item(Item { content_indent, event_index: p.event_count(), child_count: 0 }))
+    p.events.push(.ItemStart(.None))
+}
+
+/// Marks the innermost open list as loose when a blank line preceded this block.
+priv fn Parser.looseness_update(mut p: Parser) {
+    if !p.blank_pending { return }
+    p.blank_pending = false
+    let index = p.containers.len()
+    while index > 0 {
+        index -= 1
+        if p.containers[index] is .List { event_index, .. } {
+            if event_index >= p.blank_event_count { return }
+            if p.events[event_index] is .ListStart(list) {
+                p.events[event_index] = .ListStart(List { tight: false, ..list })
+            }
+            return
+        }
+    }
+}
+
+priv fn Parser.line_process(mut p: Parser, line: Span) {
+    let (count, matched) = p.containers_match(line)
+    let matched_all = count == p.containers.len()
+    if p.leaf is .Fenced {
+        if matched_all { return p.fenced_line(matched) }
+        p.leaf_close()
+    }
+    if p.leaf is .Comment {
+        if matched_all {
+            if comment_end(p.bytes, matched) { p.leaf_close() }
+            return
+        }
+        p.leaf_close()
+    }
+    let blank = is_blank(p.bytes, matched)
+    if !matched_all {
+        if p.leaf is .Paragraph && !blank && !block_start_match(p.bytes, matched, false) {
+            // Lazy continuation: the paragraph goes on without its container prefixes.
+            return p.paragraph_line_add(trim_start(p.bytes, matched))
+        }
+        p.leaf_close()
+        p.containers_close(count)
+    }
+    if blank { return p.blank_process() }
+
+    let rest = p.containers_open(matched)
+    p.list_dangling_close()
+    p.looseness_update()
+    if p.quote_opened {
+        if alert_match(p.bytes, rest) is .Some(alert) {
+            // The marker line is not shown: it only sets the kind of the quote.
+            p.events[p.events.len() - 1] = .BlockquoteStart(alert)
+            return
+        }
+    }
+    p.leaf_process(rest)
+}
+
+priv fn Parser.blank_process(mut p: Parser) {
+    match p.leaf {
+        .Paragraph | .Table => p.leaf_close()
+        .IndentedCode => p.code_blank_count += 1
+        .None | .Fenced | .Comment => {}
+    }
+    if p.blank_pending { return }
+    for container in p.containers {
+        if container is .Item(_) {
+            p.blank_pending = true
+            p.blank_event_count = p.events.len().to_u32()
+            break
+        }
+    }
+}
+
+priv fn Parser.fenced_line(mut p: Parser, line: Span) {
+    let indent = indent_of(p.bytes, line)
+    if indent.columns < 4 {
+        let content = trim_end(p.bytes, Span { start: line.start + indent.bytes, end: line.end })
+        let run = run_length(p.bytes, content, p.fence.marker)
+        if run >= p.fence.length && run == content.len() { return p.leaf_close() }
+    }
+    p.events.push(.CodeLine(columns_skip(p.bytes, line, std.num.min(indent.columns, p.fence.indent))))
+}
+
+priv fn Parser.leaf_process(mut p: Parser, line: Span) {
+    if is_blank(p.bytes, line) { return }
+    let indent = indent_of(p.bytes, line)
+    if p.leaf is .IndentedCode {
+        if indent.columns >= 4 { return p.indented_code_line(line) }
+        p.leaf_close()
+    }
+    if p.leaf is .Table {
+        if !block_start_match(p.bytes, line, true) { return p.table_row_emit(p.text_add(line), false) }
+        p.leaf_close()
+    }
+    let content = Span { start: line.start + indent.bytes, end: line.end }
+    if indent.columns >= 4 {
+        if p.leaf is .Paragraph { return p.paragraph_line_add(content) }
+        p.events.push(.CodeBlockStart(Span {}))
+        p.leaf = .IndentedCode
+        p.code_blank_count = 0
+        return p.indented_code_line(line)
+    }
+    if p.leaf is .Paragraph {
+        if setext_match(p.bytes, content) is .Some(level) {
+            p.paragraph.heading_level = level
+            return p.leaf_close()
+        }
+        if p.table_open(content) { return }
+    }
+    if p.leaf is .None && bytes_start_with(p.bytes, content, "<!--") {
+        // The comment runs to the line that contains `-->`, which can be this one.
+        if !comment_end(p.bytes, content) { p.leaf = .Comment }
+        return
+    }
+    if atx_match(p.bytes, content) is .Some(heading) {
+        p.leaf_close()
+        let _ = p.child_note()
+        p.events.push(.HeadingStart(heading.0))
+        p.inlines_add(p.text_add(heading.1))
+        p.events.push(.HeadingEnd)
+        return
+    }
+    if fence_open_match(p.bytes, content) is .Some(fence) {
+        p.leaf_close()
+        let _ = p.child_note()
+        p.events.push(.CodeBlockStart(fence.info))
+        p.leaf = .Fenced
+        p.fence = Fence { indent: indent.columns, ..fence }
+        return
+    }
+    if thematic_break_match(p.bytes, content) {
+        p.leaf_close()
+        let _ = p.child_note()
+        p.events.push(.ThematicBreak)
+        return
+    }
+    p.paragraph_line_add(content)
+}
+
+/// Counts a block as a child of the innermost item, and returns whether it is the first.
+priv fn Parser.child_note(mut p: Parser) -> bool {
+    if p.containers.len() == 0 { return false }
+    let top = p.containers.len() - 1
+    let .Item(item) = p.containers[top] else { return false }
+    p.containers[top] = .Item(Item { child_count: item.child_count + 1, ..item })
+    item.child_count == 0
+}
+
+priv fn Parser.indented_code_line(mut p: Parser, line: Span) {
+    // Blank lines belong to the block only when more code follows them.
+    while p.code_blank_count > 0 && p.events_free() > EVENTS_RESERVE {
+        p.events.push(.CodeLine(Span {}))
+        p.code_blank_count -= 1
+    }
+    p.code_blank_count = 0
+    p.events.push(.CodeLine(columns_skip(p.bytes, line, 4)))
+}
+
+priv fn Parser.paragraph_line_add(mut p: Parser, content: Span) {
+    if !(p.leaf is .Paragraph) {
+        // Link reference definitions were collected up front, and they render as nothing.
+        if definition_match(p.bytes, content).is_some() { return }
+        let first_in_item = p.child_note()
+        p.leaf = .Paragraph
+        p.paragraph = Paragraph { text_start: p.text_end(), first_in_item }
+    }
+    if p.paragraph.line_count > 0 { p.bytes.push('\n') }
+    let _ = p.text_add(content)
+    p.paragraph.line_count += 1
+}
+
+priv fn Parser.leaf_close(mut p: Parser) {
+    let leaf = p.leaf
+    p.leaf = .None
+    match leaf {
+        .None | .Comment => {}
+        .Paragraph => p.paragraph_close()
+        .Fenced | .IndentedCode => p.events.push(.CodeBlockEnd)
+        .Table => p.events.push(.TableEnd)
+    }
+}
+
+priv fn Parser.paragraph_close(mut p: Parser) {
+    let paragraph = p.paragraph
+    let text = Span { start: paragraph.text_start, end: p.text_end() }
+    while text.end > text.start && is_blank_or_newline(p.bytes[text.end - 1]) { text.end -= 1 }
+    if paragraph.heading_level > 0 {
+        p.events.push(.HeadingStart(paragraph.heading_level))
+        p.inlines_add(text)
+        p.events.push(.HeadingEnd)
+        return
+    }
+    if paragraph.first_in_item && text.len() >= 4 {
+        let mark = p.bytes[text.start + 1]
+        let boxed = p.bytes[text.start] == '[' && p.bytes[text.start + 2] == ']' && p.bytes[text.start + 3] == ' '
+        if boxed && (mark == ' ' || mark == 'x' || mark == 'X') {
+            if p.containers[p.containers.len() - 1] is .Item(item) {
+                p.events[item.event_index] = .ItemStart(if mark == ' ' { .Unchecked } else { .Checked })
+            }
+            text.start += 4
+        }
+    }
+    p.events.push(.ParagraphStart)
+    let event_count_text = p.events.len()
+    p.inlines_add(text)
+    // A paragraph that has only hidden HTML in it is not shown.
+    if p.events.len() == event_count_text { p.events.truncate(event_count_text - 1) } else { p.events.push(.ParagraphEnd) }
+}
+
+/// Turns a one-line paragraph into a table header when `line` is a matching delimiter row.
+priv fn Parser.table_open(mut p: Parser, line: Span) -> bool {
+    if p.paragraph.line_count != 1 { return false }
+    let .Some(aligns) = table_delimiter_match(p.bytes, line) else { return false }
+    let header = Span { start: p.paragraph.text_start, end: p.text_end() }
+    let cells = Cells.new(p.bytes, header)
+    let header_count: u64 = 0
+    while cells.next(p.bytes) is .Some(_) { header_count += 1 }
+    if header_count != aligns.len() { return false }
+
+    p.leaf = .Table
+    p.events.push(.TableStart(aligns.len().to_u32()))
+    p.table_aligns = aligns
+    p.table_row_emit(header, true)
+    true
+}
+
+priv fn Parser.table_row_emit(mut p: Parser, row: Span, header: bool) {
+    p.events.push(.RowStart(header))
+    let cells = Cells.new(p.bytes, row)
+    for column in 0..p.table_aligns.len() {
+        p.events.push(.CellStart(p.table_aligns[column]))
+        if cells.next(p.bytes) is .Some(cell) { p.inlines_add(cell) }
+        p.events.push(.CellEnd)
+    }
+    p.events.push(.RowEnd)
+}
+
+/// Collects link reference definitions and footnote labels, so that references can find definitions
+/// that come later. A footnote definition starts at the first column.
+priv fn Parser.definitions_collect(mut p: Parser, source: Span) {
+    let fence: Option<Fence> = .None
+    let comment = false
+    let line_start = source.start
+    while line_start < source.end {
+        let line = line_at(p.bytes, line_start, source.end)
+        line_start = line.end + 1
+        if comment {
+            comment = !comment_end(p.bytes, line)
+            continue
+        }
+        let indent = indent_of(p.bytes, line)
+        if indent.columns >= 4 { continue }
+        let content = Span { start: line.start + indent.bytes, end: line.end }
+        while content.end > content.start && is_space(p.bytes[content.end - 1]) { content.end -= 1 }
+        if fence is .Some(open) {
+            let run = run_length(p.bytes, content, open.marker)
+            if run >= open.length && run == content.len() { fence = .None }
+            continue
+        }
+        if content.is_empty() { continue }
+        match p.bytes[content.start] {
+            '`' | '~' => fence = fence_open_match(p.bytes, content)
+            '<' => comment = bytes_start_with(p.bytes, content, "<!--") && !comment_end(p.bytes, content)
+            '[' => {
+                if footnote_definition_match(p.bytes, line) is .Some(label) {
+                    if p.footnotes.len() < FOOTNOTES_MAX { p.footnotes.push(Footnote { label }) }
+                } else if definition_match(p.bytes, content) is .Some(definition) {
+                    if p.definitions.len() < DEFINITIONS_MAX { p.definitions.push(definition) }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Emits YAML front matter as a code block. Returns where the source goes on after it.
+priv fn Parser.front_matter_add(mut p: Parser, size: u32) -> u32 {
+    let first = line_at(p.bytes, 0, size)
+    if first.end == size || !span_eq(p.bytes, trim_returns(p.bytes, first), "---") { return 0 }
+    let body = Span { start: first.end + 1, end: first.end + 1 }
+    // Without a closing line there is no front matter.
+    loop {
+        if body.end > size { return 0 }
+        let line = trim_returns(p.bytes, line_at(p.bytes, body.end, size))
+        if span_eq(p.bytes, line, "---") || span_eq(p.bytes, line, "...") { break }
+        body.end = line_at(p.bytes, body.end, size).end + 1
+    }
+    let info = p.text_end()
+    p.bytes.push_bytes("yaml")
+    p.events.push(.CodeBlockStart(Span { start: info, end: info + 4 }))
+    while body.start < body.end {
+        if p.events_free() < 4 * EVENTS_RESERVE {
+            p.truncated = true
+            break
+        }
+        let line = line_at(p.bytes, body.start, size)
+        p.events.push(.CodeLine(trim_returns(p.bytes, line)))
+        body.start = line.end + 1
+    }
+    p.events.push(.CodeBlockEnd)
+    std.num.min(line_at(p.bytes, body.end, size).end + 1, size)
+}
+
+/// Moves the definitions of referenced footnotes to the end, in number order, below a rule.
+/// Definitions without a reference are dropped.
+priv fn Parser.footnotes_finish(mut p: Parser) {
+    if p.footnotes.len() == 0 { return }
+    let body_end = p.events.len()
+    for number in 1..=p.footnote_count {
+        let found = p.footnotes.find_index { footnote => footnote.number == number }
+        let .Some(index) = found else { continue }
+        let footnote = p.footnotes[index]
+        if footnote.event_end == 0 { continue }
+        let inner = footnote.event_end - footnote.event_start - 2
+        if p.events_free() < inner + 3 {
+            p.truncated = true
+            break
+        }
+        if p.events.len() == body_end { p.events.push(.ThematicBreak) }
+        p.events.push(.FootnoteStart(number))
+        for event_index in (footnote.event_start + 1)..(footnote.event_end - 1) {
+            let event = p.events[event_index]
+            p.events.push(event)
+        }
+        p.events.push(.FootnoteEnd)
+    }
+    // Remove the definitions from where they were written.
+    let write: u64 = 0
+    let read: u64 = 0
+    while read < body_end {
+        if p.events[read] is .FootnoteStart(_) {
+            while !(p.events[read] is .FootnoteEnd) { read += 1 }
+            read += 1
+            continue
+        }
+        p.events[write] = p.events[read]
+        write += 1
+        read += 1
+    }
+    let moved = p.events.len() - body_end
+    p.events.copy_within(write, body_end, moved)
+    p.events.truncate(write + moved)
+}
+
+/// The line at `start`, up to its line feed or to `end`.
+priv fn line_at(bytes: [u8], start: u32, end: u32) -> Span {
+    Span { start, end: std.bytes.find_byte(bytes, start.to_u64(), end.to_u64(), '\n').to_u32() }
+}
+
+priv fn is_blank_byte(byte: u8) -> bool { byte == ' ' || byte == '\t' }
+priv fn is_blank_or_newline(byte: u8) -> bool { byte == ' ' || byte == '\t' || byte == '\n' }
+
+priv fn is_blank(bytes: [u8], line: Span) -> bool {
+    for at in line.start..line.end {
+        if !is_blank_byte(bytes[at]) { return false }
+    }
+    true
+}
+
+priv fn trim_start(bytes: [u8], line: Span) -> Span {
+    let start = line.start
+    while start < line.end && is_blank_byte(bytes[start]) { start += 1 }
+    Span { start, end: line.end }
+}
+
+priv fn trim_end(bytes: [u8], line: Span) -> Span {
+    let end = line.end
+    while end > line.start && is_blank_byte(bytes[end - 1]) { end -= 1 }
+    Span { start: line.start, end }
+}
+
+priv fn trim_blank(bytes: [u8], line: Span) -> Span { trim_start(bytes, trim_end(bytes, line)) }
+
+/// The line without the carriage returns at its end.
+priv fn trim_returns(bytes: [u8], line: Span) -> Span {
+    let end = line.end
+    while end > line.start && bytes[end - 1] == '\r' { end -= 1 }
+    Span { start: line.start, end }
+}
+
+priv fn span_eq(bytes: [u8], span: Span, text: str) -> bool { std.bytes.eq(bytes[span.start..span.end], text) }
+
+priv fn bytes_start_with(bytes: [u8], span: Span, prefix: str) -> bool {
+    std.bytes.starts_with(bytes[span.start..span.end], prefix)
+}
+
+priv fn comment_end(bytes: [u8], line: Span) -> bool {
+    std.bytes.find(bytes, line.start.to_u64(), line.end.to_u64(), "-->") < line.end
+}
+
+/// Leading whitespace of the line. A tab advances to the next multiple of four columns.
+priv fn indent_of(bytes: [u8], line: Span) -> Indent {
+    let indent = Indent { columns: 0, bytes: 0 }
+    for at in line.start..line.end {
+        match bytes[at] {
+            ' ' => indent.columns += 1
+            '\t' => indent.columns += 4 - indent.columns % 4
+            _ => break
+        }
+        indent.bytes += 1
+    }
+    indent
+}
+
+/// Removes leading whitespace up to the given number of columns.
+priv fn columns_skip(bytes: [u8], line: Span, columns: u32) -> Span {
+    let column: u32 = 0
+    let start = line.start
+    while start < line.end && column < columns {
+        match bytes[start] {
+            ' ' => column += 1
+            '\t' => column += 4 - column % 4
+            _ => break
+        }
+        start += 1
+    }
+    Span { start, end: line.end }
+}
+
+priv fn run_length(bytes: [u8], line: Span, byte: u8) -> u32 {
+    let end = line.start
+    while end < line.end && bytes[end] == byte { end += 1 }
+    end - line.start
+}
+
+priv fn thematic_break_match(bytes: [u8], line: Span) -> bool {
+    if line.is_empty() { return false }
+    let marker = bytes[line.start]
+    if marker != '-' && marker != '*' && marker != '_' { return false }
+    let count: u32 = 0
+    for at in line.start..line.end {
+        if bytes[at] == marker { count += 1 } else if !is_blank_byte(bytes[at]) { return false }
+    }
+    count >= 3
+}
+
+priv fn setext_match(bytes: [u8], line: Span) -> Option<u8> {
+    let content = trim_end(bytes, line)
+    if content.is_empty() { return .None }
+    let marker = bytes[content.start]
+    if marker != '=' && marker != '-' { return .None }
+    if run_length(bytes, content, marker) != content.len() { return .None }
+    .Some(if marker == '=' { 1 } else { 2 })
+}
+
+/// The level and the content of an ATX heading.
+priv fn atx_match(bytes: [u8], line: Span) -> Option<(u8, Span)> {
+    let level = run_length(bytes, line, '#')
+    if level == 0 || level > 6 { return .None }
+    let after = Span { start: line.start + level, end: line.end }
+    if !after.is_empty() && !is_blank_byte(bytes[after.start]) { return .None }
+    let content = trim_blank(bytes, after)
+    // A closing run of '#' is decoration when a space precedes it.
+    let closing_start = content.end
+    while closing_start > content.start && bytes[closing_start - 1] == '#' { closing_start -= 1 }
+    if closing_start == content.start {
+        content.end = content.start
+    } else if closing_start < content.end && bytes[closing_start - 1] == ' ' {
+        content = trim_end(bytes, Span { start: content.start, end: closing_start })
+    }
+    .Some((level.to_u8(), content))
+}
+
+priv fn fence_open_match(bytes: [u8], line: Span) -> Option<Fence> {
+    if line.len() < 3 { return .None }
+    let marker = bytes[line.start]
+    if marker != '`' && marker != '~' { return .None }
+    let length = run_length(bytes, line, marker)
+    if length < 3 { return .None }
+    let info = trim_blank(bytes, Span { start: line.start + length, end: line.end })
+    if marker == '`' && find_byte(bytes, info, '`').is_some() { return .None }
+    .Some(Fence { marker, length, info })
+}
+
+priv fn list_marker_match(bytes: [u8], line: Span) -> Option<Marker> {
+    if line.is_empty() { return .None }
+    let first = bytes[line.start]
+    let marker = Marker { ordered: false, start: 1, marker: first, content_offset: 0, content_columns: 0, empty: false }
+    let width: u32 = 1
+    if is_digit(first) {
+        let digits: u32 = 0
+        marker.start = 0
+        while digits < line.len() && digits < 9 && is_digit(bytes[line.start + digits]) {
+            marker.start = marker.start * 10 + (bytes[line.start + digits] - '0').to_u32()
+            digits += 1
+        }
+        if digits == line.len() { return .None }
+        marker.marker = bytes[line.start + digits]
+        if marker.marker != '.' && marker.marker != ')' { return .None }
+        marker.ordered = true
+        width = digits + 1
+    } else if first != '-' && first != '*' && first != '+' {
+        return .None
+    }
+    let after = Span { start: line.start + width, end: line.end }
+    if !after.is_empty() && !is_blank_byte(bytes[after.start]) { return .None }
+    let indent = indent_of(bytes, after)
+    marker.empty = indent.bytes == after.len()
+    if marker.empty || indent.columns > 4 {
+        // The content starts one column after the marker, and the rest is content.
+        marker.content_offset = width + std.num.min(1, after.len())
+        marker.content_columns = width + 1
+    } else {
+        marker.content_offset = width + indent.bytes
+        marker.content_columns = width + indent.columns
+    }
+    .Some(marker)
+}
+
+/// Matches the first line of a GFM alert, such as `[!NOTE]`, in any letter case.
+priv fn alert_match(bytes: [u8], line: Span) -> Option<Alert> {
+    let end = line.end
+    while end > line.start && bytes[end - 1] == ' ' { end -= 1 }
+    if end - line.start < 4 || bytes[line.start] != '[' || bytes[line.start + 1] != '!' { return .None }
+    if bytes[end - 1] != ']' { return .None }
+    let name = Span { start: line.start + 2, end: end - 1 }
+    if name_eq(bytes, name, "note") { return .Some(.Note) }
+    if name_eq(bytes, name, "tip") { return .Some(.Tip) }
+    if name_eq(bytes, name, "important") { return .Some(.Important) }
+    if name_eq(bytes, name, "warning") { return .Some(.Warning) }
+    if name_eq(bytes, name, "caution") { return .Some(.Caution) }
+    .None
+}
+
+/// Whether the line starts a block that ends the open paragraph or table. When the block would be a
+/// sibling of the paragraph, only a non-empty list item that starts at 1 interrupts it.
+priv fn block_start_match(bytes: [u8], line: Span, sibling: bool) -> bool {
+    let indent = indent_of(bytes, line)
+    if indent.columns >= 4 { return false }
+    let content = Span { start: line.start + indent.bytes, end: line.end }
+    if content.is_empty() { return false }
+    if indent.bytes == 0 && footnote_definition_match(bytes, content).is_some() { return true }
+    if bytes[content.start] == '>' { return true }
+    if thematic_break_match(bytes, content) { return true }
+    if atx_match(bytes, content).is_some() { return true }
+    if fence_open_match(bytes, content).is_some() { return true }
+    if list_marker_match(bytes, content) is .Some(marker) {
+        return !sibling || (!marker.empty && (!marker.ordered || marker.start == 1))
+    }
+    false
+}
+
+/// Splits a table row at unescaped pipes. The outer pipes are optional.
+@derive(Copy)
+priv struct Cells { row: Span, position: u32 }
+
+priv fn Cells.new(bytes: [u8], row: Span) -> Cells {
+    let inner = trim_blank(bytes, row)
+    if !inner.is_empty() && bytes[inner.start] == '|' { inner.start += 1 }
+    if !inner.is_empty() && bytes[inner.end - 1] == '|' {
+        let escaped = inner.len() >= 2 && bytes[inner.end - 2] == '\\'
+        if !escaped { inner.end -= 1 }
+    }
+    Cells { row: inner, position: inner.start }
+}
+
+priv fn Cells.next(mut cells: Cells, bytes: [u8]) -> Option<Span> {
+    let row = cells.row
+    if cells.position > row.end { return .None }
+    let end = cells.position
+    while end < row.end && bytes[end] != '|' {
+        end += if bytes[end] == '\\' && end + 1 < row.end { 2 } else { 1 }
+    }
+    end = std.num.min(end, row.end)
+    let cell = trim_blank(bytes, Span { start: cells.position, end })
+    cells.position = end + 1
+    .Some(cell)
+}
+
+/// Matches a table delimiter row such as `| :--- | ---: |`. Returns the alignment of each column.
+priv fn table_delimiter_match(bytes: [u8], line: Span) -> Option<Vec<Align>> {
+    let dash = false
+    let pipe = false
+    for at in line.start..line.end {
+        match bytes[at] {
+            '-' => dash = true
+            '|' => pipe = true
+            ':' | ' ' | '\t' => {}
+            _ => return .None
+        }
+    }
+    if !dash { return .None }
+    let content = trim_blank(bytes, line)
+    if !content.is_empty() && bytes[content.start] == '|' { content.start += 1 }
+    if !content.is_empty() && bytes[content.end - 1] == '|' { content.end -= 1 }
+    let aligns: Vec<Align> = []
+    let start = content.start
+    while start <= content.end {
+        if aligns.len() == TABLE_COLUMNS_MAX { return .None }
+        let end = std.bytes.find_byte(bytes, start.to_u64(), content.end.to_u64(), '|').to_u32()
+        let cell = trim_blank(bytes, Span { start, end })
+        start = end + 1
+        if cell.is_empty() { return .None }
+        let left = bytes[cell.start] == ':'
+        let right = cell.len() > 1 && bytes[cell.end - 1] == ':'
+        if left { cell.start += 1 }
+        if right { cell.end -= 1 }
+        if cell.is_empty() || run_length(bytes, cell, '-') != cell.len() { return .None }
+        aligns.push(if left && right { .Center } else if left { .Left } else if right { .Right } else { .Default })
+    }
+    // A lone `---` is a setext underline or a thematic break, not a table.
+    if aligns.len() == 1 && !pipe { return .None }
+    .Some(aligns)
+}
+
+/// Matches `[^label]:` at the start of a line. Returns the label.
+priv fn footnote_definition_match(bytes: [u8], line: Span) -> Option<Span> {
+    let .Some(label) = footnote_label_match(bytes, line) else { return .None }
+    if label.end + 1 >= line.end || bytes[label.end + 1] != ':' { return .None }
+    .Some(label)
+}
+
+/// Matches `[label]: destination "optional title"`.
+priv fn definition_match(bytes: [u8], line: Span) -> Option<Definition> {
+    if line.len() < 4 || bytes[line.start] != '[' { return .None }
+    let .Some(label_end) = find_byte(bytes, line, ']') else { return .None }
+    if label_end < line.start + 2 || label_end + 1 >= line.end || bytes[label_end + 1] != ':' { return .None }
+    if bytes[line.start + 1] == '^' { return .None }
+    let rest = trim_blank(bytes, Span { start: label_end + 2, end: line.end })
+    if rest.is_empty() { return .None }
+    if bytes[rest.start] == '<' {
+        let .Some(close) = find_byte(bytes, rest, '>') else { return .None }
+        rest = Span { start: rest.start + 1, end: close }
+    } else {
+        let end = rest.start
+        while end < rest.end && !is_blank_byte(bytes[end]) { end += 1 }
+        rest.end = end
+    }
+    .Some(Definition { label: trim_blank(bytes, Span { start: line.start + 1, end: label_end }), destination: rest })
+}
+
+priv fn find_byte(bytes: [u8], span: Span, byte: u8) -> Option<u32> {
+    let at = std.bytes.find_byte(bytes, span.start.to_u64(), span.end.to_u64(), byte).to_u32()
+    if at < span.end { .Some(at) } else { .None }
+}

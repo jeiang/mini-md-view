@@ -1,0 +1,7 @@
+/// mini-md-view in Blood: a proof of concept beside the Zig app, with the same behavior.
+Package {
+    name: "mini_md_view"
+    entry: "viewer.main"
+    src: "src"
+    toolchain: "0.0.21"
+}

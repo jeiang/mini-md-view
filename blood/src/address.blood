@@ -1,0 +1,31 @@
+/// Which image addresses the viewer can fetch from the network.
+///
+/// A document is untrusted input, and the user approves an address by reading it. The rules here
+/// keep the address that the user reads and the address that is fetched the same: no user name in
+/// front of the host, nothing invisible, nothing that is not plain ASCII.
+namespace address
+
+pub const SIZE_MAX: u64 = 2048
+
+/// Whether an image source is an `https` address with a plain host name, an optional port, and only
+/// visible ASCII characters.
+pub fn fetchable(source: [u8]) -> bool {
+    let scheme = "https://"
+    if source.len() > SIZE_MAX || source.len() < scheme.len() { return false }
+    if !std.bytes.eq_ignore_ascii_case(source, 0, scheme.len(), scheme) { return false }
+    for byte in source {
+        if byte <= ' ' || byte >= 0x7F || byte == '\\' { return false }
+    }
+    let at = scheme.len()
+    while at < source.len() && is_host_byte(source[at]) { at += 1 }
+    if at == scheme.len() { return false }
+    if at < source.len() && source[at] == ':' {
+        let port = at + 1
+        at = port
+        while at < source.len() && std.text.is_ascii_digit(source[at]) { at += 1 }
+        if at == port { return false }
+    }
+    at == source.len() || source[at] == '/' || source[at] == '?' || source[at] == '#'
+}
+
+priv fn is_host_byte(byte: u8) -> bool { std.text.is_ascii_alnum(byte) || byte == '.' || byte == '-' }

@@ -1,0 +1,40 @@
+namespace address
+
+test "plain https addresses" {
+    assert fetchable("https://example.com/a.png")
+    assert fetchable("HTTPS://Example.com:8443/a%20b.png?x=1&y=2#top")
+    assert fetchable("https://img.shields.io/badge/build-passing-brightgreen")
+    assert fetchable("https://example.com")
+}
+
+test "other schemes and local paths" {
+    assert !fetchable("http://example.com/a.png")
+    assert !fetchable("ftp://example.com/a.png")
+    assert !fetchable("https:/example.com/a.png")
+    assert !fetchable("images/a.png")
+    assert !fetchable("https://")
+    assert !fetchable("")
+}
+
+test "an address that reads as another host" {
+    // The host is `evil.example` in each of these.
+    assert !fetchable("https://good.example@evil.example/a.png")
+    assert !fetchable("https://good.example%2Fa.png@evil.example/a.png")
+    assert !fetchable("https://good.example\\@evil.example/a.png")
+    assert !fetchable("https://good.example\n@evil.example/a.png")
+    assert !fetchable(b"https://good.example\xE2\x80\xA8@evil.example/a.png")
+    assert !fetchable(b"https://\xD0\xB0pple.com/a.png")
+    assert !fetchable(b"https://example.com/a\xE2\x80\xAEgnp.exe")
+    assert !fetchable("https://example.com/a b.png")
+    assert !fetchable("https://[::1]/a.png")
+    assert !fetchable("https://example.com:/a.png")
+    assert !fetchable("https://example.com:80a/a.png")
+}
+
+test "length limit" {
+    let source = std.bytes.of_str("https://example.com/")
+    while source.len() < SIZE_MAX { source.push('a') }
+    assert fetchable(source)
+    source.push('a')
+    assert !fetchable(source)
+}
