@@ -1,0 +1,122 @@
+namespace flowchart
+
+test "shapes and quoted labels" {
+    let p = parse("""
+        flowchart LR
+          a[rect] --> b(round) --> c([stadium]) --> d[[sub]] --> e[(db)]
+          f((circle)) --- g{diamond} --- h{{hex}} --- i[/para/] --- j[\\alt\\]
+          k[/trap\\] --> l[\\inv/] --> m>flag] --> n(((double))) --> o["a [quoted] (label)"]
+        """)?
+    let expected: [graph.Shape; 15] = [
+        .Rect, .RectRound, .Stadium, .Subroutine, .Cylinder, .Circle, .Diamond, .Hexagon, .Parallelogram, .ParallelogramAlt
+        .Trapezoid, .TrapezoidAlt, .Flag, .CircleDouble, .Rect
+    ]
+    assert p.nodes.len() == expected.len()
+    for index in 0..expected.len() { assert p.nodes[index].shape == expected[index] }
+    assert p.nodes[14].text == "a [quoted] (label)"
+    assert p.direction == .LeftRight
+}
+
+test "links" {
+    let p = parse("""
+        graph TD
+          A -->|yes| B
+          A -- no --> C
+          A -. maybe .-> D
+          A == sure ==> E
+          A <--> F
+          A --o G
+          A --x H
+          A ----> I
+          A-.->J
+          A & B --> K & L
+          A ~~~ M
+        """)?
+    assert p.edges.len() == 14
+    assert p.edges[0].link.text == "yes"
+    assert p.edges[1].link.text == "no" && p.edges[1].link.head_end == .Arrow
+    assert p.edges[2].link.line == .Dotted && p.edges[2].link.text == "maybe"
+    assert p.edges[3].link.line == .Thick
+    assert p.edges[4].link.head_start == .Arrow
+    assert p.edges[5].link.head_end == .Circle
+    assert p.edges[6].link.head_end == .Cross
+    assert p.edges[7].link.length == 3
+    assert p.edges[8].link.line == .Dotted
+    assert p.edges[13].link.line == .Invisible
+}
+
+test "subgraphs and ignored statements" {
+    let p = parse("""
+        flowchart TB
+          classDef red fill:#f00
+          c1-->a2
+          subgraph one [First]
+            direction LR
+            a1-->a2:::red
+            subgraph two
+              b1
+            end
+          end
+          style a1 fill:#fff
+          click a1 callback
+          one --> c1
+        """)?
+    assert p.subgraphs.len() == 2
+    assert p.subgraphs[0].title == "First" && p.subgraphs[1].parent == 0
+    assert p.nodes[1].subgraph == 0 && p.nodes[0].subgraph == graph.NONE
+    assert subgraph_alias(p, 4) == 0
+}
+
+test "malformed input" {
+    let sources = [
+        "flowchart XY\nA-->B"
+        "flowchart\nA-->"
+        "flowchart\nA[unclosed"
+        "flowchart\nsubgraph x\nA"
+        "flowchart\nend"
+        "flowchart\nA -- text B"
+        "flowchart"
+        "graph LR\nA -> B"
+    ]
+    provide { scene.Measurer.Fixed } {
+        for source in sources { assert mermaid.outcome(source) == "syntax" }
+    }
+}
+
+priv const SAMPLE: str = """
+    flowchart TB
+      start([Start]) --> input[/Read input/]
+      input --> valid{Valid?}
+      valid -->|no| error[Show error] --> input
+      valid -->|yes| subgraph_a
+      subgraph subgraph_a [Processing]
+        parse[Parse] --> transform[[Transform]]
+        subgraph inner [Storage]
+          cache[(Cache)] --> db[(Database)]
+        end
+        transform --> cache
+      end
+      db --> report{{Report}}
+      transform --> notify>Notify]
+      report --> done((Done))
+      notify --> done
+      report -.-> audit[Audit log]
+      audit ==> archive[(Archive)]
+      archive --> done
+      lonely[Isolated node]
+    """
+
+test "a large sample renders without overlaps" {
+    provide { scene.Measurer.Fixed } {
+        scene.assert_inside(render(SAMPLE)?)
+        let p = parse(SAMPLE)?
+        let g = graph.Graph.new(p.direction)
+        let _ = graph_build(p, mut g)?
+        g.layout()?
+        g.assert_nodes_disjoint()
+    }
+}
+
+test "every prefix of a sample renders or fails cleanly" {
+    provide { scene.Measurer.Fixed } { mermaid.assert_robust(SAMPLE) }
+}

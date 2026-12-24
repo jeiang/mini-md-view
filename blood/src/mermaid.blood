@@ -1,0 +1,37 @@
+/// Mermaid diagrams: detects the diagram type and dispatches to its layout module.
+namespace mermaid
+
+/// Lays out the diagram in `source`.
+pub fn render(source: str) -> scene.Scene needs { scene.Measurer } fails { scene.Error } {
+    let body = body_find(source)
+    let word_end: u64 = 0
+    while word_end < body.len() && !graph.is_blank(body.byte(word_end)) && body.byte(word_end) != '\n' && body.byte(word_end) != ';' { word_end += 1 }
+    let word: view str = body[..word_end]
+    match word.trim_view() {
+        "graph" | "flowchart" => flowchart.render(body)?
+        "stateDiagram" | "stateDiagram-v2" => state.render(body)?
+        "classDiagram" | "classDiagram-v2" => class.render(body)?
+        "erDiagram" => er.render(body)?
+        _ => fail .Syntax
+    }
+}
+
+/// The source from the header line on, which is the first line that is not blank, not a `%%` comment,
+/// and not inside a `---` front matter block. Empty when there is none.
+priv fn body_find(source: view str) -> view str {
+    let in_front_matter = false
+    let line_start: u64 = 0
+    while line_start < source.len() {
+        let line_end = std.text.find_byte_in(source, line_start, source.len(), '\n')
+        let raw: view str = source[line_start..line_end]
+        let line = raw.trim_view()
+        if line == "---" {
+            in_front_matter = !in_front_matter
+        } else if !in_front_matter && !line.is_empty() && !line.starts_with("%%") {
+            let body: view str = source[line_start..]
+            return body.trim_start_view()
+        }
+        line_start = line_end + 1
+    }
+    source[..0]
+}

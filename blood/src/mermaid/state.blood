@@ -1,0 +1,333 @@
+/// State diagrams (`stateDiagram`, `stateDiagram-v2`), laid out by the layered graph engine. Composite
+/// states become clusters, notes become attachments beside their state.
+namespace state
+
+priv const STATES_MAX: u64 = 1024
+priv const TRANSITIONS_MAX: u64 = 2048
+priv const COMPOSITES_MAX: u64 = 128
+priv const DESCRIPTIONS_MAX: u64 = 2048
+priv const NOTES_MAX: u64 = 256
+
+priv const NOTE_PADDING: f32 = 8.0
+
+@derive(Copy, Eq, Show)
+priv enum Kind { Normal, Start, End, Choice, Fork, Join }
+
+priv struct State {
+    /// Empty for the start and end pseudo-states, which are unique per scope instead.
+    id: str
+    /// Display text from `state "Name" as id`; the id otherwise.
+    name: str
+    kind: Kind
+    /// The composite that contains the state, or `NONE` at the top level.
+    scope_index: u32
+    /// The composite this state is, if it has a body, or `NONE`.
+    composite: u32 = graph.NONE
+    descriptions: Vec<str>
+    /// The lines of every note beside the state.
+    note: Vec<str>
+    note_before: bool = false
+}
+
+priv struct Composite { state: u32, parent: u32 }
+
+priv struct Transition { source: u32, target: u32, text: str }
+
+priv const IGNORED_WORDS: [str; 9] = ["classDef", "class", "style", "linkStyle", "click", "hide", "scale", "accTitle", "accDescr"]
+
+priv struct Parser {
+    states: Vec<State>
+    state_indexes: Map<str, u32>
+    transitions: Vec<Transition>
+    composites: Vec<Composite>
+    description_count: u64 = 0
+    note_count: u64 = 0
+    direction: graph.Direction = .TopBottom
+    /// The open composites, outermost first.
+    scopes: Vec<u32>
+}
+
+priv fn parse(source: view str) -> Parser fails { scene.Error } {
+    let p = Parser { states: [], state_indexes: Map.new(), transitions: [], composites: [], scopes: [] }
+    let statements = graph.statements(source)
+    if statements.is_empty() { fail .Syntax }
+    if !graph.word_is(statements[0], "stateDiagram") && !graph.word_is(statements[0], "stateDiagram-v2") { fail .Syntax }
+    let index: u64 = 1
+    while index < statements.len() {
+        p.statement_parse(statements, mut index)?
+        index += 1
+    }
+    if !p.scopes.is_empty() || p.states.is_empty() { fail .Syntax }
+    p
+}
+
+priv fn Parser.scope_current(p: Parser) -> u32 { if p.scopes.is_empty() { graph.NONE } else { p.scopes[p.scopes.len() - 1] } }
+
+/// Parses the statement at `index`. A note block moves the index to its last statement.
+priv fn Parser.statement_parse(mut p: Parser, statements: Vec<view str>, mut index: u64) fails { scene.Error } {
+    let text = statements[index]
+    if text == "}" {
+        if p.scopes.is_empty() { fail .Syntax }
+        p.scopes.truncate(p.scopes.len() - 1)
+        return
+    }
+    if graph.word_is(text, "direction") {
+        let direction = graph.Direction.parse(graph.trim(text["direction".len()..])) ?? fail scene.Error.Syntax
+        // Composite states share the diagram direction: the engine lays out one graph.
+        if p.scopes.is_empty() { p.direction = direction }
+        return
+    }
+    for word in IGNORED_WORDS { if graph.word_is(text, word) { return } }
+    if text == "--" { return }
+    if graph.word_is(text, "note") { return p.note_parse(statements, mut index)? }
+    if graph.word_is(text, "state") { return p.declaration_parse(graph.trim(text["state".len()..]))? }
+    if std.text.find_sub_in(text, 0, text.len(), "-->") is .Some(arrow) { return p.transition_parse(text, arrow)? }
+    let colon = std.text.find_byte_in(text, 0, text.len(), ':')
+    if colon == text.len() || text.matches_at(colon, ":::") {
+        let _ = p.state_get(text)?
+        return
+    }
+    let state = p.state_get(text[..colon])?
+    let description = graph.trim(text[colon + 1..])
+    if description.is_empty() { return }
+    if p.description_count == DESCRIPTIONS_MAX { fail .Overflow }
+    p.description_count += 1
+    p.states[state].descriptions.push(description.to_owned())
+}
+
+priv fn Parser.transition_parse(mut p: Parser, text: view str, arrow: u64) fails { scene.Error } {
+    let rest: view str = text[arrow + 3..]
+    let colon = std.text.find_byte_in(rest, 0, rest.len(), ':')
+    let source = p.endpoint_get(text[..arrow], .Start)?
+    let target = p.endpoint_get(rest[..colon], .End)?
+    let label: view str = if colon < rest.len() { rest[colon + 1..] } else { rest[..0] }
+    if p.transitions.len() == TRANSITIONS_MAX { fail .Overflow }
+    p.transitions.push(Transition { source, target, text: graph.unquote(label).to_owned() })
+}
+
+/// `[*]` is the start of the current scope as a source, and its end as a target.
+priv fn Parser.endpoint_get(mut p: Parser, text: view str, kind: Kind) -> u32 fails { scene.Error } {
+    let trimmed = graph.trim(text)
+    if trimmed != "[*]" { return p.state_get(trimmed)? }
+    let current = p.scope_current()
+    for index in 0..p.states.len() {
+        if p.states[index].kind == kind && p.states[index].scope_index == current { return index.to_u32() }
+    }
+    p.state_add("", kind)?
+}
+
+/// Finds a state by id, or declares it in the current scope.
+priv fn Parser.state_get(mut p: Parser, text: view str) -> u32 fails { scene.Error } {
+    let id = identifier_parse(text)?
+    if p.state_indexes.lookup(id) is .Some(index) { return index }
+    let index = p.state_add(id, .Normal)?
+    p.state_indexes.insert(id.to_owned(), index)
+    index
+}
+
+priv fn Parser.state_add(mut p: Parser, id: view str, kind: Kind) -> u32 fails { scene.Error } {
+    if p.states.len() == STATES_MAX { fail .Overflow }
+    p.states.push(State { id: id.to_owned(), name: id.to_owned(), kind, scope_index: p.scope_current(), descriptions: [], note: [] })
+    p.states.len().to_u32() - 1
+}
+
+/// `state "Name" as id`, `state id <<choice>>`, and `state id {` to open a composite.
+priv fn Parser.declaration_parse(mut p: Parser, text: view str) fails { scene.Error } {
+    let opens = text.ends_with("{")
+    let rest: view str = if opens { graph.trim(text[..text.len() - 1]) } else { text }
+    let name: view str = rest[..0]
+    let named = rest.starts_with("\"")
+    if named {
+        let close = std.text.find_sub_in(rest, 1, rest.len(), "\"") ?? fail scene.Error.Syntax
+        name = rest[1..close]
+        rest = graph.trim(rest[close + 1..])
+        if !graph.word_is(rest, "as") { fail .Syntax }
+        rest = graph.trim(rest["as".len()..])
+    }
+    let end: u64 = 0
+    while end < rest.len() && !graph.is_blank(rest.byte(end)) { end += 1 }
+    let state = p.state_get(rest[..end])?
+    let kind = stereotype_parse(graph.trim(rest[end..]))?
+    if named { p.states[state].name = name.to_owned() }
+    if kind != .Normal { p.states[state].kind = kind }
+    if opens { p.composite_open(state)? }
+}
+
+priv fn Parser.composite_open(mut p: Parser, state: u32) fails { scene.Error } {
+    if p.states[state].kind != .Normal { fail .Syntax }
+    if p.states[state].composite == graph.NONE {
+        if p.composites.len() == COMPOSITES_MAX { fail .Overflow }
+        p.states[state].composite = p.composites.len().to_u32()
+        p.composites.push(Composite { state, parent: p.scope_current() })
+    }
+    if p.scopes.len() == graph.CLUSTER_DEPTH_MAX { fail .Overflow }
+    p.scopes.push(p.states[state].composite)
+}
+
+/// `note left of id : text`, or a block of lines that ends at `end note`.
+priv fn Parser.note_parse(mut p: Parser, statements: Vec<view str>, mut index: u64) fails { scene.Error } {
+    let rest = graph.trim(statements[index]["note".len()..])
+    // Floating notes (`note "text" as N`) have no state to sit beside: they are skipped.
+    if rest.starts_with("\"") { return }
+    let before = graph.word_is(rest, "left")
+    if !before && !graph.word_is(rest, "right") { fail .Syntax }
+    rest = graph.trim(rest[(if before { "left".len() } else { "right".len() })..])
+    if !graph.word_is(rest, "of") { fail .Syntax }
+    rest = rest["of".len()..]
+    let colon = std.text.find_byte_in(rest, 0, rest.len(), ':')
+    let state = p.state_get(rest[..colon])?
+    // Several notes on one state merge into one, since a state has a single attachment.
+    if p.states[state].note.is_empty() {
+        if p.note_count == NOTES_MAX { fail .Overflow }
+        p.note_count += 1
+        p.states[state].note_before = before
+    }
+    if colon < rest.len() {
+        p.states[state].note.push(graph.trim(rest[colon + 1..]).to_owned())
+        return
+    }
+    index += 1
+    while index < statements.len() {
+        if statements[index] == "end note" { return }
+        p.states[state].note.push(statements[index].to_owned())
+        index += 1
+    }
+    fail .Syntax
+}
+
+/// A state id, without a `:::class` suffix.
+priv fn identifier_parse(text: view str) -> view str fails { scene.Error } {
+    let id = suffix_drop(graph.trim(text))
+    if id.is_empty() { fail .Syntax }
+    for at in 0..id.len() {
+        if !graph.identifier_char(id.byte(at)) && id.byte(at) != '.' { fail .Syntax }
+    }
+    id
+}
+
+priv fn suffix_drop(text: view str) -> view str {
+    let .Some(end) = std.text.find_sub_in(text, 0, text.len(), ":::") else { return text }
+    graph.trim(text[..end])
+}
+
+priv fn stereotype_parse(text: view str) -> Kind fails { scene.Error } {
+    match suffix_drop(text) {
+        "" => .Normal
+        "<<choice>>" => .Choice
+        "<<fork>>" => .Fork
+        "<<join>>" => .Join
+        _ => fail .Syntax
+    }
+}
+
+// Layout.
+
+priv struct Labels {
+    /// By graph node, without the hidden ones at the end. A state may have no note.
+    states: Vec<graph.Label>
+    notes: Vec<Option<graph.Label>>
+    /// By transition. A transition may have no text.
+    transitions: Vec<Option<graph.Label>>
+    titles: Vec<graph.Label>
+}
+
+/// The descriptions of a state, or its name when it has none.
+priv fn state_label(state: State) -> graph.Label needs { scene.Measurer } fails { scene.Error } {
+    if state.descriptions.is_empty() { lines_label([state.name.clone()])? } else { lines_label(state.descriptions)? }
+}
+
+priv fn lines_label(lines: Vec<str>) -> graph.Label needs { scene.Measurer } fails { scene.Error } {
+    let label = graph.Label.empty(.Regular)
+    for line in lines { label.append(line)? }
+    label
+}
+
+priv fn state_size(kind: Kind, label: scene.Size, direction: graph.Direction) -> scene.Size {
+    match kind {
+        .Normal => scene.Size { width: (label.width + 32.0).max(56.0), height: label.height + 20.0 }
+        .Start => scene.Size { width: 14.0, height: 14.0 }
+        .End => scene.Size { width: 18.0, height: 18.0 }
+        .Choice => scene.Size { width: 28.0, height: 28.0 }
+        // Bars lie across the flow, so that every branch meets them head-on.
+        .Fork | .Join => if direction is .LeftRight | .RightLeft {
+            scene.Size { width: 7.0, height: 72.0 }
+        } else {
+            scene.Size { width: 72.0, height: 7.0 }
+        }
+    }
+}
+
+priv fn shape_of(kind: Kind) -> graph.Shape {
+    match kind { .Normal => .RectRound, .Start => .Start, .End => .End, .Choice => .Diamond, .Fork | .Join => .Bar }
+}
+
+priv fn graph_build(p: Parser, mut g: graph.Graph) -> Labels needs { scene.Measurer } fails { scene.Error } {
+    let labels = Labels { states: [], notes: [], transitions: [], titles: [] }
+    for composite in p.composites {
+        let title = state_label(p.states[composite.state])?
+        let _ = g.cluster_add(composite.parent, title.size)?
+        labels.titles.push(title)
+    }
+    let node_map: Vec<u32> = Vec.filled(p.states.len(), graph.NONE)
+    for index in 0..p.states.len() {
+        if p.states[index].composite != graph.NONE { continue }
+        let kind = p.states[index].kind
+        let label = state_label(p.states[index])?
+        let node = g.node_add(state_size(kind, label.size, p.direction), shape_of(kind), p.states[index].scope_index)?
+        node_map[index] = node
+        labels.states.push(label)
+        if p.states[index].note.is_empty() {
+            labels.notes.push(.None)
+            continue
+        }
+        let note = lines_label(p.states[index].note)?
+        g.nodes[node].attachment = scene.Size { width: note.size.width + 2.0 * NOTE_PADDING, height: note.size.height + 2.0 * NOTE_PADDING }
+        g.nodes[node].attachment_before = p.states[index].note_before
+        labels.notes.push(.Some(note))
+    }
+    if g.nodes.is_empty() { fail .Syntax }
+    for transition in p.transitions {
+        let source = node_map[transition.source]
+        let target = node_map[transition.target]
+        if source == graph.NONE { source = g.cluster_endpoint(p.states[transition.source].composite, false)? }
+        if target == graph.NONE { target = g.cluster_endpoint(p.states[transition.target].composite, true)? }
+        let size = scene.Size {}
+        if transition.text.is_empty() {
+            labels.transitions.push(.None)
+        } else {
+            let label = graph.Label.new(transition.text, .Small)?
+            size = label.size
+            labels.transitions.push(.Some(label))
+        }
+        let _ = g.edge_add(source, target, size, 1)?
+    }
+    labels
+}
+
+pub fn render(source: view str) -> scene.Scene needs { scene.Measurer } fails { scene.Error } {
+    let p = parse(source)?
+    let g = graph.Graph.new(p.direction)
+    let labels = graph_build(p, mut g)?
+    g.layout()?
+    for index in 0..p.transitions.len().to_u32() {
+        g.edge_clip(index, p.states[p.transitions[index].source].composite, p.states[p.transitions[index].target].composite)
+    }
+    let out = scene.Scene.new()
+    g.clusters_draw(mut out, labels.titles)
+    for edge in 0..g.edges.len().to_u32() { g.edge_draw(mut out, edge, graph.EdgeStyle { head_end: .Arrow }) }
+    for index in 0..labels.states.len() {
+        let node = g.nodes[index]
+        graph.shape_draw(mut out, node.shape, graph.node_rect(node))
+        if node.shape is .RectRound { labels.states[index].draw(mut out, node.center, .Text) }
+        if labels.notes[index] is .Some(note) {
+            let rect = graph.rect_centered(node.attachment_center, node.attachment)
+            out.add(.Rect { rect, radius: 2.0, fill: .NoteFill, stroke: .NoteStroke })
+            note.draw(mut out, node.attachment_center, .Text)
+        }
+    }
+    for index in 0..p.transitions.len() {
+        if labels.transitions[index] is .Some(label) { label.draw(mut out, g.edges[index].label_center, .Text) }
+    }
+    out.size = g.size
+    out
+}

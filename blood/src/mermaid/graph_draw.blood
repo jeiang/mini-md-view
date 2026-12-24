@@ -1,0 +1,237 @@
+/// Labels, shapes and statement splitting, shared by the diagrams that `Graph` lays out.
+namespace graph
+
+priv const LABEL_LINES_MAX: u64 = 16
+
+/// A label of one or more lines, which `<br>` tags separate.
+pub struct Label {
+    priv lines: Vec<Line>
+    pub size: scene.Size
+    priv font: scene.Font
+}
+
+priv struct Line { text: str, height: f32 }
+
+pub fn Label.new(text: view str, font: scene.Font) -> Label needs { scene.Measurer } fails { scene.Error } {
+    let label = Label.empty(font)
+    label.append(text)?
+    label
+}
+
+/// A label without a line, for `append`.
+pub fn Label.empty(font: scene.Font) -> Label { Label { lines: [], size: scene.Size {}, font } }
+
+/// Adds the lines of a text below the ones that the label has.
+pub fn Label.append(mut label: Label, text: view str) needs { scene.Measurer } fails { scene.Error } {
+    let start: u64 = 0
+    loop {
+        if label.lines.len() == LABEL_LINES_MAX { fail .Overflow }
+        let (end, next) = line_break_find(text, start)
+        let line = trim(text[start..end]).to_owned()
+        let size = scene.Measurer.measure(line, label.font)
+        label.size.width = label.size.width.max(size.width)
+        label.size.height += size.height
+        label.lines.push(Line { text: line, height: size.height })
+        if end == text.len() { return }
+        start = next
+    }
+}
+
+pub fn Label.is_empty(label: Label) -> bool { label.lines.len() == 1 && label.lines[0].text.is_empty() }
+
+/// Emits one text command per line, centered on `center` as a block.
+pub fn Label.draw(label: Label, mut out: scene.Scene, center: scene.Point, color: scene.Color) {
+    let y = center.y - label.size.height / 2.0
+    for line in label.lines {
+        if !line.text.is_empty() {
+            let origin = scene.Point { x: center.x, y: y + line.height / 2.0 }
+            out.add(.Text { origin, font: label.font, color, text: out.text_add(line.text) })
+        }
+        y += line.height
+    }
+}
+
+/// Finds the first `<br>`, `<br/>`, or `<br />` tag (any case), or a literal `\n` escape, from `start` on.
+/// Returns where it starts and ends.
+priv fn line_break_find(text: view str, start: u64) -> (u64, u64) {
+    let size = text.len()
+    for index in start..size {
+        if text.byte(index) == '\\' && index + 1 < size && text.byte(index + 1) == 'n' { return (index, index + 2) }
+        if text.byte(index) != '<' || index + 3 > size { continue }
+        if std.text.ascii_lower(text.byte(index + 1)) != 'b' || std.text.ascii_lower(text.byte(index + 2)) != 'r' { continue }
+        let cursor = index + 3
+        while cursor < size && text.byte(cursor) == ' ' { cursor += 1 }
+        if cursor < size && text.byte(cursor) == '/' { cursor += 1 }
+        if cursor < size && text.byte(cursor) == '>' { return (index, cursor + 1) }
+    }
+    (size, size)
+}
+
+/// The text without spaces and tabs at its ends.
+pub fn trim(text: view str) -> view str {
+    let start: u64 = 0
+    let end = text.len()
+    while start < end && is_blank(text.byte(start)) { start += 1 }
+    while end > start && is_blank(text.byte(end - 1)) { end -= 1 }
+    text[start..end]
+}
+
+pub fn is_blank(byte: u8) -> bool { byte == ' ' || byte == '\t' }
+
+/// Removes one pair of surrounding double quotes, if present.
+pub fn unquote(text: view str) -> view str {
+    let trimmed = trim(text)
+    let size = trimmed.len()
+    if size >= 2 && trimmed.byte(0) == '"' && trimmed.byte(size - 1) == '"' { trimmed[1..size - 1] } else { trimmed }
+}
+
+/// Splits source into trimmed statements: lines, further split at `;` outside of quotes. Leaves out
+/// blank lines and `%%` comments. The first statement is the diagram header.
+pub fn statements(source: view str) -> Vec<view str> {
+    let out: Vec<view str> = []
+    let start: u64 = 0
+    let quoted = false
+    for at in 0..=source.len() {
+        let byte: u8 = if at < source.len() { source.byte(at) } else { '\n' }
+        if byte == '"' { quoted = !quoted }
+        if byte != '\n' && (byte != ';' || quoted) { continue }
+        let statement: view str = source[start..at]
+        start = at + 1
+        quoted = false
+        let trimmed: view str = statement.trim_view()
+        if !trimmed.is_empty() && !trimmed.starts_with("%%") { out.push(trimmed) }
+    }
+    out
+}
+
+/// Whether the text is the word, alone or in front of a blank.
+pub fn word_is(text: view str, word: str) -> bool {
+    text.starts_with(word) && (text.len() == word.len() || is_blank(text.byte(word.len())))
+}
+
+pub fn identifier_char(byte: u8) -> bool { std.text.is_ascii_alnum(byte) || byte == '_' || byte == '-' || byte >= 0x80 }
+
+priv fn point(x: f32, y: f32) -> scene.Point { scene.Point { x, y } }
+
+/// Draws a node outline with its standard colors.
+pub fn shape_draw(mut out: scene.Scene, shape: Shape, rect: scene.Rect) {
+    let fill: scene.Color = .NodeFill
+    let stroke: scene.Color = .NodeStroke
+    match shape {
+        .Rect => out.add(.Rect { rect, radius: 3.0, fill, stroke })
+        .RectRound => out.add(.Rect { rect, radius: (rect.height / 3.0).min(10.0), fill, stroke })
+        .Stadium => out.add(.Rect { rect, radius: rect.height / 2.0, fill, stroke })
+        .Subroutine => {
+            out.add(.Rect { rect, fill, stroke })
+            side_draw(mut out, rect.x + 8.0, rect.y, rect.y + rect.height)
+            side_draw(mut out, rect.x + rect.width - 8.0, rect.y, rect.y + rect.height)
+        }
+        .Cylinder => cylinder_draw(mut out, rect)
+        .Circle => out.add(.Ellipse { rect, fill, stroke })
+        .CircleDouble => {
+            out.add(.Ellipse { rect, fill, stroke })
+            out.add(.Ellipse { rect: rect_inset(rect, 4.0), stroke })
+        }
+        .Start => out.add(.Ellipse { rect, fill: .Text })
+        .End => {
+            out.add(.Ellipse { rect, stroke: .Text, stroke_width: 1.5 })
+            out.add(.Ellipse { rect: rect_inset(rect, 4.0), fill: .Text })
+        }
+        .Bar => out.add(.Rect { rect, radius: 2.0, fill: .Text })
+        .Hidden => {}
+        .Diamond | .Hexagon | .Parallelogram | .ParallelogramAlt | .Trapezoid | .TrapezoidAlt | .Flag => polygon_draw(mut out, shape, rect)
+    }
+}
+
+priv fn rect_inset(rect: scene.Rect, inset: f32) -> scene.Rect {
+    let amount = inset.min(rect.width.min(rect.height) / 4.0)
+    scene.Rect { x: rect.x + amount, y: rect.y + amount, width: rect.width - 2.0 * amount, height: rect.height - 2.0 * amount }
+}
+
+/// A vertical border line.
+priv fn side_draw(mut out: scene.Scene, x: f32, top: f32, bottom: f32) {
+    let points = out.points_add([point(x, top), point(x, bottom)])
+    out.add(.Line { points, stroke: .NodeStroke })
+}
+
+pub fn cylinder_cap(rect: scene.Rect) -> f32 { (rect.width / 5.0).min(10.0) }
+
+priv fn cylinder_draw(mut out: scene.Scene, rect: scene.Rect) {
+    let fill: scene.Color = .NodeFill
+    let stroke: scene.Color = .NodeStroke
+    let cap = cylinder_cap(rect)
+    let bottom = rect.y + rect.height
+    out.add(.Ellipse { rect: scene.Rect { y: bottom - 2.0 * cap, height: 2.0 * cap, ..rect }, fill, stroke })
+    out.add(.Rect { rect: scene.Rect { y: rect.y + cap, height: rect.height - 2.0 * cap, ..rect }, fill })
+    side_draw(mut out, rect.x, rect.y + cap, bottom - cap)
+    side_draw(mut out, rect.x + rect.width, rect.y + cap, bottom - cap)
+    out.add(.Ellipse { rect: scene.Rect { height: 2.0 * cap, ..rect }, fill, stroke })
+}
+
+priv fn polygon_draw(mut out: scene.Scene, shape: Shape, rect: scene.Rect) {
+    let left = rect.x
+    let right = rect.x + rect.width
+    let top = rect.y
+    let bottom = rect.y + rect.height
+    let middle = rect.y + rect.height / 2.0
+    let slant = (rect.height / 2.0).min(rect.width / 4.0)
+    let inset = hexagon_inset(rect.height)
+    let points = match shape {
+        .Diamond => {
+            let center = rect.x + rect.width / 2.0
+            out.points_add([point(center, top), point(right, middle), point(center, bottom), point(left, middle)])
+        }
+        .Hexagon => out.points_add([
+            point(left + inset, top)
+            point(right - inset, top)
+            point(right, middle)
+            point(right - inset, bottom)
+            point(left + inset, bottom)
+            point(left, middle)
+        ])
+        .Parallelogram => out.points_add([point(left + slant, top), point(right, top), point(right - slant, bottom), point(left, bottom)])
+        .ParallelogramAlt => out.points_add([point(left, top), point(right - slant, top), point(right, bottom), point(left + slant, bottom)])
+        .Trapezoid => out.points_add([point(left + slant, top), point(right - slant, top), point(right, bottom), point(left, bottom)])
+        .TrapezoidAlt => out.points_add([point(left, top), point(right, top), point(right - slant, bottom), point(left + slant, bottom)])
+        _ => out.points_add([
+            point(left, top)
+            point(right, top)
+            point(right, bottom)
+            point(left, bottom)
+            point(left + rect.height / 4.0, middle)
+        ])
+    }
+    out.add(.Polygon { points, fill: .NodeFill, stroke: .NodeStroke })
+}
+
+@derive(Copy)
+pub struct EdgeStyle {
+    pub dash: scene.Dash = .Solid
+    pub stroke_width: f32 = 1.25
+    pub head_start: scene.Head = .None
+    pub head_end: scene.Head = .None
+}
+
+/// Emits the route of an edge as one line command.
+pub fn Graph.edge_draw(g: Graph, mut out: scene.Scene, edge: u32, style: EdgeStyle) {
+    let route = g.edge_points(edge)
+    let points = out.points_add(route)
+    out.add(.Line {
+        points
+        stroke: .Line
+        stroke_width: style.stroke_width
+        dash: style.dash
+        smooth: route.len() > 2
+        head_start: style.head_start
+        head_end: style.head_end
+    })
+}
+
+/// Draws every cluster box and its title. Parents come before children, so outer boxes are drawn first
+/// and inner boxes stay visible.
+pub fn Graph.clusters_draw(g: Graph, mut out: scene.Scene, titles: [Label]) {
+    for index in 0..g.clusters.len() {
+        out.add(.Rect { rect: g.clusters[index].rect, radius: 8.0, fill: .GroupFill, stroke: .GroupStroke })
+        titles[index].draw(mut out, g.clusters[index].title_center, .TextMuted)
+    }
+}

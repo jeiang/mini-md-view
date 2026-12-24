@@ -1,0 +1,337 @@
+/// Entity relationship diagrams (`erDiagram`), laid out by the layered graph engine. Entities are tables
+/// (a header and one row per attribute); relationship ends carry crow's-foot markers drawn with lines
+/// and circles, since `scene.Head` has no such shapes.
+namespace er
+
+priv const ENTITIES_MAX: u64 = 1024
+priv const RELATIONSHIPS_MAX: u64 = 2048
+priv const ATTRIBUTES_MAX: u64 = 4096
+
+priv const HEADER_PADDING_VERTICAL: f32 = 8.0
+priv const HEADER_PADDING_HORIZONTAL: f32 = 16.0
+priv const ROW_PADDING_VERTICAL: f32 = 4.0
+priv const COLUMN_PADDING: f32 = 10.0
+priv const ENTITY_WIDTH_MIN: f32 = 100.0
+
+// Marker geometry, in points from the entity border along the relationship line.
+priv const MARKER_SPREAD: f32 = 7.0
+priv const BAR_NEAR: f32 = 8.0
+priv const BAR_FAR: f32 = 14.0
+priv const FOOT_LENGTH: f32 = 14.0
+priv const CIRCLE_RADIUS: f32 = 4.5
+priv const MARKER_WIDTH: f32 = 1.25
+
+@derive(Copy, Eq, Show)
+priv enum Cardinality { ZeroOrOne, ExactlyOne, ZeroOrMore, OneOrMore }
+
+/// Type, name, keys, and comment; the last two may be empty.
+priv struct Attribute { columns: [str; 4] }
+
+priv const COLUMN_FONTS: [scene.Font; 4] = [.Regular, .Regular, .Small, .Small]
+
+priv struct Entity { id: str, name: str, attributes: Vec<Attribute> }
+
+priv struct Relationship { source: u32, target: u32, operator: Operator, text: str }
+
+priv struct Parser {
+    entities: Vec<Entity>
+    entity_indexes: Map<str, u32>
+    attribute_count: u64 = 0
+    relationships: Vec<Relationship>
+    direction: graph.Direction = .TopBottom
+    /// The entity whose `{ }` attribute block is open, or `NONE`.
+    body: u32 = graph.NONE
+}
+
+priv fn parse(source: view str) -> Parser fails { scene.Error } {
+    let p = Parser { entities: [], entity_indexes: Map.new(), relationships: [] }
+    let statements = graph.statements(source)
+    if statements.is_empty() || !graph.word_is(statements[0], "erDiagram") { fail .Syntax }
+    for index in 1..statements.len() {
+        if p.body != graph.NONE { p.body_parse(statements[index])? } else { p.statement_parse(statements[index])? }
+    }
+    if p.body != graph.NONE || p.entities.is_empty() { fail .Syntax }
+    p
+}
+
+priv fn Parser.statement_parse(mut p: Parser, text: view str) fails { scene.Error } {
+    if graph.word_is(text, "direction") {
+        p.direction = graph.Direction.parse(graph.trim(text["direction".len()..])) ?? fail scene.Error.Syntax
+        return
+    }
+    for word in ["classDef", "class", "style", "accTitle", "accDescr"] { if graph.word_is(text, word) { return } }
+    if operator_find(text) is .Some(operator) { return p.relationship_parse(text, operator)? }
+    let brace = std.text.find_byte_in(text, 0, text.len(), '{')
+    let entity = p.entity_get(text[..brace])?
+    if brace == text.len() { return }
+    p.body = entity
+    let rest = graph.trim(text[brace + 1..])
+    if !rest.is_empty() { p.body_parse(rest)? }
+}
+
+priv fn Parser.body_parse(mut p: Parser, text: view str) fails { scene.Error } {
+    let closes = text.ends_with("}")
+    let line: view str = if closes { graph.trim(text[..text.len() - 1]) } else { text }
+    if !line.is_empty() { p.attribute_parse(line)? }
+    if closes { p.body = graph.NONE }
+}
+
+/// `type name [PK, FK] ["comment"]`.
+priv fn Parser.attribute_parse(mut p: Parser, text: view str) fails { scene.Error } {
+    if p.attribute_count == ATTRIBUTES_MAX { fail .Overflow }
+    let (kind, after) = word_split(text)
+    let (name, rest) = word_split(after)
+    if name.is_empty() || kind.starts_with("\"") || name.starts_with("\"") { fail .Syntax }
+    let quote = std.text.find_byte_in(rest, 0, rest.len(), '"')
+    if quote < rest.len() && !rest.ends_with("\"") { fail .Syntax }
+    let keys = graph.trim(rest[..quote])
+    let comment = graph.unquote(rest[quote..])
+    p.attribute_count += 1
+    p.entities[p.body].attributes.push(Attribute { columns: [kind.to_owned(), name.to_owned(), keys.to_owned(), comment.to_owned()] })
+}
+
+/// The first word of the text, and the rest without blanks around it.
+priv fn word_split(text: view str) -> (view str, view str) {
+    let end: u64 = 0
+    while end < text.len() && !graph.is_blank(text.byte(end)) { end += 1 }
+    (text[..end], graph.trim(text[end..]))
+}
+
+priv fn Parser.relationship_parse(mut p: Parser, text: view str, operator: Operator) fails { scene.Error } {
+    if p.relationships.len() == RELATIONSHIPS_MAX { fail .Overflow }
+    let rest: view str = text[operator.start + 4..]
+    let colon = std.text.find_byte_in(rest, 0, rest.len(), ':')
+    let source = p.entity_get(text[..operator.start - 2])?
+    let target = p.entity_get(rest[..colon])?
+    let label: view str = if colon < rest.len() { rest[colon + 1..] } else { rest[..0] }
+    p.relationships.push(Relationship { source, target, operator, text: graph.unquote(label).to_owned() })
+}
+
+/// Finds an entity by name, or declares it. Accepts `"quoted names"` and an alias in brackets:
+/// `p[Person]` or `p["Person"]`.
+priv fn Parser.entity_get(mut p: Parser, text: view str) -> u32 fails { scene.Error } {
+    let id = graph.trim(text)
+    let name: Option<str> = .None
+    if id.ends_with("]") {
+        let open = std.text.find_byte_in(id, 0, id.len(), '[')
+        if open == id.len() { fail .Syntax }
+        name = .Some(graph.unquote(id[open + 1..id.len() - 1]).to_owned())
+        id = graph.trim(id[..open])
+    }
+    if id.len() >= 2 && id.starts_with("\"") && id.ends_with("\"") {
+        id = id[1..id.len() - 1]
+    } else {
+        for at in 0..id.len() { if !graph.identifier_char(id.byte(at)) { fail .Syntax } }
+    }
+    if id.is_empty() { fail .Syntax }
+    if p.entity_indexes.lookup(id) is .Some(index) {
+        if name is .Some(value) { p.entities[index].name = value.clone() }
+        return index
+    }
+    if p.entities.len() == ENTITIES_MAX { fail .Overflow }
+    let index = p.entities.len().to_u32()
+    p.entity_indexes.insert(id.to_owned(), index)
+    p.entities.push(Entity { id: id.to_owned(), name: name ?? id.to_owned(), attributes: [] })
+    index
+}
+
+@derive(Copy)
+priv struct Operator {
+    /// Index of the line (`--` or `..`), which sits between two two-character markers.
+    start: u64
+    source: Cardinality
+    target: Cardinality
+    identifying: bool
+}
+
+/// Finds `||--o{` and its kin outside of quotes. Single hyphens in names never match, since both markers
+/// must be valid around the line.
+priv fn operator_find(text: view str) -> Option<Operator> {
+    let quoted = false
+    for index in 0..text.len() {
+        if text.byte(index) == '"' { quoted = !quoted }
+        if quoted || index < 2 { continue }
+        let identifying = text.matches_at(index, "--")
+        if !identifying && !text.matches_at(index, "..") { continue }
+        let .Some(source) = cardinality_find(text, index - 2, "|o", "}o", "}|") else { continue }
+        let .Some(target) = cardinality_find(text, index + 2, "o|", "o{", "|{") else { continue }
+        return .Some(Operator { start: index, source, target, identifying })
+    }
+    .None
+}
+
+priv fn cardinality_find(text: view str, at: u64, zero_or_one: str, zero_or_more: str, one_or_more: str) -> Option<Cardinality> {
+    if text.matches_at(at, "||") { return .Some(.ExactlyOne) }
+    if text.matches_at(at, zero_or_one) { return .Some(.ZeroOrOne) }
+    if text.matches_at(at, zero_or_more) { return .Some(.ZeroOrMore) }
+    if text.matches_at(at, one_or_more) { return .Some(.OneOrMore) }
+    .None
+}
+
+// Layout.
+
+/// Column widths and row heights of one entity table.
+@derive(Copy)
+priv struct Table { header: f32, row: f32, rows: u32, columns: [f32; 4], width: f32 }
+
+priv fn Table.new(entity: Entity) -> Table needs { scene.Measurer } {
+    let name = scene.Measurer.measure(entity.name, .Bold)
+    let table = Table {
+        header: name.height + 2.0 * HEADER_PADDING_VERTICAL
+        row: scene.Measurer.measure("Mg", .Regular).height + 2.0 * ROW_PADDING_VERTICAL
+        rows: entity.attributes.len().to_u32()
+        columns: [0.0, 0.0, 0.0, 0.0]
+        width: 0.0
+    }
+    for attribute in entity.attributes {
+        for column in 0..4u64 {
+            if attribute.columns[column].is_empty() { continue }
+            let size = scene.Measurer.measure(attribute.columns[column], COLUMN_FONTS[column])
+            table.columns[column] = table.columns[column].max(size.width)
+        }
+    }
+    let columns_width = COLUMN_PADDING
+    for width in table.columns { if width > 0.0 { columns_width += width + COLUMN_PADDING } }
+    table.width = (name.width + 2.0 * HEADER_PADDING_HORIZONTAL).max(ENTITY_WIDTH_MIN).max(columns_width)
+    table
+}
+
+// Drawing.
+
+priv fn Table.draw(table: Table, mut out: scene.Scene, entity: Entity, rect: scene.Rect) {
+    out.add(.Rect { rect, radius: 3.0, fill: .GroupFill })
+    out.add(.Rect { rect: scene.Rect { height: table.header, ..rect }, radius: 3.0, fill: .NodeFill })
+    let origin = scene.Point { x: rect.x + rect.width / 2.0, y: rect.y + table.header / 2.0 }
+    out.add(.Text { origin, font: .Bold, text: out.text_add(entity.name) })
+    for row in 0..entity.attributes.len() {
+        let top = rect.y + table.header + table.row * row.to_f32()
+        let points = out.points_add([scene.Point { x: rect.x, y: top }, scene.Point { x: rect.x + rect.width, y: top }])
+        out.add(.Line { points, stroke: .NodeStroke })
+        let x = rect.x + COLUMN_PADDING
+        for column in 0..4u64 {
+            if table.columns[column] == 0.0 { continue }
+            if !entity.attributes[row].columns[column].is_empty() {
+                let text = out.text_add(entity.attributes[row].columns[column])
+                let color: scene.Color = if column == 3 { .TextMuted } else { .Text }
+                out.add(.Text { origin: scene.Point { x, y: top + table.row / 2.0 }, anchor: .Start, font: COLUMN_FONTS[column], color, text })
+            }
+            x += table.columns[column] + COLUMN_PADDING
+        }
+    }
+    out.add(.Rect { rect, radius: 3.0, stroke: .NodeStroke })
+}
+
+/// A local frame at a relationship end: `along` points away from the entity.
+@derive(Copy)
+priv struct Frame { origin: scene.Point, along: scene.Point, across: scene.Point }
+
+priv fn Frame.at(frame: Frame, distance_along: f32, distance_across: f32) -> scene.Point {
+    scene.Point {
+        x: frame.origin.x + frame.along.x * distance_along + frame.across.x * distance_across
+        y: frame.origin.y + frame.along.y * distance_along + frame.across.y * distance_across
+    }
+}
+
+/// Draws the marker for one relationship end. `end` lies on the entity border and `toward` is the next
+/// route point, which gives the direction of the line near the entity.
+priv fn marker_draw(mut out: scene.Scene, cardinality: Cardinality, end: scene.Point, toward: scene.Point) {
+    let dx = toward.x - end.x
+    let dy = toward.y - end.y
+    let length = (dx * dx + dy * dy).sqrt().max(0.001)
+    let frame = Frame {
+        origin: end
+        along: scene.Point { x: dx / length, y: dy / length }
+        across: scene.Point { x: -dy / length, y: dx / length }
+    }
+    match cardinality {
+        .ExactlyOne => {
+            bar_draw(mut out, frame, BAR_NEAR)
+            bar_draw(mut out, frame, BAR_FAR)
+        }
+        .ZeroOrOne => {
+            bar_draw(mut out, frame, BAR_NEAR)
+            circle_draw(mut out, frame, BAR_FAR + CIRCLE_RADIUS + 2.0)
+        }
+        .OneOrMore => {
+            foot_draw(mut out, frame)
+            bar_draw(mut out, frame, FOOT_LENGTH + 4.0)
+        }
+        .ZeroOrMore => {
+            foot_draw(mut out, frame)
+            circle_draw(mut out, frame, FOOT_LENGTH + CIRCLE_RADIUS + 2.0)
+        }
+    }
+}
+
+priv fn segment_draw(mut out: scene.Scene, start: scene.Point, end: scene.Point) {
+    let points = out.points_add([start, end])
+    out.add(.Line { points, stroke: .Line, stroke_width: MARKER_WIDTH })
+}
+
+priv fn bar_draw(mut out: scene.Scene, frame: Frame, distance: f32) {
+    segment_draw(mut out, frame.at(distance, -MARKER_SPREAD), frame.at(distance, MARKER_SPREAD))
+}
+
+/// Three toes that meet on the line and spread out to the entity border.
+priv fn foot_draw(mut out: scene.Scene, frame: Frame) {
+    let apex = frame.at(FOOT_LENGTH, 0.0)
+    segment_draw(mut out, apex, frame.at(0.0, -MARKER_SPREAD))
+    segment_draw(mut out, apex, frame.at(0.0, MARKER_SPREAD))
+    segment_draw(mut out, apex, frame.at(0.0, 0.0))
+}
+
+priv fn circle_draw(mut out: scene.Scene, frame: Frame, distance: f32) {
+    let rect = graph.rect_centered(frame.at(distance, 0.0), scene.Size { width: 2.0 * CIRCLE_RADIUS, height: 2.0 * CIRCLE_RADIUS })
+    // The fill hides the relationship line inside the circle.
+    out.add(.Ellipse { rect, fill: .NodeFill, stroke: .Line, stroke_width: MARKER_WIDTH })
+}
+
+priv struct Labels {
+    tables: Vec<Table>
+    /// By relationship, which may have no text.
+    relationships: Vec<Option<graph.Label>>
+}
+
+priv fn graph_build(p: Parser, mut g: graph.Graph) -> Labels needs { scene.Measurer } fails { scene.Error } {
+    let labels = Labels { tables: [], relationships: [] }
+    for entity in p.entities {
+        let table = Table.new(entity)
+        let size = scene.Size { width: table.width, height: table.header + table.row * table.rows.to_f32() }
+        let _ = g.node_add(size, .Rect, graph.NONE)?
+        labels.tables.push(table)
+    }
+    for relationship in p.relationships {
+        let size = scene.Size {}
+        if relationship.text.is_empty() {
+            labels.relationships.push(.None)
+        } else {
+            let label = graph.Label.new(relationship.text, .Small)?
+            size = label.size
+            labels.relationships.push(.Some(label))
+        }
+        let _ = g.edge_add(relationship.source, relationship.target, size, 1)?
+    }
+    labels
+}
+
+pub fn render(source: view str) -> scene.Scene needs { scene.Measurer } fails { scene.Error } {
+    let p = parse(source)?
+    let g = graph.Graph.new(p.direction)
+    let labels = graph_build(p, mut g)?
+    g.layout()?
+    let out = scene.Scene.new()
+    for index in 0..p.relationships.len() {
+        let operator = p.relationships[index].operator
+        g.edge_draw(mut out, index.to_u32(), graph.EdgeStyle { dash: if operator.identifying { .Solid } else { .Dashed } })
+        let route = g.edge_points(index.to_u32())
+        let last = route.len() - 1
+        marker_draw(mut out, operator.source, route[0], route[1])
+        marker_draw(mut out, operator.target, route[last], route[last - 1])
+    }
+    for index in 0..p.entities.len() { labels.tables[index].draw(mut out, p.entities[index], graph.node_rect(g.nodes[index])) }
+    for index in 0..p.relationships.len() {
+        if labels.relationships[index] is .Some(label) { label.draw(mut out, g.edges[index].label_center, .Text) }
+    }
+    out.size = g.size
+    out
+}

@@ -1,0 +1,78 @@
+namespace graph
+
+/// Asserts that no two visible nodes overlap.
+pub fn Graph.assert_nodes_disjoint(g: Graph) {
+    for a in 0..g.nodes.len() {
+        for b in (a + 1)..g.nodes.len() {
+            let ra = node_rect(g.nodes[a])
+            let rb = node_rect(g.nodes[b])
+            let apart_x = ra.x + ra.width <= rb.x + 0.5 || rb.x + rb.width <= ra.x + 0.5
+            assert apart_x || ra.y + ra.height <= rb.y + 0.5 || rb.y + rb.height <= ra.y + 0.5
+        }
+    }
+}
+
+test "a chain with a cycle is layered top to bottom" {
+    let g = Graph.new(.TopBottom)
+    let size = scene.Size { width: 60.0, height: 30.0 }
+    for _ in 0..3 { let _ = g.node_add(size, .Rect, NONE)? }
+    let _ = g.edge_add(0, 1, scene.Size {}, 1)?
+    let _ = g.edge_add(1, 2, scene.Size {}, 1)?
+    let _ = g.edge_add(2, 0, scene.Size {}, 1)?
+    g.layout()?
+    assert g.nodes[0].center.y < g.nodes[1].center.y
+    assert g.nodes[1].center.y < g.nodes[2].center.y
+    g.assert_nodes_disjoint()
+    // Edges end on the node borders.
+    let points = g.edge_points(0)
+    assert (points[0].y - g.nodes[0].center.y - 15.0).abs() < 0.1
+    assert (points[points.len() - 1].y - g.nodes[1].center.y + 15.0).abs() < 0.1
+}
+
+test "clusters contain exactly their members" {
+    let g = Graph.new(.LeftRight)
+    let title = scene.Size { width: 40.0, height: 16.0 }
+    let outer = g.cluster_add(NONE, title)?
+    let inner = g.cluster_add(outer, title)?
+    let size = scene.Size { width: 50.0, height: 30.0 }
+    for cluster in [NONE, outer, inner, inner, NONE, NONE] { let _ = g.node_add(size, .Rect, cluster)? }
+    for pair in [(0u32, 1u32), (1, 2), (2, 3), (0, 4), (4, 5), (3, 5)] { let _ = g.edge_add(pair.0, pair.1, scene.Size {}, 1)? }
+    g.layout()?
+    g.assert_nodes_disjoint()
+    for node in g.nodes {
+        for index in 0..g.clusters.len().to_u32() {
+            let r = node_rect(node)
+            let c = g.clusters[index].rect
+            let inside = r.x >= c.x && r.y >= c.y && r.x + r.width <= c.x + c.width && r.y + r.height <= c.y + c.height
+            let disjoint = r.x >= c.x + c.width || r.x + r.width <= c.x || r.y >= c.y + c.height || r.y + r.height <= c.y
+            assert if g.cluster_within(node.cluster, index) { inside } else { disjoint }
+        }
+    }
+}
+
+test "components sit side by side, with a self-loop and a label" {
+    let g = Graph.new(.TopBottom)
+    let size = scene.Size { width: 40.0, height: 20.0 }
+    let label = scene.Size { width: 30.0, height: 16.0 }
+    for shape in [Shape.Circle, Shape.Diamond, Shape.Rect] { let _ = g.node_add(size, shape, NONE)? }
+    let _ = g.edge_add(0, 1, label, 1)?
+    let _ = g.edge_add(2, 2, label, 1)?
+    g.layout()?
+    g.assert_nodes_disjoint()
+    assert g.nodes[2].center.y < g.nodes[1].center.y
+    assert g.edge_points(1).len() == 5
+}
+
+test "labels break at br tags" {
+    provide { scene.Measurer.Fixed } {
+        let label = Label.new("one<br>two<BR/>three<br />four", .Regular)?
+        assert label.lines.len() == 4
+        assert label.lines[2].text == "three"
+        assert label.size.height == 64.0
+    }
+}
+
+test "statements end at line ends and semicolons outside of quotes" {
+    assert std.text.join(statements("a;b\r\n%% c\n\n \"x;y\" ; z").map { s => s.to_owned() }, "|") == "a|b|\"x;y\"|z"
+    assert unquote(" \"q\" ") == "q"
+}

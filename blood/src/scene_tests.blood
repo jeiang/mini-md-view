@@ -1,0 +1,34 @@
+namespace scene
+
+/// Asserts what every diagram shares: a positive size, and every command inside it.
+pub fn assert_inside(s: Scene) needs { Measurer } {
+    assert s.size.width > 0.0 && s.size.height > 0.0
+    for command in s.commands {
+        match command {
+            .Rect { rect, .. } | .Ellipse { rect, .. } => assert contains(s, rect)
+            .Polygon { points, .. } | .Line { points, .. } => for point in s.points_at(points) {
+                assert contains(s, Rect { x: point.x, y: point.y })
+            }
+            .Wedge { center, radius, .. } => assert contains(s, Rect { x: center.x - radius, y: center.y - radius, width: 2.0 * radius, height: 2.0 * radius })
+            .Text { origin, anchor, font, text, .. } => {
+                let size = Measurer.measure(s.text_at(text).to_owned(), font)
+                let x = match anchor { .Start => origin.x, .Middle => origin.x - size.width / 2.0, .End => origin.x - size.width }
+                assert contains(s, Rect { x, y: origin.y - size.height / 2.0, width: size.width, height: size.height })
+            }
+        }
+    }
+}
+
+priv fn contains(s: Scene, rect: Rect) -> bool {
+    let slack: f32 = 0.5
+    rect.x >= -slack && rect.y >= -slack && rect.x + rect.width <= s.size.width + slack && rect.y + rect.height <= s.size.height + slack
+}
+
+/// The text of every `Text` command, one per line.
+pub fn Scene.texts(s: Scene) -> str {
+    let out = ""
+    for command in s.commands {
+        if command is .Text { text, .. } { out.push("${s.text_at(text)}\n") }
+    }
+    out
+}

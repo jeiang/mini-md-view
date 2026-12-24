@@ -1,0 +1,441 @@
+/// Mermaid flowcharts (`graph` and `flowchart`): node shapes, edges with labels and heads, chains, `&`
+/// fan-out, and nested subgraphs. Styling statements are parsed and ignored.
+namespace flowchart
+
+priv const GROUP_NODES_MAX: u64 = 64
+priv const NODES_MAX: u64 = 1024
+priv const EDGES_MAX: u64 = 2048
+priv const SUBGRAPHS_MAX: u64 = 128
+
+@derive(Copy, Eq, Show)
+priv enum LineKind { Solid, Dotted, Thick, Invisible }
+
+priv struct FlowNode {
+    id: str
+    text: str
+    shape: graph.Shape
+    /// Whether a statement gave this node a shape, which rules it out as a subgraph alias.
+    explicit: bool
+    subgraph: u32
+}
+
+priv struct Subgraph { id: str, title: str, parent: u32 }
+
+priv struct Link {
+    text: str = ""
+    line: LineKind = .Solid
+    head_start: scene.Head = .None
+    head_end: scene.Head = .None
+    length: u32 = 1
+}
+
+priv struct FlowEdge { source: u32, target: u32, link: Link }
+
+/// The texts that open and close each shape. Longer openers come first, so that `((` is not taken for `(`.
+priv const OPENERS: [(str, str, graph.Shape); 12] = [
+    ("(((", ")))", .CircleDouble)
+    ("((", "))", .Circle)
+    ("([", "])", .Stadium)
+    ("[[", "]]", .Subroutine)
+    ("[(", ")]", .Cylinder)
+    ("{{", "}}", .Hexagon)
+    ("[/", "/]", .Parallelogram)
+    ("[\\", "\\]", .ParallelogramAlt)
+    ("[", "]", .Rect)
+    ("(", ")", .RectRound)
+    ("{", "}", .Diamond)
+    (">", "]", .Flag)
+]
+
+priv const IGNORED_WORDS: [str; 6] = ["classDef", "class", "style", "linkStyle", "click", "direction"]
+
+priv struct Parser {
+    direction: graph.Direction = .TopBottom
+    nodes: Vec<FlowNode>
+    node_indexes: Map<str, u32>
+    edges: Vec<FlowEdge>
+    subgraphs: Vec<Subgraph>
+    /// The open subgraphs, outermost first.
+    stack: Vec<u32>
+}
+
+priv fn parse(source: view str) -> Parser fails { scene.Error } {
+    let p = Parser { nodes: [], node_indexes: Map.new(), edges: [], subgraphs: [], stack: [] }
+    let statements = graph.statements(source)
+    if statements.is_empty() { fail .Syntax }
+    p.header_parse(statements[0])?
+    for index in 1..statements.len() { p.statement_parse(statements[index])? }
+    if !p.stack.is_empty() || p.nodes.is_empty() { fail .Syntax }
+    p
+}
+
+priv fn Parser.header_parse(mut p: Parser, header: view str) fails { scene.Error } {
+    let words = std.text.words_views(header)
+    if words.is_empty() || words.len() > 2 || (words[0] != "graph" && words[0] != "flowchart") { fail .Syntax }
+    if words.len() == 2 { p.direction = graph.Direction.parse(words[1]) ?? fail scene.Error.Syntax }
+}
+
+priv fn Parser.statement_parse(mut p: Parser, statement: view str) fails { scene.Error } {
+    if statement == "end" {
+        if p.stack.is_empty() { fail .Syntax }
+        p.stack.truncate(p.stack.len() - 1)
+        return
+    }
+    if graph.word_is(statement, "subgraph") { return p.subgraph_open(graph.trim(statement["subgraph".len()..]))? }
+    for word in IGNORED_WORDS { if graph.word_is(statement, word) { return } }
+    if statement.starts_with("accTitle") || statement.starts_with("accDescr") { return }
+    p.chain_parse(statement)?
+}
+
+priv fn Parser.subgraph_open(mut p: Parser, rest: view str) fails { scene.Error } {
+    if rest.is_empty() { fail .Syntax }
+    if p.subgraphs.len() == SUBGRAPHS_MAX || p.stack.len() == graph.CLUSTER_DEPTH_MAX { fail .Overflow }
+    let id = rest.to_owned()
+    let title = graph.unquote(rest).to_owned()
+    if std.text.find_sub_in(rest, 0, rest.len(), "[") is .Some(open) {
+        if rest.byte(rest.len() - 1) != ']' { fail .Syntax }
+        id = graph.trim(rest[..open]).to_owned()
+        title = graph.unquote(rest[open + 1..rest.len() - 1]).to_owned()
+        if id.is_empty() { id = title.clone() }
+    } else if rest.byte(0) == '"' {
+        id = title.clone()
+    }
+    let parent = p.subgraph_current()
+    p.stack.push(p.subgraphs.len().to_u32())
+    p.subgraphs.push(Subgraph { id, title, parent })
+}
+
+priv fn Parser.subgraph_current(p: Parser) -> u32 { if p.stack.is_empty() { graph.NONE } else { p.stack[p.stack.len() - 1] } }
+
+/// Parses `group (link group)*`, where a group is `node (& node)*`.
+priv fn Parser.chain_parse(mut p: Parser, statement: view str) fails { scene.Error } {
+    let at: u64 = 0
+    let previous = p.group_parse(statement, mut at)?
+    loop {
+        at = blanks_skip(statement, at)
+        if at == statement.len() { return }
+        let link = link_parse(statement, mut at)?
+        let next = p.group_parse(statement, mut at)?
+        for source in previous {
+            for target in next {
+                if p.edges.len() == EDGES_MAX { fail .Overflow }
+                p.edges.push(FlowEdge { source, target, link: link.clone() })
+            }
+        }
+        previous = next
+    }
+}
+
+priv fn Parser.group_parse(mut p: Parser, text: view str, mut at: u64) -> Vec<u32> fails { scene.Error } {
+    let group: Vec<u32> = []
+    while group.len() < GROUP_NODES_MAX {
+        at = blanks_skip(text, at)
+        group.push(p.node_parse(text, mut at)?)
+        at = blanks_skip(text, at)
+        if byte_at(text, at) != '&' { return group }
+        at += 1
+    }
+    fail .Overflow
+}
+
+priv fn Parser.node_parse(mut p: Parser, text: view str, mut at: u64) -> u32 fails { scene.Error } {
+    let start = at
+    at = identifier_end(text, at)
+    if at == start { fail .Syntax }
+    let node = p.node_find_or_add(text[start..at])?
+    if shape_parse(text, mut at)? is .Some(shaped) {
+        p.nodes[node].text = shaped.0
+        p.nodes[node].shape = shaped.1
+        p.nodes[node].explicit = true
+    }
+    if text.matches_at(at, ":::") { at = identifier_end(text, at + 3) }
+    p.membership_update(node)
+    node
+}
+
+priv fn Parser.node_find_or_add(mut p: Parser, id: view str) -> u32 fails { scene.Error } {
+    if p.node_indexes.lookup(id) is .Some(index) { return index }
+    if p.nodes.len() == NODES_MAX { fail .Overflow }
+    let index = p.nodes.len().to_u32()
+    p.node_indexes.insert(id.to_owned(), index)
+    p.nodes.push(FlowNode { id: id.to_owned(), text: id.to_owned(), shape: .Rect, explicit: false, subgraph: graph.NONE })
+    index
+}
+
+/// A node belongs to the innermost subgraph that mentions it, unless an unrelated subgraph claimed it
+/// first.
+priv fn Parser.membership_update(mut p: Parser, node: u32) {
+    let current = p.subgraph_current()
+    if current == graph.NONE { return }
+    let previous = p.nodes[node].subgraph
+    if previous == graph.NONE || p.subgraph_within(current, previous) { p.nodes[node].subgraph = current }
+}
+
+priv fn Parser.subgraph_within(p: Parser, subgraph: u32, ancestor: u32) -> bool {
+    let current = subgraph
+    while current != graph.NONE {
+        if current == ancestor { return true }
+        current = p.subgraphs[current].parent
+    }
+    false
+}
+
+/// The subgraph that a node without a shape names, or `NONE`.
+priv fn subgraph_alias(p: Parser, node: u32) -> u32 {
+    if p.nodes[node].explicit { return graph.NONE }
+    for index in 0..p.subgraphs.len() {
+        if p.subgraphs[index].id == p.nodes[node].id { return index.to_u32() }
+    }
+    graph.NONE
+}
+
+priv fn byte_at(text: view str, at: u64) -> u8 { if at < text.len() { text.byte(at) } else { 0 } }
+
+priv fn blanks_skip(text: view str, start: u64) -> u64 {
+    let at = start
+    while graph.is_blank(byte_at(text, at)) { at += 1 }
+    at
+}
+
+/// The end of the identifier at `start`. A `-` belongs to the identifier only when a letter or digit
+/// follows, so that `A-->B` splits at the link.
+priv fn identifier_end(text: view str, start: u64) -> u64 {
+    let at = start
+    while at < text.len() {
+        let byte = text.byte(at)
+        let inside = if byte == '-' {
+            std.text.is_ascii_alnum(byte_at(text, at + 1))
+        } else {
+            std.text.is_ascii_alnum(byte) || byte == '_' || byte == '.' || byte >= 0x80
+        }
+        if !inside { break }
+        at += 1
+    }
+    at
+}
+
+/// Parses a shape with its text, such as `[text]`, or returns `.None` when there is none.
+priv fn shape_parse(text: view str, mut at: u64) -> Option<(str, graph.Shape)> fails { scene.Error } {
+    let found: Option<u64> = .None
+    for index in 0..OPENERS.len() {
+        if text.matches_at(at, OPENERS[index].0) {
+            found = .Some(index)
+            break
+        }
+    }
+    let .Some(opener) = found else { return .None }
+    let (open, close, shape) = OPENERS[opener]
+    let start = at + open.len()
+    let text_end = start
+    if byte_at(text, start) == '"' { text_end = (std.text.find_sub_in(text, start + 1, text.len(), "\"") ?? fail scene.Error.Syntax) + 1 }
+    let close_at = std.text.find_sub_in(text, text_end, text.len(), close)
+    // Slanted shapes close with either slash, which picks the trapezoid variants.
+    let other = match shape { .Parallelogram => "\\]", .ParallelogramAlt => "/]", _ => "" }
+    if !other.is_empty() {
+        if std.text.find_sub_in(text, text_end, text.len(), other) is .Some(other_at) {
+            if other_at < (close_at ?? text.len()) {
+                close_at = .Some(other_at)
+                shape = if shape is .Parallelogram { .Trapezoid } else { .TrapezoidAlt }
+            }
+        }
+    }
+    let .Some(end) = close_at else { fail .Syntax }
+    at = end + close.len()
+    .Some((graph.unquote(text[start..end]).to_owned(), shape))
+}
+
+priv fn link_char(byte: u8) -> bool { byte == '-' || byte == '=' || byte == '.' || byte == '~' }
+
+/// The link characters at `at`, which moves behind them.
+priv fn link_body(text: view str, mut at: u64) -> view str from { text } {
+    let start = at
+    while link_char(byte_at(text, at)) { at += 1 }
+    text[start..at]
+}
+
+priv fn head_of(byte: u8) -> scene.Head { match byte { '>' | '<' => .Arrow, 'o' => .Circle, 'x' => .Cross, _ => .None } }
+
+/// Parses a link such as `-->`, `-.->`, `==>`, `<-->`, `--o`, `---->`, `-->|text|`, `-- text -->`,
+/// `-. text .->`, or `== text ==>`.
+priv fn link_parse(text: view str, mut at: u64) -> Link fails { scene.Error } {
+    let link = Link {}
+    let first = byte_at(text, at)
+    if first == '<' || ((first == 'o' || first == 'x') && link_char(byte_at(text, at + 1))) {
+        link.head_start = head_of(first)
+        at += 1
+    }
+    let body = link_body(text, mut at)
+    if body.len() < 2 { fail .Syntax }
+    link.head_end = head_end_parse(text, mut at)
+    let opener = body == "--" || body == "==" || body == "-."
+    if opener && link.head_end is .None && graph.is_blank(byte_at(text, at)) {
+        // The text of `-- text -->` runs until the closing link token.
+        let close_token = if body == "==" { "==" } else if body == "-." { ".-" } else { "--" }
+        let close = std.text.find_sub_in(text, at, text.len(), close_token) ?? fail scene.Error.Syntax
+        link.text = graph.unquote(text[at..close]).to_owned()
+        at = close
+        let end = link_body(text, mut at)
+        link.head_end = head_end_parse(text, mut at)
+        if body == "-." {
+            link.line = .Dotted
+            link.length = std.num.max(count_of(end, '.'), 1)
+        } else {
+            // The closing token carries the extra length: `-->` is 1, `--->` is 2.
+            link.classify(end)?
+        }
+        return link
+    }
+    link.classify(body)?
+    at = blanks_skip(text, at)
+    if byte_at(text, at) == '|' {
+        let close = std.text.find_sub_in(text, at + 1, text.len(), "|") ?? fail scene.Error.Syntax
+        link.text = graph.unquote(text[at + 1..close]).to_owned()
+        at = close + 1
+    }
+    link
+}
+
+priv fn head_end_parse(text: view str, mut at: u64) -> scene.Head {
+    let byte = byte_at(text, at)
+    let after = byte_at(text, at + 1)
+    let head = byte == '>' || ((byte == 'o' || byte == 'x') && !std.text.is_ascii_alnum(after) && after != '_')
+    if !head { return .None }
+    at += 1
+    head_of(byte)
+}
+
+priv fn count_of(text: view str, byte: u8) -> u32 { std.bytes.count_byte(text, byte).to_u32() }
+
+/// Sets the line kind and length from the link body: extra dashes, equals signs, or dots make the edge
+/// span more ranks.
+priv fn Link.classify(mut link: Link, body: view str) fails { scene.Error } {
+    let size = body.len().to_u32()
+    let dots = count_of(body, '.')
+    let tildes = count_of(body, '~')
+    let thick = count_of(body, '=') > 0
+    if tildes > 0 {
+        if tildes != size || size < 3 { fail .Syntax }
+        link.line = .Invisible
+        link.length = size - 2
+    } else if dots > 0 {
+        if thick { fail .Syntax }
+        link.line = .Dotted
+        link.length = dots
+    } else {
+        link.line = if thick { .Thick } else { .Solid }
+        let base: u32 = if link.head_end is .None { 2 } else { 1 }
+        link.length = if size > base { size - base } else { 1 }
+    }
+    link.length = std.num.min(link.length, graph.EDGE_LENGTH_MAX)
+}
+
+// Rendering.
+
+priv fn node_size(shape: graph.Shape, label: scene.Size) -> scene.Size {
+    let width = label.width + 32.0
+    let height = label.height + 20.0
+    match shape {
+        .Circle => circle_size(label, 0.0)
+        .CircleDouble => circle_size(label, 10.0)
+        .Diamond => diamond_size(label)
+        .Stadium => scene.Size { width: width + height / 2.0, height }
+        .Subroutine => scene.Size { width: width + 16.0, height }
+        .Hexagon => scene.Size { width: width + 2.0 * graph.hexagon_inset(height), height }
+        .Cylinder => scene.Size { width, height: height + 16.0 }
+        .Parallelogram | .ParallelogramAlt | .Trapezoid | .TrapezoidAlt => scene.Size { width: width + height, height }
+        .Flag => scene.Size { width: width + height / 4.0, height }
+        _ => scene.Size { width, height }
+    }
+}
+
+priv fn circle_size(label: scene.Size, extra: f32) -> scene.Size {
+    let diameter = label.width.max(label.height) + 20.0 + extra
+    scene.Size { width: diameter, height: diameter }
+}
+
+/// The diamond must contain the label box: `w_label / w + h_label / h <= 1`.
+priv fn diamond_size(label: scene.Size) -> scene.Size {
+    let width = label.width + 2.0 * label.height + 24.0
+    let needed = label.height / (1.0 - label.width / width) + 10.0
+    scene.Size { width, height: needed.max(width * 0.5) }
+}
+
+priv struct Labels {
+    /// By graph node, without the hidden ones at the end.
+    nodes: Vec<graph.Label>
+    /// By edge. An edge may have no text.
+    edges: Vec<Option<graph.Label>>
+    titles: Vec<graph.Label>
+}
+
+/// Adds clusters, nodes, and edges to the graph. Edges that name a subgraph attach to its first member
+/// as a target and to its last member as a source.
+priv fn graph_build(p: Parser, mut g: graph.Graph) -> Labels needs { scene.Measurer } fails { scene.Error } {
+    let labels = Labels { nodes: [], edges: [], titles: [] }
+    for subgraph in p.subgraphs {
+        let title = graph.Label.new(subgraph.title, .Regular)?
+        let _ = g.cluster_add(subgraph.parent, if title.is_empty() { scene.Size {} } else { title.size })?
+        labels.titles.push(title)
+    }
+    let node_map: Vec<u32> = Vec.filled(p.nodes.len(), graph.NONE)
+    for index in 0..p.nodes.len().to_u32() {
+        if subgraph_alias(p, index) != graph.NONE { continue }
+        let label = graph.Label.new(p.nodes[index].text, .Regular)?
+        node_map[index] = g.node_add(node_size(p.nodes[index].shape, label.size), p.nodes[index].shape, p.nodes[index].subgraph)?
+        labels.nodes.push(label)
+    }
+    if g.nodes.is_empty() { fail .Syntax }
+    for edge in p.edges {
+        let source = node_map[edge.source]
+        let target = node_map[edge.target]
+        if source == graph.NONE { source = g.cluster_endpoint(subgraph_alias(p, edge.source), false)? }
+        if target == graph.NONE { target = g.cluster_endpoint(subgraph_alias(p, edge.target), true)? }
+        let size = scene.Size {}
+        if edge.link.text.is_empty() {
+            labels.edges.push(.None)
+        } else {
+            let label = graph.Label.new(edge.link.text, .Small)?
+            size = label.size
+            labels.edges.push(.Some(label))
+        }
+        let _ = g.edge_add(source, target, size, edge.link.length)?
+    }
+    labels
+}
+
+priv fn edge_style(link: Link) -> graph.EdgeStyle {
+    graph.EdgeStyle {
+        dash: if link.line is .Dotted { .Dashed } else { .Solid }
+        stroke_width: if link.line is .Thick { 3.0 } else { 1.25 }
+        head_start: link.head_start
+        head_end: link.head_end
+    }
+}
+
+pub fn render(source: view str) -> scene.Scene needs { scene.Measurer } fails { scene.Error } {
+    let p = parse(source)?
+    let g = graph.Graph.new(p.direction)
+    let labels = graph_build(p, mut g)?
+    g.layout()?
+    for index in 0..p.edges.len().to_u32() {
+        g.edge_clip(index, subgraph_alias(p, p.edges[index].source), subgraph_alias(p, p.edges[index].target))
+    }
+    let out = scene.Scene.new()
+    g.clusters_draw(mut out, labels.titles)
+    for index in 0..p.edges.len() {
+        if !(p.edges[index].link.line is .Invisible) { g.edge_draw(mut out, index.to_u32(), edge_style(p.edges[index].link)) }
+    }
+    for index in 0..labels.nodes.len() {
+        let node = g.nodes[index]
+        let rect = graph.node_rect(node)
+        graph.shape_draw(mut out, node.shape, rect)
+        if node.shape is .Cylinder { node.center.y += graph.cylinder_cap(rect) / 2.0 }
+        labels.nodes[index].draw(mut out, node.center, .Text)
+    }
+    for index in 0..p.edges.len() {
+        if p.edges[index].link.line is .Invisible { continue }
+        if labels.edges[index] is .Some(label) { label.draw(mut out, g.edges[index].label_center, .Text) }
+    }
+    out.size = g.size
+    out
+}

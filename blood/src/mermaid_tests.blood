@@ -1,0 +1,43 @@
+namespace mermaid
+
+/// Renders every prefix of the source, and the source without each of its bytes. Every one renders or
+/// fails cleanly. The source must be ASCII.
+pub fn assert_robust(source: str) needs { scene.Measurer } {
+    for at in 0..=source.len() {
+        assert_renders_or_fails(source[..at])
+        if at < source.len() {
+            let shorter = source[..at]
+            shorter.push(source[at + 1..])
+            assert_renders_or_fails(shorter)
+        }
+    }
+}
+
+priv fn assert_renders_or_fails(source: str) needs { scene.Measurer } {
+    try {
+        let out = render(source)?
+        assert out.size.width > 0.0 && out.size.height > 0.0
+    } catch {
+        scene.Error.Syntax | scene.Error.Overflow => {}
+    }
+}
+
+/// How rendering the source ends.
+pub fn outcome(source: str) -> str needs { scene.Measurer } {
+    try {
+        let _ = render(source)?
+        "drawn"
+    } catch {
+        scene.Error.Syntax => "syntax"
+        scene.Error.Overflow => "overflow"
+    }
+}
+
+test "finds the header behind front matter and comments" {
+    assert body_find("---\ntitle: x\n---\n%% comment\n\n  flowchart LR\n  A --> B\n") == "flowchart LR\n  A --> B\n"
+    assert body_find("%% only a comment\n") == ""
+    provide { scene.Measurer.Fixed } {
+        assert outcome("unknownDiagram\n") == "syntax"
+        assert outcome("graph;A-->B") == "drawn"
+    }
+}

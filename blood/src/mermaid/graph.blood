@@ -1,0 +1,1590 @@
+/// Layered layout for directed graphs, shared by flowchart, state, class, and ER diagrams.
+///
+/// The layout follows the Sugiyama framework: break cycles, assign ranks, split long edges into
+/// chains of virtual nodes, order every rank to reduce crossings, and assign coordinates. It works in
+/// a layout space where ranks grow along +y and the cross axis is x; horizontal directions swap the
+/// axes at the end. Clusters (nested groups) stay contiguous within every rank, and their boxes take
+/// part in the separation constraints, so that non-members stay outside of them. Disconnected
+/// components become hidden clusters, which places them side by side.
+namespace graph
+
+/// The index that stands for no node, cluster or edge.
+pub const NONE: u32 = 0xFFFF_FFFF
+priv const NODES_MAX: u64 = 1024
+priv const EDGES_MAX: u64 = 2048
+priv const CLUSTERS_MAX: u64 = 128
+pub const CLUSTER_DEPTH_MAX: u64 = 16
+pub const EDGE_LENGTH_MAX: u32 = 8
+priv const POINTS_MAX: u64 = 65_536
+priv const LAYOUT_NODES_MAX: u64 = 16_384
+priv const RANKS_MAX: u32 = 512
+priv const SWEEPS_MAX: u32 = 24
+priv const COORDINATE_ITERATIONS: u32 = 40
+
+priv const SPACING_NODE_VERTICAL: f32 = 40.0
+priv const SPACING_NODE_HORIZONTAL: f32 = 26.0
+priv const SPACING_RANK_VERTICAL: f32 = 50.0
+priv const SPACING_RANK_HORIZONTAL: f32 = 64.0
+priv const SPACING_VIRTUAL: f32 = 16.0
+priv const SPACING_CLUSTER: f32 = 24.0
+priv const SPACING_COMPONENT: f32 = 48.0
+priv const CLUSTER_PADDING: f32 = 14.0
+priv const CLUSTER_TITLE_GAP: f32 = 8.0
+priv const LABEL_CLEARANCE: f32 = 6.0
+priv const LOOP_EXTENT: f32 = 24.0
+priv const LOOP_STEP: f32 = 14.0
+priv const LOOPS_MAX: u32 = 255
+priv const ATTACHMENT_GAP: f32 = 14.0
+priv const MARGIN: f32 = 16.0
+
+@derive(Copy, Eq, Show)
+pub enum Direction { TopBottom, BottomTop, LeftRight, RightLeft }
+
+/// Parses the Mermaid direction keywords `TB`, `TD`, `BT`, `LR`, and `RL`.
+pub fn Direction.parse(word: str) -> Option<Direction> {
+    if word == "TB" || word == "TD" { return .Some(.TopBottom) }
+    if word == "BT" { return .Some(.BottomTop) }
+    if word == "LR" { return .Some(.LeftRight) }
+    if word == "RL" { return .Some(.RightLeft) }
+    .None
+}
+
+/// Node outlines. The layout uses the shape to clip edges at the border; `shape_draw` draws it.
+@derive(Copy, Eq, Show)
+pub enum Shape {
+    Rect
+    RectRound
+    Stadium
+    Subroutine
+    Cylinder
+    Circle
+    CircleDouble
+    Diamond
+    Hexagon
+    Parallelogram
+    ParallelogramAlt
+    Trapezoid
+    TrapezoidAlt
+    Flag
+    /// Filled circle, the initial pseudo-state.
+    Start
+    /// Bullseye, the final pseudo-state.
+    End
+    /// Filled bar, the fork and join pseudo-states.
+    Bar
+    /// Not drawn: placeholders, such as the content of an empty cluster.
+    Hidden
+}
+
+@derive(Copy)
+pub struct Node {
+    pub size: scene.Size
+    pub shape: Shape
+    pub cluster: u32
+    /// An optional box, such as a note, kept beside the node on the cross axis: before it (left, or
+    /// above in horizontal layouts) or after it. Zero width means none.
+    pub attachment: scene.Size = scene.Size {}
+    pub attachment_before: bool = false
+    /// Output: center in scene coordinates.
+    pub center: scene.Point = scene.Point {}
+    /// Output: center of the attachment box.
+    pub attachment_center: scene.Point = scene.Point {}
+}
+
+@derive(Copy)
+pub struct Edge {
+    pub source: u32
+    pub target: u32
+    /// Size of the label box, or zero for none.
+    pub label: scene.Size
+    /// Minimum number of ranks between source and target.
+    pub length: u32
+    /// Output: route from the source border to the target border, in `Graph.points`.
+    pub points: scene.Range = scene.Range {}
+    /// Output: center of the label box.
+    pub label_center: scene.Point = scene.Point {}
+}
+
+@derive(Copy)
+pub struct Cluster {
+    pub parent: u32
+    pub title: scene.Size
+    /// Output: box in scene coordinates, and the center of its title line.
+    pub rect: scene.Rect = scene.Rect {}
+    pub title_center: scene.Point = scene.Point {}
+}
+
+pub struct Graph {
+    pub direction: Direction
+    pub nodes: Vec<Node>
+    pub edges: Vec<Edge>
+    pub clusters: Vec<Cluster>
+    pub points: Vec<scene.Point>
+    /// Output: scene size, including the margin.
+    pub size: scene.Size
+}
+
+pub fn Graph.new(direction: Direction) -> Graph {
+    Graph { direction, nodes: [], edges: [], clusters: [], points: [], size: scene.Size {} }
+}
+
+pub fn Graph.node_add(mut g: Graph, size: scene.Size, shape: Shape, cluster: u32) -> u32 fails { scene.Error } {
+    if g.nodes.len() == NODES_MAX { fail .Overflow }
+    g.nodes.push(Node { size, shape, cluster })
+    g.nodes.len().to_u32() - 1
+}
+
+pub fn Graph.edge_add(mut g: Graph, source: u32, target: u32, label: scene.Size, length: u32) -> u32 fails { scene.Error } {
+    if g.edges.len() == EDGES_MAX { fail .Overflow }
+    g.edges.push(Edge { source, target, label, length: std.num.min(length, EDGE_LENGTH_MAX) })
+    g.edges.len().to_u32() - 1
+}
+
+/// Parents must be added before their children, which keeps the hierarchy acyclic.
+pub fn Graph.cluster_add(mut g: Graph, parent: u32, title: scene.Size) -> u32 fails { scene.Error } {
+    if g.clusters.len() == CLUSTERS_MAX { fail .Overflow }
+    let depth: u64 = 1
+    let ancestor = parent
+    while ancestor != NONE {
+        if depth == CLUSTER_DEPTH_MAX { fail .Overflow }
+        ancestor = g.clusters[ancestor].parent
+        depth += 1
+    }
+    g.clusters.push(Cluster { parent, title })
+    g.clusters.len().to_u32() - 1
+}
+
+/// Whether `cluster` is `ancestor` or nested inside it.
+pub fn Graph.cluster_within(g: Graph, cluster: u32, ancestor: u32) -> bool {
+    let current = cluster
+    while current != NONE {
+        if current == ancestor { return true }
+        current = g.clusters[current].parent
+    }
+    false
+}
+
+/// The node for an edge that names a cluster: the first or last node inside it, at any depth, or a
+/// hidden one when it is empty. `edge_clip` then stops the edge at the cluster box.
+pub fn Graph.cluster_endpoint(mut g: Graph, cluster: u32, first: bool) -> u32 fails { scene.Error } {
+    let chosen = NONE
+    for index in 0..g.nodes.len().to_u32() {
+        if !g.cluster_within(g.nodes[index].cluster, cluster) { continue }
+        chosen = index
+        if first { break }
+    }
+    if chosen == NONE { g.placeholder_add(cluster)? } else { chosen }
+}
+
+/// Adds a hidden node, so that an empty cluster takes up room.
+priv fn Graph.placeholder_add(mut g: Graph, cluster: u32) -> u32 fails { scene.Error } {
+    let size = scene.Size { width: g.clusters[cluster].title.width.max(40.0), height: 16.0 }
+    g.node_add(size, .Hidden, cluster)?
+}
+
+pub fn Graph.edge_points(g: Graph, edge: u32) -> [scene.Point] {
+    let range = g.edges[edge].points
+    g.points[range.start..range.end]
+}
+
+/// Computes every output field.
+pub fn Graph.layout(mut g: Graph) fails { scene.Error } {
+    clusters_fill_empty(mut g)?
+    let l = Layout.new(g)
+    l.components_assign(g)
+    l.cycles_break(g)
+    l.ranks_assign(g)?
+    l.layered_build(g)?
+    l.order()
+    l.coordinates_cross(g)
+    l.coordinates_rank(g)
+    l.output(mut g)?
+}
+
+/// Gives every empty cluster a placeholder.
+priv fn clusters_fill_empty(mut g: Graph) fails { scene.Error } {
+    let used: Vec<bool> = Vec.filled(g.clusters.len(), false)
+    for node in g.nodes { ancestors_mark(g, mut used, node.cluster) }
+    for cluster in 0..g.clusters.len().to_u32() {
+        if used[cluster] { continue }
+        let _ = g.placeholder_add(cluster)?
+        ancestors_mark(g, mut used, cluster)
+    }
+}
+
+priv fn ancestors_mark(g: Graph, mut used: Vec<bool>, cluster: u32) {
+    let current = cluster
+    while current != NONE {
+        used[current] = true
+        current = g.clusters[current].parent
+    }
+}
+
+/// Compressed adjacency: the items of key `k` are `items[start[k]..start[k + 1]]`.
+priv struct Csr { start: Vec<u32>, items: Vec<u32> }
+
+priv fn Csr.empty() -> Csr { Csr { start: [], items: [] } }
+
+/// Groups the indexes of `keys` by key. A `NONE` key is left out.
+priv fn Csr.build(key_count: u32, keys: [u32]) -> Csr {
+    let start: Vec<u32> = Vec.filled(key_count.to_u64() + 1, 0)
+    let total: u64 = 0
+    for key in keys {
+        if key == NONE { continue }
+        start[key] += 1
+        total += 1
+    }
+    let sum: u32 = 0
+    for key in 0..=key_count {
+        let count = start[key]
+        start[key] = sum
+        sum += count
+    }
+    // Filling moves each start to the start of the next key, and the shift below moves it back.
+    let items: Vec<u32> = Vec.filled(total, 0)
+    for item in 0..keys.len() {
+        let key = keys[item]
+        if key == NONE { continue }
+        items[start[key]] = item.to_u32()
+        start[key] += 1
+    }
+    let key = key_count
+    while key > 0 {
+        start[key] = start[key - 1]
+        key -= 1
+    }
+    start[0] = 0
+    Csr { start, items }
+}
+
+@derive(Copy, Eq)
+priv enum Kind { Real, Virtual, Label, Filler }
+
+/// An entry in the cluster hierarchy: either a layered node or a cluster.
+@derive(Copy)
+priv struct Entry { cluster: bool, index: u32 }
+
+/// A separation constraint between two layout variables: `x[to] - x[from] >= distance`.
+@derive(Copy)
+priv struct Constraint { from_variable: u32, to_variable: u32, distance: f32 }
+
+/// A route point in layout space, and the virtual node it belongs to, if any.
+@derive(Copy)
+priv struct Waypoint { point: scene.Point, node: u32 }
+
+priv struct Layout {
+    direction: Direction
+    horizontal: bool
+    /// Every edge has a virtual node of its own, for labels and parallel edges.
+    label_mode: bool = false
+    /// By edge: whether the layout turns it around, and its length in ranks.
+    reversed: Vec<bool>
+    length: Vec<u32>
+    /// By edge: the virtual nodes of a long edge, in `chains`.
+    chain_start: Vec<u32>
+    chain_count: Vec<u32>
+    chains: Vec<u32>
+
+    // By layered node: real nodes first (same index as in the graph), then virtual nodes and cluster
+    // fillers.
+    kind: Vec<Kind>
+    rank: Vec<u32>
+    cluster: Vec<u32>
+    extent_left: Vec<f32>
+    extent_right: Vec<f32>
+    extent_rank: Vec<f32>
+    y: Vec<f32>
+    key: Vec<f32>
+    position: Vec<u32>
+    /// By layout variable: the layered nodes, then the left and right borders of every cluster.
+    x: Vec<f32>
+
+    rank_count: u32 = 0
+    ranks: Csr = Csr.empty()
+    rank_center: Vec<f32>
+    rank_extent: Vec<f32>
+    segment_from: Vec<u32>
+    segment_to: Vec<u32>
+    down: Csr = Csr.empty()
+    up: Csr = Csr.empty()
+
+    // By cluster: the graph's clusters, then one hidden cluster per component when there are several
+    // components.
+    cluster_hidden_first: u32
+    cluster_parent: Vec<u32>
+    cluster_depth: Vec<u32>
+    cluster_rank_min: Vec<u32>
+    cluster_rank_max: Vec<u32>
+    cluster_key: Vec<f32>
+    /// The deepest clusters first, so that children come before their parents.
+    cluster_by_depth: Vec<u32>
+
+    constraints: Vec<Constraint>
+    constraint_order: Vec<u32>
+    constraint_pred: Csr = Csr.empty()
+    constraint_succ: Csr = Csr.empty()
+}
+
+priv fn Layout.new(g: Graph) -> Layout {
+    let edges = g.edges.len()
+    Layout {
+        direction: g.direction
+        horizontal: g.direction is .LeftRight | .RightLeft
+        reversed: Vec.filled(edges, false)
+        length: Vec.filled(edges, 1)
+        chain_start: Vec.filled(edges, 0)
+        chain_count: Vec.filled(edges, 0)
+        chains: []
+        kind: []
+        rank: []
+        cluster: []
+        extent_left: []
+        extent_right: []
+        extent_rank: []
+        y: []
+        key: []
+        position: []
+        x: []
+        rank_center: []
+        rank_extent: []
+        segment_from: []
+        segment_to: []
+        cluster_hidden_first: g.clusters.len().to_u32()
+        cluster_parent: []
+        cluster_depth: []
+        cluster_rank_min: []
+        cluster_rank_max: []
+        cluster_key: []
+        cluster_by_depth: []
+        constraints: []
+        constraint_order: []
+    }
+}
+
+priv fn Layout.count(l: Layout) -> u32 { l.kind.len().to_u32() }
+priv fn Layout.cluster_count(l: Layout) -> u32 { l.cluster_parent.len().to_u32() }
+priv fn Layout.cluster_hidden(l: Layout, cluster: u32) -> bool { cluster >= l.cluster_hidden_first }
+
+priv fn Layout.node_push(mut l: Layout, kind: Kind, rank: u32, cluster: u32) -> u32 fails { scene.Error } {
+    if l.kind.len() == LAYOUT_NODES_MAX { fail .Overflow }
+    l.kind.push(kind)
+    l.rank.push(rank)
+    l.cluster.push(cluster)
+    l.extent_left.push(0.0)
+    l.extent_right.push(0.0)
+    l.extent_rank.push(0.0)
+    l.count() - 1
+}
+
+// Components.
+
+priv fn Layout.components_assign(mut l: Layout, g: Graph) {
+    for cluster in g.clusters { l.cluster_parent.push(cluster.parent) }
+    for node in g.nodes { l.cluster.push(node.cluster) }
+    let component = components_find(g)
+    let component_max: u32 = 0
+    for value in component { component_max = std.num.max(component_max, value) }
+    if component_max > 0 {
+        let first = l.cluster_hidden_first
+        for _ in 0..=component_max { l.cluster_parent.push(NONE) }
+        for index in 0..g.nodes.len() {
+            let top = cluster_top(g, g.nodes[index].cluster)
+            if top == NONE { l.cluster[index] = first + component[index] } else { l.cluster_parent[top] = first + component[index] }
+        }
+    }
+    l.clusters_depth()
+}
+
+priv fn Layout.clusters_depth(mut l: Layout) {
+    let depth_max: u32 = 0
+    for cluster in 0..l.cluster_count() {
+        let depth: u32 = 0
+        let ancestor = cluster
+        while ancestor != NONE {
+            ancestor = l.cluster_parent[ancestor]
+            depth += 1
+        }
+        l.cluster_depth.push(depth)
+        depth_max = std.num.max(depth_max, depth)
+    }
+    let depth = depth_max
+    while depth > 0 {
+        for cluster in 0..l.cluster_count() {
+            if l.cluster_depth[cluster] == depth { l.cluster_by_depth.push(cluster) }
+        }
+        depth -= 1
+    }
+}
+
+// Cycles.
+
+/// Reverses the back edges of a depth-first search, which makes the graph acyclic.
+priv fn Layout.cycles_break(mut l: Layout, g: Graph) {
+    let keys: Vec<u32> = []
+    for edge in g.edges { keys.push(if edge.source == edge.target { NONE } else { edge.source }) }
+    let node_count = g.nodes.len().to_u32()
+    let out = Csr.build(node_count, keys)
+    let entered: Vec<bool> = Vec.filled(g.nodes.len(), false)
+    let done: Vec<bool> = Vec.filled(g.nodes.len(), false)
+    // The nodes on the path from the root, and for each the next edge to follow.
+    let path: Vec<u32> = []
+    let cursors: Vec<u32> = []
+    for root in 0..node_count {
+        if entered[root] { continue }
+        entered[root] = true
+        path.push(root)
+        cursors.push(out.start[root])
+        while path.len() > 0 {
+            let top = path.len() - 1
+            let node = path[top]
+            let cursor = cursors[top]
+            if cursor == out.start[node + 1] {
+                done[node] = true
+                path.truncate(top)
+                cursors.truncate(top)
+                continue
+            }
+            cursors[top] += 1
+            let edge = out.items[cursor]
+            let target = g.edges[edge].target
+            if entered[target] {
+                if !done[target] { l.reversed[edge] = true }
+                continue
+            }
+            entered[target] = true
+            path.push(target)
+            cursors.push(out.start[target])
+        }
+    }
+}
+
+priv fn Layout.dag_source(l: Layout, g: Graph, edge: u32) -> u32 { if l.reversed[edge] { g.edges[edge].target } else { g.edges[edge].source } }
+priv fn Layout.dag_target(l: Layout, g: Graph, edge: u32) -> u32 { if l.reversed[edge] { g.edges[edge].source } else { g.edges[edge].target } }
+priv fn edge_self(g: Graph, edge: u32) -> bool { g.edges[edge].source == g.edges[edge].target }
+
+// Ranks.
+
+/// Labels and parallel edges need a virtual node of their own on every edge, so that mode doubles all
+/// edge lengths.
+priv fn label_mode_detect(g: Graph) -> bool {
+    let pairs: Set<u64> = Set.new()
+    for edge in g.edges {
+        if edge.source == edge.target { continue }
+        if edge.label.width > 0.0 { return true }
+        let low = std.num.min(edge.source, edge.target).to_u64()
+        let high = std.num.max(edge.source, edge.target).to_u64()
+        if !pairs.insert(low << 32 | high) { return true }
+    }
+    false
+}
+
+/// Longest-path ranking, followed by pulling sources down next to their successors.
+priv fn Layout.ranks_assign(mut l: Layout, g: Graph) fails { scene.Error } {
+    let node_count = g.nodes.len().to_u32()
+    l.label_mode = label_mode_detect(g)
+    let scale: u32 = if l.label_mode { 2 } else { 1 }
+    let keys: Vec<u32> = []
+    let indegree: Vec<u32> = Vec.filled(g.nodes.len(), 0)
+    for edge in 0..g.edges.len().to_u32() {
+        l.length[edge] = g.edges[edge].length * scale
+        if edge_self(g, edge) {
+            keys.push(NONE)
+        } else {
+            keys.push(l.dag_source(g, edge))
+            indegree[l.dag_target(g, edge)] += 1
+        }
+    }
+    let out = Csr.build(node_count, keys)
+    let sources: Vec<u32> = []
+    for node in 0..node_count { if indegree[node] == 0 { sources.push(node) } }
+    let queue = sources.clone()
+    l.rank = Vec.filled(g.nodes.len(), 0)
+    let head: u64 = 0
+    while head < queue.len() {
+        let node = queue[head]
+        head += 1
+        for at in out.start[node]..out.start[node + 1] {
+            let edge = out.items[at]
+            let target = l.dag_target(g, edge)
+            l.rank[target] = std.num.max(l.rank[target], l.rank[node] + l.length[edge])
+            indegree[target] -= 1
+            if indegree[target] == 0 { queue.push(target) }
+        }
+    }
+    for node in sources {
+        let rank_min = NONE
+        for at in out.start[node]..out.start[node + 1] {
+            let edge = out.items[at]
+            rank_min = std.num.min(rank_min, l.rank[l.dag_target(g, edge)] - l.length[edge])
+        }
+        if rank_min != NONE { l.rank[node] = rank_min }
+    }
+    for rank in l.rank {
+        if rank >= RANKS_MAX { fail .Overflow }
+        l.rank_count = std.num.max(l.rank_count, rank + 1)
+    }
+}
+
+// Layered graph.
+
+priv fn Layout.layered_build(mut l: Layout, g: Graph) fails { scene.Error } {
+    for index in 0..g.nodes.len() {
+        let node = g.nodes[index]
+        let cross = if l.horizontal { node.size.height } else { node.size.width }
+        l.kind.push(.Real)
+        l.extent_left.push(cross / 2.0)
+        l.extent_right.push(cross / 2.0)
+        l.extent_rank.push(if l.horizontal { node.size.width } else { node.size.height })
+        l.attachment_reserve(node, index)
+    }
+    l.loops_reserve(g)
+    for edge in 0..g.edges.len().to_u32() {
+        if !edge_self(g, edge) { l.chain_build(g, edge)? }
+    }
+    l.clusters_span()?
+    l.ranks = Csr.build(l.rank_count, l.rank)
+    l.segments_build(g)
+}
+
+/// An attachment widens its node on one side, so that separation keeps it clear.
+priv fn Layout.attachment_reserve(mut l: Layout, node: Node, index: u64) {
+    if node.attachment.width == 0.0 { return }
+    let cross = if l.horizontal { node.attachment.height } else { node.attachment.width }
+    let along = if l.horizontal { node.attachment.width } else { node.attachment.height }
+    if node.attachment_before { l.extent_left[index] += ATTACHMENT_GAP + cross } else { l.extent_right[index] += ATTACHMENT_GAP + cross }
+    l.extent_rank[index] = l.extent_rank[index].max(along)
+}
+
+/// Self-loops are drawn on the cross-axis end side of their node: reserve that room.
+priv fn Layout.loops_reserve(mut l: Layout, g: Graph) {
+    let loops: Vec<u32> = Vec.filled(g.nodes.len(), 0)
+    for edge in g.edges {
+        if edge.source != edge.target { continue }
+        let node = edge.source
+        let label = if l.horizontal { edge.label.height } else { edge.label.width }
+        let extent = LOOP_EXTENT + LOOP_STEP * loops[node].to_f32()
+        let size = g.nodes[node].size
+        let half = (if l.horizontal { size.height } else { size.width }) / 2.0
+        l.extent_right[node] = l.extent_right[node].max(half + extent + LABEL_CLEARANCE + label)
+        loops[node] = std.num.min(loops[node] + 1, LOOPS_MAX)
+    }
+}
+
+priv fn Layout.chain_build(mut l: Layout, g: Graph, edge: u32) fails { scene.Error } {
+    let source = l.dag_source(g, edge)
+    let target = l.dag_target(g, edge)
+    let span = l.rank[target] - l.rank[source]
+    let label = g.edges[edge].label
+    let cluster = l.cluster_common(l.cluster[source], l.cluster[target])
+    l.chain_start[edge] = l.chains.len().to_u32()
+    l.chain_count[edge] = span - 1
+    for step in 1..span {
+        let node = l.node_push(.Virtual, l.rank[source] + step, cluster)?
+        l.chains.push(node)
+        if l.label_mode && label.width > 0.0 && step == span / 2 {
+            l.kind[node] = .Label
+            l.extent_right[node] = LABEL_CLEARANCE + (if l.horizontal { label.height } else { label.width })
+            l.extent_rank[node] = if l.horizontal { label.width } else { label.height }
+        }
+    }
+}
+
+priv fn Layout.cluster_depth_of(l: Layout, cluster: u32) -> u32 { if cluster == NONE { 0 } else { l.cluster_depth[cluster] } }
+
+/// The innermost cluster that contains both clusters, or `NONE` for the root.
+priv fn Layout.cluster_common(l: Layout, a: u32, b: u32) -> u32 {
+    let left = a
+    let right = b
+    while left != right {
+        if l.cluster_depth_of(left) >= l.cluster_depth_of(right) { left = l.cluster_parent[left] } else { right = l.cluster_parent[right] }
+    }
+    left
+}
+
+/// Computes the rank span of every cluster, and adds a filler node on every rank inside the span where
+/// the cluster has no node, so that its box is protected on every rank.
+priv fn Layout.clusters_span(mut l: Layout) fails { scene.Error } {
+    let clusters = l.cluster_parent.len()
+    l.cluster_rank_min = Vec.filled(clusters, NONE)
+    l.cluster_rank_max = Vec.filled(clusters, 0)
+    let present: Vec<bool> = Vec.filled(clusters * l.rank_count.to_u64(), false)
+    for node in 0..l.count() { l.cluster_mark(node, mut present) }
+    for cluster in 0..l.cluster_count() {
+        for rank in l.cluster_rank_min[cluster]..=l.cluster_rank_max[cluster] {
+            if present[cluster * l.rank_count + rank] { continue }
+            let filler = l.node_push(.Filler, rank, cluster)?
+            l.cluster_mark(filler, mut present)
+        }
+    }
+}
+
+priv fn Layout.cluster_mark(mut l: Layout, node: u32, mut present: Vec<bool>) {
+    let rank = l.rank[node]
+    let cluster = l.cluster[node]
+    while cluster != NONE {
+        present[cluster * l.rank_count + rank] = true
+        l.cluster_rank_min[cluster] = std.num.min(l.cluster_rank_min[cluster], rank)
+        l.cluster_rank_max[cluster] = std.num.max(l.cluster_rank_max[cluster], rank)
+        cluster = l.cluster_parent[cluster]
+    }
+}
+
+priv fn Layout.segments_build(mut l: Layout, g: Graph) {
+    for edge in 0..g.edges.len().to_u32() {
+        if edge_self(g, edge) { continue }
+        l.segment_from.push(l.dag_source(g, edge))
+        for at in l.chain_start[edge]..(l.chain_start[edge] + l.chain_count[edge]) {
+            let node = l.chains[at]
+            l.segment_to.push(node)
+            l.segment_from.push(node)
+        }
+        l.segment_to.push(l.dag_target(g, edge))
+    }
+    l.down = Csr.build(l.count(), l.segment_from)
+    l.up = Csr.build(l.count(), l.segment_to)
+}
+
+/// Straight long edges matter more than short ones, so virtual segments weigh more.
+priv fn Layout.segment_weight(l: Layout, segment: u32) -> f32 {
+    let from_virtual = l.kind[l.segment_from[segment]] != .Real
+    let to_virtual = l.kind[l.segment_to[segment]] != .Real
+    if from_virtual && to_virtual { 8.0 } else if from_virtual || to_virtual { 2.0 } else { 1.0 }
+}
+
+// Ordering.
+
+priv fn Layout.order(mut l: Layout) {
+    l.order_initial()
+    l.position = Vec.filled(l.kind.len(), 0)
+    l.key = Vec.filled(l.kind.len(), 0.0)
+    l.positions_update()
+    l.cluster_keys_update(false)
+    for rank in 0..l.rank_count {
+        for at in l.ranks.start[rank]..l.ranks.start[rank + 1] {
+            let node = l.ranks.items[at]
+            l.key[node] = l.position[node].to_f32()
+        }
+        l.rank_sort(rank)
+    }
+    let best = l.ranks.items.clone()
+    let tree: Vec<u32> = Vec.filled(l.kind.len() + 1, 0)
+    let crossings_best = l.crossings_count(mut tree)
+    for index in 0..SWEEPS_MAX {
+        if crossings_best == 0 { break }
+        l.sweep(index % 2 == 0)
+        l.cluster_keys_update(true)
+        let crossings = l.crossings_count(mut tree)
+        if crossings < crossings_best {
+            crossings_best = crossings
+            best = l.ranks.items.clone()
+        }
+    }
+    l.ranks.items = best
+    l.positions_update()
+}
+
+/// Depth-first order from the top ranks, which keeps connected nodes together initially.
+priv fn Layout.order_initial(mut l: Layout) {
+    let visited: Vec<bool> = Vec.filled(l.kind.len(), false)
+    let fill = l.ranks.start.clone()
+    let roots = l.ranks.items.clone()
+    let path: Vec<u32> = []
+    let cursors: Vec<u32> = []
+    for root in roots {
+        if visited[root] { continue }
+        visited[root] = true
+        l.order_place(root, mut fill)
+        path.push(root)
+        cursors.push(l.down.start[root])
+        while path.len() > 0 {
+            let top = path.len() - 1
+            let cursor = cursors[top]
+            if cursor == l.down.start[path[top] + 1] {
+                path.truncate(top)
+                cursors.truncate(top)
+                continue
+            }
+            cursors[top] += 1
+            let target = l.segment_to[l.down.items[cursor]]
+            if visited[target] { continue }
+            visited[target] = true
+            l.order_place(target, mut fill)
+            path.push(target)
+            cursors.push(l.down.start[target])
+        }
+    }
+}
+
+/// Puts a node on the next free place of its rank.
+priv fn Layout.order_place(mut l: Layout, node: u32, mut fill: Vec<u32>) {
+    let rank = l.rank[node]
+    l.ranks.items[fill[rank]] = node
+    fill[rank] += 1
+}
+
+priv fn Layout.positions_update(mut l: Layout) {
+    for rank in 0..l.rank_count { l.rank_positions_update(rank) }
+}
+
+priv fn Layout.rank_positions_update(mut l: Layout, rank: u32) {
+    let first = l.ranks.start[rank]
+    for at in first..l.ranks.start[rank + 1] { l.position[l.ranks.items[at]] = at - first }
+}
+
+/// Mean position of the neighbors in the reference ranks, or the current position when the node has no
+/// neighbors there.
+priv fn Layout.barycenter(l: Layout, node: u32, upward: bool, downward: bool) -> f32 {
+    let sum: f32 = 0.0
+    let count: f32 = 0.0
+    if upward {
+        for at in l.up.start[node]..l.up.start[node + 1] {
+            sum += l.position[l.segment_from[l.up.items[at]]].to_f32()
+            count += 1.0
+        }
+    }
+    if downward {
+        for at in l.down.start[node]..l.down.start[node + 1] {
+            sum += l.position[l.segment_to[l.down.items[at]]].to_f32()
+            count += 1.0
+        }
+    }
+    if count == 0.0 { l.position[node].to_f32() } else { sum / count }
+}
+
+/// The cluster sort key is shared by all ranks, so sibling clusters have the same order on every rank.
+/// That keeps the separation constraints acyclic.
+priv fn Layout.cluster_keys_update(mut l: Layout, barycentric: bool) {
+    let sums: Vec<f32> = Vec.filled(l.cluster_parent.len(), 0.0)
+    let counts: Vec<f32> = Vec.filled(l.cluster_parent.len(), 0.0)
+    for node in 0..l.count() {
+        let cluster = l.cluster[node]
+        if cluster == NONE { continue }
+        let value = if barycentric { l.barycenter(node, true, true) } else { l.position[node].to_f32() }
+        while cluster != NONE {
+            sums[cluster] += value
+            counts[cluster] += 1.0
+            cluster = l.cluster_parent[cluster]
+        }
+    }
+    l.cluster_key = Vec.from_fn(sums.len()) { cluster => sums[cluster] / counts[cluster] }
+}
+
+priv fn Layout.sweep(mut l: Layout, downward: bool) {
+    for step in 0..l.rank_count {
+        let rank = if downward { step } else { l.rank_count - 1 - step }
+        for at in l.ranks.start[rank]..l.ranks.start[rank + 1] {
+            let node = l.ranks.items[at]
+            l.key[node] = l.barycenter(node, downward, !downward)
+        }
+        l.rank_sort(rank)
+        l.rank_positions_update(rank)
+    }
+}
+
+/// Insertion sort, because sweeps mostly find a rank that is nearly in order.
+priv fn Layout.rank_sort(mut l: Layout, rank: u32) {
+    let first = l.ranks.start[rank]
+    for at in first..l.ranks.start[rank + 1] {
+        let node = l.ranks.items[at]
+        let slot = at
+        while slot > first && l.node_less(node, l.ranks.items[slot - 1]) {
+            l.ranks.items[slot] = l.ranks.items[slot - 1]
+            slot -= 1
+        }
+        l.ranks.items[slot] = node
+    }
+}
+
+priv fn Layout.entry_parent(l: Layout, entry: Entry) -> u32 { if entry.cluster { l.cluster_parent[entry.index] } else { l.cluster[entry.index] } }
+
+/// Lifts two nodes to the children of their innermost common cluster.
+priv fn Layout.entries_diverge(l: Layout, a: u32, b: u32) -> (Entry, Entry) {
+    let left = Entry { cluster: false, index: a }
+    let right = Entry { cluster: false, index: b }
+    loop {
+        let parent_left = l.entry_parent(left)
+        let parent_right = l.entry_parent(right)
+        if parent_left == parent_right { return (left, right) }
+        let depth_left = l.cluster_depth_of(parent_left)
+        let depth_right = l.cluster_depth_of(parent_right)
+        if depth_left >= depth_right { left = Entry { cluster: true, index: parent_left } }
+        if depth_right >= depth_left { right = Entry { cluster: true, index: parent_right } }
+    }
+}
+
+/// A strict total order on nodes: by key, then clusters before nodes, then by position or index. Every
+/// member of a cluster compares alike against outsiders, so the members end up contiguous.
+priv fn Layout.node_less(l: Layout, a: u32, b: u32) -> bool {
+    let (left, right) = l.entries_diverge(a, b)
+    let key_left = if left.cluster { l.cluster_key[left.index] } else { l.key[left.index] }
+    let key_right = if right.cluster { l.cluster_key[right.index] } else { l.key[right.index] }
+    if key_left != key_right { return key_left < key_right }
+    if left.cluster != right.cluster { return left.cluster }
+    if left.cluster { return left.index < right.index }
+    l.position[left.index] < l.position[right.index]
+}
+
+/// Counts crossings between adjacent ranks with a Fenwick tree over lower positions.
+priv fn Layout.crossings_count(l: Layout, mut tree: Vec<u32>) -> u64 {
+    let crossings: u64 = 0
+    for rank in 1..l.rank_count {
+        let size = l.ranks.start[rank + 1] - l.ranks.start[rank]
+        for at in 0..=size { tree[at] = 0 }
+        let inserted: u64 = 0
+        for at in l.ranks.start[rank - 1]..l.ranks.start[rank] {
+            let node = l.ranks.items[at]
+            for segment_at in l.down.start[node]..l.down.start[node + 1] {
+                let position = l.position[l.segment_to[l.down.items[segment_at]]]
+                crossings += inserted - fenwick_prefix(tree, position + 1)
+            }
+            for segment_at in l.down.start[node]..l.down.start[node + 1] {
+                let position = l.position[l.segment_to[l.down.items[segment_at]]]
+                fenwick_add(mut tree, position + 1, size)
+                inserted += 1
+            }
+        }
+    }
+    crossings
+}
+
+priv fn fenwick_add(mut tree: Vec<u32>, index: u32, size: u32) {
+    let cursor = index
+    while cursor <= size {
+        tree[cursor] += 1
+        cursor += cursor & (~cursor + 1)
+    }
+}
+
+priv fn fenwick_prefix(tree: Vec<u32>, index: u32) -> u64 {
+    let sum: u64 = 0
+    let cursor = index
+    while cursor > 0 {
+        sum += tree[cursor].to_u64()
+        cursor &= cursor - 1
+    }
+    sum
+}
+
+// Cross-axis coordinates.
+
+priv fn Layout.variable_left(l: Layout, cluster: u32) -> u32 { l.count() + 2 * cluster }
+priv fn Layout.variable_right(l: Layout, cluster: u32) -> u32 { l.count() + 2 * cluster + 1 }
+priv fn Layout.cluster_pad(l: Layout, cluster: u32) -> f32 { if l.cluster_hidden(cluster) { 0.0 } else { CLUSTER_PADDING } }
+
+priv fn title_room(title: scene.Size) -> f32 { if title.height > 0.0 { title.height + CLUSTER_TITLE_GAP } else { 0.0 } }
+
+/// Room for the title on the cross-axis start side: the title sits at the top of the scene, which is
+/// the cross-axis start in horizontal layouts.
+priv fn Layout.cluster_title_cross(l: Layout, g: Graph, cluster: u32) -> f32 {
+    if l.cluster_hidden(cluster) || !l.horizontal { 0.0 } else { title_room(g.clusters[cluster].title) }
+}
+
+/// Room for the title on a rank-axis side: the start for top-to-bottom, the end for bottom-to-top,
+/// whose end becomes the top of the scene.
+priv fn Layout.cluster_title_rank(l: Layout, g: Graph, cluster: u32, start: bool) -> f32 {
+    if l.cluster_hidden(cluster) || l.horizontal || start != (l.direction is .TopBottom) { 0.0 } else { title_room(g.clusters[cluster].title) }
+}
+
+priv fn Layout.cluster_title_width(l: Layout, g: Graph, cluster: u32) -> f32 {
+    if l.cluster_hidden(cluster) || l.horizontal { return 0.0 }
+    let width = g.clusters[cluster].title.width
+    if width > 0.0 { width + 2.0 * CLUSTER_PADDING } else { 0.0 }
+}
+
+priv fn Layout.constraint_add(mut l: Layout, from_variable: u32, to_variable: u32, distance: f32) {
+    l.constraints.push(Constraint { from_variable, to_variable, distance })
+}
+
+priv fn Layout.constraints_build(mut l: Layout, g: Graph) {
+    for node in 0..l.count() {
+        let cluster = l.cluster[node]
+        if cluster == NONE { continue }
+        let pad = l.cluster_pad(cluster)
+        l.constraint_add(l.variable_left(cluster), node, l.extent_left[node] + pad + l.cluster_title_cross(g, cluster))
+        l.constraint_add(node, l.variable_right(cluster), l.extent_right[node] + pad)
+    }
+    for cluster in 0..l.cluster_count() {
+        let parent = l.cluster_parent[cluster]
+        if parent != NONE {
+            let pad = l.cluster_pad(parent)
+            l.constraint_add(l.variable_left(parent), l.variable_left(cluster), pad + l.cluster_title_cross(g, parent))
+            l.constraint_add(l.variable_right(cluster), l.variable_right(parent), pad)
+        }
+        let width = l.cluster_title_width(g, cluster)
+        if width > 0.0 { l.constraint_add(l.variable_left(cluster), l.variable_right(cluster), width) }
+    }
+    for rank in 0..l.rank_count {
+        for at in (l.ranks.start[rank] + 1)..l.ranks.start[rank + 1] { l.constraint_adjacent(l.ranks.items[at - 1], l.ranks.items[at]) }
+    }
+    l.constraints_sort()
+}
+
+priv fn Layout.constraint_adjacent(mut l: Layout, a: u32, b: u32) {
+    let (left, right) = l.entries_diverge(a, b)
+    let gap = SPACING_VIRTUAL
+    if left.cluster || right.cluster {
+        let hidden = (left.cluster && l.cluster_hidden(left.index)) || (right.cluster && l.cluster_hidden(right.index))
+        gap = if hidden { SPACING_COMPONENT } else { SPACING_CLUSTER }
+    } else if l.kind[a] is .Real && l.kind[b] is .Real {
+        gap = if l.horizontal { SPACING_NODE_HORIZONTAL } else { SPACING_NODE_VERTICAL }
+    } else if l.kind[a] is .Real || l.kind[b] is .Real {
+        gap = SPACING_VIRTUAL * 1.5
+    }
+    let from_variable = if left.cluster { l.variable_right(left.index) } else { a }
+    let to_variable = if right.cluster { l.variable_left(right.index) } else { b }
+    let distance_left = if left.cluster { 0.0 } else { l.extent_right[a] }
+    let distance_right = if right.cluster { 0.0 } else { l.extent_left[b] }
+    l.constraint_add(from_variable, to_variable, distance_left + gap + distance_right)
+}
+
+/// Topological order of the constraint graph (Kahn). The ordering step keeps it acyclic; should a cycle
+/// slip through anyway, its variables are appended so that nothing is lost.
+priv fn Layout.constraints_sort(mut l: Layout) {
+    let variables = l.count() + 2 * l.cluster_count()
+    let froms: Vec<u32> = Vec.with_capacity(l.constraints.len())
+    let tos: Vec<u32> = Vec.with_capacity(l.constraints.len())
+    let indegree: Vec<u32> = Vec.filled(variables.to_u64(), 0)
+    for constraint in l.constraints {
+        froms.push(constraint.from_variable)
+        tos.push(constraint.to_variable)
+        indegree[constraint.to_variable] += 1
+    }
+    l.constraint_succ = Csr.build(variables, froms)
+    l.constraint_pred = Csr.build(variables, tos)
+    for variable in 0..variables { if indegree[variable] == 0 { l.constraint_order.push(variable) } }
+    let head: u64 = 0
+    while head < l.constraint_order.len() {
+        let variable = l.constraint_order[head]
+        head += 1
+        for at in l.constraint_succ.start[variable]..l.constraint_succ.start[variable + 1] {
+            let to_variable = l.constraints[l.constraint_succ.items[at]].to_variable
+            indegree[to_variable] -= 1
+            if indegree[to_variable] == 0 { l.constraint_order.push(to_variable) }
+        }
+    }
+    if l.constraint_order.len() == variables { return }
+    for variable in 0..variables { if indegree[variable] > 0 { l.constraint_order.push(variable) } }
+}
+
+priv fn Layout.push_right(mut l: Layout) {
+    for order_at in 0..l.constraint_order.len() {
+        let variable = l.constraint_order[order_at]
+        let x = l.x[variable]
+        for at in l.constraint_pred.start[variable]..l.constraint_pred.start[variable + 1] {
+            let constraint = l.constraints[l.constraint_pred.items[at]]
+            x = x.max(l.x[constraint.from_variable] + constraint.distance)
+        }
+        l.x[variable] = x
+    }
+}
+
+/// Alternates pulling every node toward the weighted mean of its neighbors with projecting the result
+/// back onto the separation constraints, which minimizes the squared horizontal edge lengths: parents
+/// end up centered over children, and long edges straight.
+priv fn Layout.coordinates_cross(mut l: Layout, g: Graph) {
+    l.constraints_build(g)
+    let variables = l.count() + 2 * l.cluster_count()
+    l.x = Vec.filled(variables.to_u64(), 0.0)
+    l.push_right()
+    let solver = Solver { blocks: [], members: [], links: [] }
+    for iteration in 0..COORDINATE_ITERATIONS {
+        l.neighbors_pull(iteration % 2 == 0)
+        l.borders_tighten(g)
+        solver.project(mut l)
+    }
+    l.components_pack()
+    let minimum = std.f32.INFINITY
+    for value in l.x { minimum = minimum.min(value) }
+    for value in mut l.x { value -= minimum }
+}
+
+/// Components never pull on each other, so they are packed side by side at the end, in their current
+/// order, without changing their inner layout.
+priv fn Layout.components_pack(mut l: Layout) {
+    let first = l.cluster_hidden_first
+    let order: Vec<u32> = []
+    for cluster in first..l.cluster_count() { order.push(cluster) }
+    if order.len() == 0 { return }
+    order.sort_by { a, b => if l.x[l.variable_left(a)] < l.x[l.variable_left(b)] { .Less } else if l.x[l.variable_left(a)] > l.x[l.variable_left(b)] { .Greater } else { .Equal } }
+    let shifts: Vec<f32> = Vec.filled(l.cluster_parent.len(), 0.0)
+    let cursor: f32 = 0.0
+    for cluster in order {
+        let left = l.x[l.variable_left(cluster)]
+        shifts[cluster] = cursor - left
+        cursor += l.x[l.variable_right(cluster)] - left + SPACING_COMPONENT
+    }
+    // Every variable moves by the shift of its top-level cluster.
+    for variable in 0..l.x.len().to_u32() {
+        let cluster = if variable < l.count() { l.cluster[variable] } else { (variable - l.count()) / 2 }
+        while l.cluster_parent[cluster] != NONE { cluster = l.cluster_parent[cluster] }
+        l.x[variable] += shifts[cluster]
+    }
+}
+
+priv fn Layout.neighbors_pull(mut l: Layout, downward: bool) {
+    for step in 0..l.rank_count {
+        let rank = if downward { step } else { l.rank_count - 1 - step }
+        for rank_at in l.ranks.start[rank]..l.ranks.start[rank + 1] {
+            let node = l.ranks.items[rank_at]
+            let sum: f32 = 0.0
+            let weight: f32 = 0.0
+            for at in l.up.start[node]..l.up.start[node + 1] {
+                let segment = l.up.items[at]
+                let value = l.segment_weight(segment)
+                sum += value * l.x[l.segment_from[segment]]
+                weight += value
+            }
+            for at in l.down.start[node]..l.down.start[node + 1] {
+                let segment = l.down.items[at]
+                let value = l.segment_weight(segment)
+                sum += value * l.x[l.segment_to[segment]]
+                weight += value
+            }
+            if weight > 0.0 {
+                l.x[node] = sum / weight
+            } else if l.kind[node] is .Filler {
+                let cluster = l.cluster[node]
+                l.x[node] = (l.x[l.variable_left(cluster)] + l.x[l.variable_right(cluster)]) / 2.0
+            }
+        }
+    }
+}
+
+/// Moves every cluster border tight around its members, deepest clusters first.
+priv fn Layout.borders_tighten(mut l: Layout, g: Graph) {
+    let low: Vec<f32> = Vec.filled(l.cluster_parent.len(), std.f32.INFINITY)
+    let high: Vec<f32> = Vec.filled(l.cluster_parent.len(), std.f32.NEG_INFINITY)
+    for node in 0..l.count() {
+        let cluster = l.cluster[node]
+        if cluster == NONE { continue }
+        let pad = l.cluster_pad(cluster)
+        low[cluster] = low[cluster].min(l.x[node] - l.extent_left[node] - pad - l.cluster_title_cross(g, cluster))
+        high[cluster] = high[cluster].max(l.x[node] + l.extent_right[node] + pad)
+    }
+    for at in 0..l.cluster_by_depth.len() {
+        let cluster = l.cluster_by_depth[at]
+        let deficit = l.cluster_title_width(g, cluster) - (high[cluster] - low[cluster])
+        if deficit > 0.0 {
+            low[cluster] -= deficit / 2.0
+            high[cluster] += deficit / 2.0
+        }
+        l.x[l.variable_left(cluster)] = low[cluster]
+        l.x[l.variable_right(cluster)] = high[cluster]
+        let parent = l.cluster_parent[cluster]
+        if parent == NONE { continue }
+        let pad = l.cluster_pad(parent)
+        low[parent] = low[parent].min(low[cluster] - pad - l.cluster_title_cross(g, parent))
+        high[parent] = high[parent].max(high[cluster] + pad)
+    }
+}
+
+// Projection.
+
+/// A run of variables that sit at fixed distances from each other. Its position is the weighted mean of
+/// its members' wishes.
+@derive(Copy)
+priv struct Block {
+    /// The first and the last member.
+    head: u32
+    tail: u32
+    size: u32
+    /// The first and the last constraint on a member from a variable outside of the block, as indexes
+    /// into `constraint_pred.items`.
+    link_head: u32
+    link_tail: u32
+    weight_sum: f32
+    weighted: f32
+    position: f32
+}
+
+/// By variable: its block, its distance from the block's position, and the next member of the block.
+@derive(Copy)
+priv struct Member { block: u32, offset: f32, next: u32 }
+
+/// Working memory of `project`. `links` holds the constraint after each one in the list of its block.
+priv struct Solver { blocks: Vec<Block>, members: Vec<Member>, links: Vec<u32> }
+
+/// Projects desired positions onto the separation constraints with the block-merging method of Dwyer,
+/// Marriott, and Stuckey ("satisfy"): variables in topological order merge with the blocks they
+/// violate.
+priv fn Solver.project(mut s: Solver, mut l: Layout) {
+    s.blocks.clear()
+    s.members.clear()
+    s.links.clear()
+    for index in 0..l.x.len().to_u32() {
+        // Cluster borders have no wishes of their own: a tiny weight keeps blocks defined.
+        let weight: f32 = if index < l.count() { 1.0 } else { 0.001 }
+        let desired = l.x[index]
+        let first = l.constraint_pred.start[index]
+        let end = l.constraint_pred.start[index + 1]
+        for at in first..end { s.links.push(if at + 1 < end { at + 1 } else { NONE }) }
+        s.blocks.push(Block {
+            head: index
+            tail: index
+            size: 1
+            link_head: if first < end { first } else { NONE }
+            link_tail: if first < end { end - 1 } else { NONE }
+            weight_sum: weight
+            weighted: weight * desired
+            position: desired
+        })
+        s.members.push(Member { block: index, offset: 0.0, next: NONE })
+    }
+    for variable in l.constraint_order { s.merge_left(l, s.members[variable].block) }
+    for index in 0..l.x.len() { l.x[index] = s.blocks[s.members[index].block].position + s.members[index].offset }
+    // Merging can leave a constraint between earlier blocks slightly violated; one rightward pass
+    // restores feasibility exactly.
+    l.push_right()
+}
+
+priv fn Solver.merge_left(mut s: Solver, l: Layout, first: u32) {
+    let index = first
+    loop {
+        let worst = NONE
+        let violation_max: f32 = 0.001
+        let block = s.blocks[index]
+        let kept = NONE
+        let at = block.link_head
+        while at != NONE {
+            let constraint = l.constraints[l.constraint_pred.items[at]]
+            let next = s.links[at]
+            let outside = s.members[constraint.from_variable]
+            if outside.block == index {
+                // Blocks never split, so a constraint inside of one holds from now on.
+                if kept == NONE { block.link_head = next } else { s.links[kept] = next }
+            } else {
+                let position = block.position + s.members[constraint.to_variable].offset
+                let violation = s.blocks[outside.block].position + outside.offset + constraint.distance - position
+                if violation > violation_max {
+                    violation_max = violation
+                    worst = l.constraint_pred.items[at]
+                }
+                kept = at
+            }
+            at = next
+        }
+        block.link_tail = kept
+        s.blocks[index] = block
+        if worst == NONE { return }
+        index = s.merge(l.constraints[worst])
+    }
+}
+
+/// Merges the blocks on both sides of a violated constraint, making it tight, and returns the merged
+/// block.
+priv fn Solver.merge(mut s: Solver, constraint: Constraint) -> u32 {
+    let left = s.members[constraint.from_variable]
+    let right = s.members[constraint.to_variable]
+    // Offsets of the absorbed block shift so that the variables end up at the constraint's distance.
+    let shift_left = right.offset - constraint.distance - left.offset
+    let absorb_right = s.blocks[left.block].size > s.blocks[right.block].size
+    let into = if absorb_right { left.block } else { right.block }
+    let absorbed = s.blocks[if absorb_right { right.block } else { left.block }]
+    let offset_change = if absorb_right { -shift_left } else { shift_left }
+    let variable = absorbed.head
+    while variable != NONE {
+        s.members[variable].block = into
+        s.members[variable].offset += offset_change
+        variable = s.members[variable].next
+    }
+    let merged = s.blocks[into]
+    s.members[merged.tail].next = absorbed.head
+    merged.tail = absorbed.tail
+    merged.size += absorbed.size
+    if absorbed.link_head != NONE {
+        if merged.link_head == NONE { merged.link_head = absorbed.link_head } else { s.links[merged.link_tail] = absorbed.link_head }
+        merged.link_tail = absorbed.link_tail
+    }
+    merged.weighted += absorbed.weighted - offset_change * absorbed.weight_sum
+    merged.weight_sum += absorbed.weight_sum
+    merged.position = merged.weighted / merged.weight_sum
+    s.blocks[into] = merged
+    into
+}
+
+// Rank-axis coordinates.
+
+priv fn Layout.coordinates_rank(mut l: Layout, g: Graph) {
+    let ranks = l.rank_count.to_u64()
+    l.rank_extent = Vec.filled(ranks, 0.0)
+    let extra_start: Vec<f32> = Vec.filled(ranks, 0.0)
+    let extra_end: Vec<f32> = Vec.filled(ranks, 0.0)
+    for node in 0..l.count() {
+        let rank = l.rank[node]
+        l.rank_extent[rank] = l.rank_extent[rank].max(l.extent_rank[node])
+        let start: f32 = 0.0
+        let end: f32 = 0.0
+        let cluster = l.cluster[node]
+        while cluster != NONE {
+            let pad = l.cluster_pad(cluster)
+            if l.cluster_rank_min[cluster] == rank { start += pad + l.cluster_title_rank(g, cluster, true) }
+            if l.cluster_rank_max[cluster] == rank { end += pad + l.cluster_title_rank(g, cluster, false) }
+            cluster = l.cluster_parent[cluster]
+        }
+        extra_start[rank] = extra_start[rank].max(start)
+        extra_end[rank] = extra_end[rank].max(end)
+    }
+    let spacing_full = if l.horizontal { SPACING_RANK_HORIZONTAL } else { SPACING_RANK_VERTICAL }
+    let spacing = if l.label_mode { spacing_full / 2.0 } else { spacing_full }
+    let cursor: f32 = 0.0
+    for rank in 0..l.rank_count {
+        cursor += extra_start[rank]
+        l.rank_center.push(cursor + l.rank_extent[rank] / 2.0)
+        cursor += l.rank_extent[rank] + extra_end[rank] + spacing
+    }
+    for node in 0..l.count() { l.y.push(l.rank_center[l.rank[node]]) }
+}
+
+// Output.
+
+priv fn Layout.screen(l: Layout, x: f32, y: f32) -> scene.Point {
+    match l.direction {
+        .TopBottom => scene.Point { x, y }
+        .BottomTop => scene.Point { x, y: -y }
+        .LeftRight => scene.Point { x: y, y: x }
+        .RightLeft => scene.Point { x: -y, y: x }
+    }
+}
+
+priv fn Layout.output(mut l: Layout, mut g: Graph) fails { scene.Error } {
+    for index in 0..g.nodes.len() {
+        g.nodes[index].center = l.screen(l.x[index], l.y[index])
+        g.nodes[index].attachment_center = l.attachment_point(g.nodes[index], index)
+    }
+    l.clusters_output(mut g)
+    let loops: Vec<u32> = Vec.filled(g.nodes.len(), 0)
+    for edge in 0..g.edges.len().to_u32() {
+        if edge_self(g, edge) {
+            let source = g.edges[edge].source
+            l.loop_route(mut g, edge, loops[source])
+            loops[source] = std.num.min(loops[source] + 1, LOOPS_MAX)
+        } else {
+            l.edge_route(mut g, edge)
+        }
+        if g.points.len() > POINTS_MAX { fail .Overflow }
+    }
+    translate(mut g)
+}
+
+priv fn Layout.attachment_point(l: Layout, node: Node, index: u64) -> scene.Point {
+    let cross = if l.horizontal { node.size.height } else { node.size.width }
+    let cross_attachment = if l.horizontal { node.attachment.height } else { node.attachment.width }
+    let distance = cross / 2.0 + ATTACHMENT_GAP + cross_attachment / 2.0
+    l.screen(l.x[index] + (if node.attachment_before { -distance } else { distance }), l.y[index])
+}
+
+priv fn Layout.clusters_output(l: Layout, mut g: Graph) {
+    let low: Vec<f32> = Vec.filled(l.cluster_parent.len(), std.f32.INFINITY)
+    let high: Vec<f32> = Vec.filled(l.cluster_parent.len(), std.f32.NEG_INFINITY)
+    for node in 0..l.count() {
+        let cluster = l.cluster[node]
+        if cluster == NONE { continue }
+        let rank = l.rank[node]
+        let half = l.rank_extent[rank] / 2.0
+        low[cluster] = low[cluster].min(l.rank_center[rank] - half)
+        high[cluster] = high[cluster].max(l.rank_center[rank] + half)
+    }
+    for cluster in l.cluster_by_depth {
+        let pad = l.cluster_pad(cluster)
+        low[cluster] -= pad + l.cluster_title_rank(g, cluster, true)
+        high[cluster] += pad + l.cluster_title_rank(g, cluster, false)
+        let parent = l.cluster_parent[cluster]
+        if parent != NONE {
+            low[parent] = low[parent].min(low[cluster])
+            high[parent] = high[parent].max(high[cluster])
+        }
+        if l.cluster_hidden(cluster) { continue }
+        let a = l.screen(l.x[l.variable_left(cluster)], low[cluster])
+        let b = l.screen(l.x[l.variable_right(cluster)], high[cluster])
+        let rect = scene.Rect { x: a.x.min(b.x), y: a.y.min(b.y), width: (a.x - b.x).abs(), height: (a.y - b.y).abs() }
+        let title = g.clusters[cluster].title
+        let width = title.width + 2.0 * CLUSTER_PADDING
+        if rect.width < width {
+            rect.x -= (width - rect.width) / 2.0
+            rect.width = width
+        }
+        g.clusters[cluster].rect = rect
+        g.clusters[cluster].title_center = scene.Point {
+            x: rect.x + rect.width / 2.0
+            y: rect.y + CLUSTER_PADDING / 2.0 + title.height / 2.0 + 2.0
+        }
+    }
+}
+
+priv fn Layout.edge_route(l: Layout, mut g: Graph, edge: u32) {
+    let waypoints = l.waypoints_collect(mut g, edge)
+    let first = waypoints[0].point
+    let route: Vec<scene.Point> = [l.screen(first.x, first.y)]
+    let anchor: u64 = 0
+    while anchor + 1 < waypoints.len() {
+        let reach = waypoints.len() - 1
+        while reach > anchor + 1 && !l.shortcut_clear(waypoints, anchor, reach) { reach -= 1 }
+        let point = waypoints[reach].point
+        route.push(l.screen(point.x, point.y))
+        anchor = reach
+    }
+    if l.reversed[edge] { route.reverse() }
+    let last = route.len() - 1
+    route[0] = border_point(g.nodes[g.edges[edge].source], route[1])
+    route[last] = border_point(g.nodes[g.edges[edge].target], route[last - 1])
+    route_add(mut g, edge, route)
+}
+
+priv fn route_add(mut g: Graph, edge: u32, route: [scene.Point]) {
+    let start = g.points.len().to_u32()
+    for point in route { g.points.push(point) }
+    g.edges[edge].points = scene.Range { start, end: g.points.len().to_u32() }
+}
+
+/// Layout-space route through the chain: node centers, virtual nodes, and both ends of every label,
+/// which the route must pass through. Sets the center of the label.
+priv fn Layout.waypoints_collect(l: Layout, mut g: Graph, edge: u32) -> Vec<Waypoint> {
+    let waypoints: Vec<Waypoint> = [Waypoint { point: l.layout_point(l.dag_source(g, edge)), node: NONE }]
+    for at in l.chain_start[edge]..(l.chain_start[edge] + l.chain_count[edge]) {
+        let node = l.chains[at]
+        let center = l.layout_point(node)
+        if l.kind[node] != .Label {
+            waypoints.push(Waypoint { point: center, node })
+            continue
+        }
+        let half = l.extent_rank[node] / 2.0
+        waypoints.push(Waypoint { point: scene.Point { x: center.x, y: center.y - half }, node: NONE })
+        waypoints.push(Waypoint { point: scene.Point { x: center.x, y: center.y + half }, node: NONE })
+        let label_cross = l.extent_right[node] - LABEL_CLEARANCE
+        g.edges[edge].label_center = l.screen(center.x + LABEL_CLEARANCE + label_cross / 2.0, center.y)
+    }
+    waypoints.push(Waypoint { point: l.layout_point(l.dag_target(g, edge)), node: NONE })
+    waypoints
+}
+
+/// Whether the straight segment between two waypoints can replace the waypoints between them: it must
+/// cross every skipped rank inside the room that the separation constraints give the skipped virtual
+/// node.
+priv fn Layout.shortcut_clear(l: Layout, waypoints: [Waypoint], first: u64, last: u64) -> bool {
+    let a = waypoints[first].point
+    let b = waypoints[last].point
+    for waypoint_at in (first + 1)..last {
+        let node = waypoints[waypoint_at].node
+        if node == NONE { return false }
+        let low = std.f32.NEG_INFINITY
+        let high = std.f32.INFINITY
+        for at in l.constraint_pred.start[node]..l.constraint_pred.start[node + 1] {
+            let constraint = l.constraints[l.constraint_pred.items[at]]
+            low = low.max(l.x[constraint.from_variable] + constraint.distance)
+        }
+        for at in l.constraint_succ.start[node]..l.constraint_succ.start[node + 1] {
+            let constraint = l.constraints[l.constraint_succ.items[at]]
+            high = high.min(l.x[constraint.to_variable] - constraint.distance)
+        }
+        let rank = l.rank[node]
+        let half = l.rank_extent[rank] / 2.0
+        let top = a.x + (b.x - a.x) * (l.rank_center[rank] - half - a.y) / (b.y - a.y)
+        let bottom = a.x + (b.x - a.x) * (l.rank_center[rank] + half - a.y) / (b.y - a.y)
+        if top < low || top > high || bottom < low || bottom > high { return false }
+    }
+    true
+}
+
+priv fn Layout.layout_point(l: Layout, node: u32) -> scene.Point { scene.Point { x: l.x[node], y: l.y[node] } }
+
+/// A loop that leaves and re-enters the node on its cross-axis end side.
+priv fn Layout.loop_route(l: Layout, mut g: Graph, edge: u32, index: u32) {
+    let source = g.edges[edge].source
+    let node = g.nodes[source]
+    let center = l.layout_point(source)
+    let half_cross = (if l.horizontal { node.size.height } else { node.size.width }) / 2.0
+    let half_rank = (if l.horizontal { node.size.width } else { node.size.height }) / 2.0
+    let extent = LOOP_EXTENT + LOOP_STEP * index.to_f32()
+    let offset = (half_rank * 0.5).min(10.0)
+    let border = center.x + half_cross
+    let route: [scene.Point; 5] = [
+        l.screen(center.x, center.y - offset)
+        l.screen(border + extent * 0.7, center.y - offset - 8.0)
+        l.screen(border + extent, center.y)
+        l.screen(border + extent * 0.7, center.y + offset + 8.0)
+        l.screen(center.x, center.y + offset)
+    ]
+    route[0] = border_point_from(node, route[0], route[1])
+    route[4] = border_point_from(node, route[4], route[3])
+    route_add(mut g, edge, route)
+    let label = g.edges[edge].label
+    let label_cross = if l.horizontal { label.height } else { label.width }
+    g.edges[edge].label_center = l.screen(border + extent + LABEL_CLEARANCE + label_cross / 2.0, center.y)
+}
+
+/// Moves everything so that the bounding box starts at the margin, and sets the size.
+priv fn translate(mut g: Graph) {
+    let box = Bounds.empty()
+    for node in g.nodes {
+        box.rect_add(node_rect(node))
+        if node.attachment.width > 0.0 { box.rect_add(rect_centered(node.attachment_center, node.attachment)) }
+    }
+    for cluster in g.clusters { box.rect_add(cluster.rect) }
+    for point in g.points { box.point_add(point) }
+    for edge in g.edges {
+        if edge.label.width > 0.0 { box.rect_add(rect_centered(edge.label_center, edge.label)) }
+    }
+    let dx = MARGIN - box.low.x
+    let dy = MARGIN - box.low.y
+    for node in mut g.nodes {
+        node.center = shift(node.center, dx, dy)
+        node.attachment_center = shift(node.attachment_center, dx, dy)
+    }
+    for point in mut g.points { point = shift(point, dx, dy) }
+    for edge in mut g.edges { edge.label_center = shift(edge.label_center, dx, dy) }
+    for cluster in mut g.clusters {
+        cluster.rect.x += dx
+        cluster.rect.y += dy
+        cluster.title_center = shift(cluster.title_center, dx, dy)
+    }
+    g.size = scene.Size { width: box.high.x - box.low.x + 2.0 * MARGIN, height: box.high.y - box.low.y + 2.0 * MARGIN }
+}
+
+priv fn cluster_top(g: Graph, cluster: u32) -> u32 {
+    let current = cluster
+    while current != NONE && g.clusters[current].parent != NONE { current = g.clusters[current].parent }
+    current
+}
+
+/// The connected component of every node, over edges and cluster membership.
+priv fn components_find(g: Graph) -> Vec<u32> {
+    let parent: Vec<u32> = Vec.from_fn(g.nodes.len()) { index => index.to_u32() }
+    for edge in g.edges { union_join(mut parent, edge.source, edge.target) }
+    let first: Vec<u32> = Vec.filled(g.clusters.len(), NONE)
+    for index in 0..g.nodes.len().to_u32() {
+        let top = cluster_top(g, g.nodes[index].cluster)
+        if top == NONE { continue }
+        if first[top] == NONE { first[top] = index }
+        union_join(mut parent, first[top], index)
+    }
+    let numbering: Vec<u32> = Vec.filled(g.nodes.len(), NONE)
+    let component: Vec<u32> = []
+    let count: u32 = 0
+    for index in 0..g.nodes.len().to_u32() {
+        let root = union_find(mut parent, index)
+        if numbering[root] == NONE {
+            numbering[root] = count
+            count += 1
+        }
+        component.push(numbering[root])
+    }
+    component
+}
+
+priv fn union_find(mut parent: Vec<u32>, node: u32) -> u32 {
+    let current = node
+    while parent[current] != current {
+        parent[current] = parent[parent[current]]
+        current = parent[current]
+    }
+    current
+}
+
+priv fn union_join(mut parent: Vec<u32>, a: u32, b: u32) {
+    let root_a = union_find(mut parent, a)
+    let root_b = union_find(mut parent, b)
+    if root_a < root_b { parent[root_b] = root_a } else { parent[root_a] = root_b }
+}
+
+@derive(Copy)
+priv struct Bounds { low: scene.Point, high: scene.Point }
+
+priv fn Bounds.empty() -> Bounds {
+    Bounds {
+        low: scene.Point { x: std.f32.INFINITY, y: std.f32.INFINITY }
+        high: scene.Point { x: std.f32.NEG_INFINITY, y: std.f32.NEG_INFINITY }
+    }
+}
+
+priv fn Bounds.point_add(mut b: Bounds, point: scene.Point) {
+    b.low = scene.Point { x: b.low.x.min(point.x), y: b.low.y.min(point.y) }
+    b.high = scene.Point { x: b.high.x.max(point.x), y: b.high.y.max(point.y) }
+}
+
+priv fn Bounds.rect_add(mut b: Bounds, rect: scene.Rect) {
+    b.point_add(scene.Point { x: rect.x, y: rect.y })
+    b.point_add(scene.Point { x: rect.x + rect.width, y: rect.y + rect.height })
+}
+
+priv fn shift(point: scene.Point, dx: f32, dy: f32) -> scene.Point { scene.Point { x: point.x + dx, y: point.y + dy } }
+
+pub fn rect_centered(center: scene.Point, size: scene.Size) -> scene.Rect {
+    scene.Rect { x: center.x - size.width / 2.0, y: center.y - size.height / 2.0, width: size.width, height: size.height }
+}
+
+pub fn node_rect(node: Node) -> scene.Rect { rect_centered(node.center, node.size) }
+
+/// The point where the ray from the node center toward `toward` leaves the node outline.
+priv fn border_point(node: Node, toward: scene.Point) -> scene.Point { border_point_from(node, node.center, toward) }
+
+/// Like `border_point`, for a ray that starts at `origin` inside the node.
+priv fn border_point_from(node: Node, origin: scene.Point, toward: scene.Point) -> scene.Point {
+    let dx = toward.x - origin.x
+    let dy = toward.y - origin.y
+    if dx.abs() < 0.001 && dy.abs() < 0.001 { return origin }
+    // Rays from an off-center origin are clipped against the outline seen from the center, which is
+    // exact for boxes and close enough for the loop ends of other shapes.
+    let ox = origin.x - node.center.x
+    let oy = origin.y - node.center.y
+    if outline_contains(node, ox + dx, oy + dy) { return toward }
+    // Bisection keeps this exact for every outline without per-shape algebra.
+    let low: f32 = 0.0
+    let high: f32 = 1.0
+    for _ in 0..24 {
+        let middle = (low + high) / 2.0
+        if outline_contains(node, ox + dx * middle, oy + dy * middle) { low = middle } else { high = middle }
+    }
+    scene.Point { x: origin.x + dx * high, y: origin.y + dy * high }
+}
+
+/// Whether a point, relative to the node center, is inside the node outline.
+priv fn outline_contains(node: Node, x: f32, y: f32) -> bool {
+    let half_width = (node.size.width / 2.0).max(0.5)
+    let half_height = (node.size.height / 2.0).max(0.5)
+    let u = x.abs() / half_width
+    let v = y.abs() / half_height
+    match node.shape {
+        .Circle | .CircleDouble | .Start | .End => u * u + v * v <= 1.0
+        .Diamond => u + v <= 1.0
+        .Hexagon => v <= 1.0 && x.abs() <= half_width - hexagon_inset(half_height * 2.0) * v
+        _ => u <= 1.0 && v <= 1.0
+    }
+}
+
+pub fn hexagon_inset(height: f32) -> f32 { height / 4.0 }
+
+/// Shortens a route whose end attaches to a subgraph, so that it stops at the subgraph box.
+priv fn Graph.route_clip(mut g: Graph, edge: u32, cluster: u32, at_end: bool) {
+    let rect = g.clusters[cluster].rect
+    let range = g.edges[edge].points
+    let count = range.end - range.start
+    let inside: u32 = 0
+    while inside + 1 < count {
+        let index = if at_end { range.end - 1 - inside } else { range.start + inside }
+        if !rect_contains(rect, g.points[index]) { break }
+        inside += 1
+    }
+    if inside == 0 || inside + 1 >= count { return }
+    let from_index = if at_end { range.end - inside } else { range.start + inside - 1 }
+    let low = g.points[if at_end { from_index - 1 } else { from_index + 1 }]
+    let high = g.points[from_index]
+    for _ in 0..24 {
+        let middle = scene.Point { x: (low.x + high.x) / 2.0, y: (low.y + high.y) / 2.0 }
+        if rect_contains(rect, middle) { high = middle } else { low = middle }
+    }
+    g.points[from_index] = low
+    g.edges[edge].points = if at_end { scene.Range { start: range.start, end: from_index + 1 } } else { scene.Range { start: from_index, end: range.end } }
+}
+
+/// Stops the route of an edge at the boxes of the clusters that it names, or `NONE`. An edge between a
+/// cluster and its own member keeps its route.
+pub fn Graph.edge_clip(mut g: Graph, edge: u32, source: u32, target: u32) {
+    let ends = g.edges[edge]
+    if ends.source == ends.target { return }
+    if source != NONE && !g.cluster_within(g.nodes[ends.target].cluster, source) { g.route_clip(edge, source, false) }
+    if target != NONE && !g.cluster_within(g.nodes[ends.source].cluster, target) { g.route_clip(edge, target, true) }
+}
+
+priv fn rect_contains(rect: scene.Rect, point: scene.Point) -> bool {
+    point.x > rect.x && point.x < rect.x + rect.width && point.y > rect.y && point.y < rect.y + rect.height
+}

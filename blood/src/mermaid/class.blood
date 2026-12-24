@@ -1,0 +1,467 @@
+/// Class diagrams (`classDiagram`), laid out by the layered graph engine. Each class is a box with three
+/// compartments: annotation and name, attributes, and methods.
+namespace class
+
+priv const CLASSES_MAX: u64 = 1024
+priv const RELATIONS_MAX: u64 = 2048
+priv const NAMESPACES_MAX: u64 = 128
+priv const MEMBERS_MAX: u64 = 4096
+
+priv const PADDING_HORIZONTAL: f32 = 12.0
+priv const PADDING_COMPARTMENT: f32 = 6.0
+priv const CLASS_WIDTH_MIN: f32 = 80.0
+priv const NOTE_PADDING: f32 = 8.0
+priv const CARDINALITY_OFFSET_ALONG: f32 = 10.0
+priv const CARDINALITY_OFFSET_ACROSS: f32 = 8.0
+priv const CARDINALITY_STEP: f32 = 4.0
+priv const CARDINALITY_STEPS_MAX: u32 = 16
+
+priv struct Class {
+    id: str
+    /// Display name: the id, or a bracketed label.
+    name: str
+    generic: str
+    annotation: str = ""
+    space: u32
+    note: str = ""
+    attributes: Vec<str>
+    methods: Vec<str>
+}
+
+priv struct Namespace { parent: u32, name: str }
+
+priv struct Relation {
+    source: u32
+    target: u32
+    head_start: scene.Head
+    head_end: scene.Head
+    dashed: bool
+    cardinality_start: str
+    cardinality_end: str
+    text: str
+}
+
+priv const IGNORED_WORDS: [str; 8] = ["classDef", "cssClass", "style", "click", "callback", "link", "accTitle", "accDescr"]
+
+priv struct Parser {
+    classes: Vec<Class>
+    class_indexes: Map<str, u32>
+    member_count: u64 = 0
+    relations: Vec<Relation>
+    namespaces: Vec<Namespace>
+    direction: graph.Direction = .TopBottom
+    /// The open namespaces, outermost first.
+    scopes: Vec<u32>
+    /// The class whose `{ }` body is open, or `NONE`.
+    body: u32 = graph.NONE
+}
+
+priv fn parse(source: view str) -> Parser fails { scene.Error } {
+    let p = Parser { classes: [], class_indexes: Map.new(), relations: [], namespaces: [], scopes: [] }
+    let statements = graph.statements(source)
+    if statements.is_empty() { fail .Syntax }
+    if !graph.word_is(statements[0], "classDiagram") && !graph.word_is(statements[0], "classDiagram-v2") { fail .Syntax }
+    for index in 1..statements.len() {
+        if p.body != graph.NONE { p.body_parse(statements[index])? } else { p.statement_parse(statements[index])? }
+    }
+    if p.body != graph.NONE || !p.scopes.is_empty() || p.classes.is_empty() { fail .Syntax }
+    p
+}
+
+priv fn Parser.statement_parse(mut p: Parser, text: view str) fails { scene.Error } {
+    if text == "}" {
+        if p.scopes.is_empty() { fail .Syntax }
+        p.scopes.truncate(p.scopes.len() - 1)
+        return
+    }
+    if graph.word_is(text, "direction") {
+        p.direction = graph.Direction.parse(graph.trim(text["direction".len()..])) ?? fail scene.Error.Syntax
+        return
+    }
+    for word in IGNORED_WORDS { if graph.word_is(text, word) { return } }
+    if graph.word_is(text, "namespace") { return p.namespace_open(graph.trim(text["namespace".len()..]))? }
+    if graph.word_is(text, "class") { return p.declaration_parse(graph.trim(text["class".len()..]))? }
+    if graph.word_is(text, "note") { return p.note_parse(graph.trim(text["note".len()..]))? }
+    if text.starts_with("<<") {
+        let close = std.text.find_sub_in(text, 0, text.len(), ">>") ?? fail scene.Error.Syntax
+        let class = p.class_get(text[close + 2..])?
+        p.classes[class].annotation = text[2..close].clone()
+        return
+    }
+    let colon = colon_find(text)
+    if operator_find(text) is .Some(operator) {
+        if operator.line < colon { return p.relation_parse(text, operator, colon)? }
+    }
+    let class = p.class_get(text[..colon])?
+    if colon < text.len() { p.member_add(class, text[colon + 1..])? }
+}
+
+/// Lines inside `class A { }`: members, an annotation, and the closing brace.
+priv fn Parser.body_parse(mut p: Parser, text: view str) fails { scene.Error } {
+    let closes = text.ends_with("}")
+    let member: view str = if closes { graph.trim(text[..text.len() - 1]) } else { text }
+    if member.len() >= 4 && member.starts_with("<<") && member.ends_with(">>") {
+        p.classes[p.body].annotation = member[2..member.len() - 2].clone()
+    } else {
+        p.member_add(p.body, member)?
+    }
+    if closes { p.body = graph.NONE }
+}
+
+priv fn Parser.scope_current(p: Parser) -> u32 { if p.scopes.is_empty() { graph.NONE } else { p.scopes[p.scopes.len() - 1] } }
+
+priv fn Parser.namespace_open(mut p: Parser, text: view str) fails { scene.Error } {
+    if !text.ends_with("{") { fail .Syntax }
+    let name = graph.trim(text[..text.len() - 1])
+    if name.is_empty() { fail .Syntax }
+    if p.namespaces.len() == NAMESPACES_MAX || p.scopes.len() == graph.CLUSTER_DEPTH_MAX { fail .Overflow }
+    let parent = p.scope_current()
+    p.scopes.push(p.namespaces.len().to_u32())
+    p.namespaces.push(Namespace { parent, name: name.to_owned() })
+}
+
+/// `class A`, `class A~T~`, `class A["Label"]`, each optionally opening a `{` body.
+priv fn Parser.declaration_parse(mut p: Parser, text: view str) fails { scene.Error } {
+    let brace = std.text.find_byte_in(text, 0, text.len(), '{')
+    let rest = graph.trim(text[..brace])
+    let named = std.text.find_sub_in(rest, 0, rest.len(), "[\"")
+    let end = named ?? rest.len()
+    if named.is_some() && (!rest.ends_with("\"]") || rest.len() < end + 4) { fail .Syntax }
+    let class = p.class_get(rest[..end])?
+    if named.is_some() { p.classes[class].name = rest[end + 2..rest.len() - 2].clone() }
+    if brace == text.len() { return }
+    p.body = class
+    let body = graph.trim(text[brace + 1..])
+    if !body.is_empty() { p.body_parse(body)? }
+}
+
+/// `note for A "text"` sits beside its class. Floating notes have no anchor: skipped.
+priv fn Parser.note_parse(mut p: Parser, text: view str) fails { scene.Error } {
+    if text.starts_with("\"") { return }
+    if !graph.word_is(text, "for") { fail .Syntax }
+    let after = graph.trim(text["for".len()..])
+    let quote = std.text.find_byte_in(after, 0, after.len(), '"')
+    if quote == after.len() { fail .Syntax }
+    let class = p.class_get(after[..quote])?
+    let content = graph.unquote(after[quote..])
+    if !content.is_empty() { p.classes[class].note = content.to_owned() }
+}
+
+priv fn Parser.relation_parse(mut p: Parser, text: view str, operator: Operator, colon: u64) fails { scene.Error } {
+    if p.relations.len() == RELATIONS_MAX { fail .Overflow }
+    let left = graph.trim(text[..operator.start])
+    let right = graph.trim(text[operator.end..colon])
+    // Cardinalities are quoted, between a class and the operator: `A "1" -- "*" B`.
+    let left_open = left.len()
+    if left.len() >= 2 && left.ends_with("\"") { left_open = std.bytes.rfind_byte(left[..left.len() - 1], '"') ?? left.len() }
+    let right_close: u64 = 0
+    if right.len() >= 2 && right.starts_with("\"") {
+        let close = std.text.find_byte_in(right, 1, right.len(), '"')
+        if close < right.len() { right_close = close + 1 }
+    }
+    let label: view str = if colon < text.len() { text[colon + 1..] } else { text[..0] }
+    let source = p.class_get(left[..left_open])?
+    let target = p.class_get(right[right_close..])?
+    p.relations.push(Relation {
+        source
+        target
+        head_start: operator.head_start
+        head_end: operator.head_end
+        dashed: operator.dashed
+        cardinality_start: if left_open < left.len() { left[left_open + 1..left.len() - 1].clone() } else { "" }
+        cardinality_end: if right_close > 0 { right[1..right_close - 1].clone() } else { "" }
+        text: graph.unquote(label).to_owned()
+    })
+}
+
+/// Finds a class by id, or declares it in the current namespace. A `~T~` suffix sets the generic
+/// parameter.
+priv fn Parser.class_get(mut p: Parser, text: view str) -> u32 fails { scene.Error } {
+    let id = graph.trim(text)
+    if std.text.find_sub_in(id, 0, id.len(), ":::") is .Some(end) { id = graph.trim(id[..end]) }
+    let generic: view str = id[..0]
+    let tilde = std.text.find_byte_in(id, 0, id.len(), '~')
+    if tilde < id.len() {
+        if id.len() < tilde + 3 || !id.ends_with("~") { fail .Syntax }
+        generic = id[tilde + 1..id.len() - 1]
+        id = id[..tilde]
+    }
+    if id.is_empty() { fail .Syntax }
+    for at in 0..id.len() { if !graph.identifier_char(id.byte(at)) { fail .Syntax } }
+    if p.class_indexes.lookup(id) is .Some(index) {
+        if !generic.is_empty() { p.classes[index].generic = generic.to_owned() }
+        return index
+    }
+    if p.classes.len() == CLASSES_MAX { fail .Overflow }
+    let index = p.classes.len().to_u32()
+    p.class_indexes.insert(id.to_owned(), index)
+    p.classes.push(Class { id: id.to_owned(), name: id.to_owned(), generic: generic.to_owned(), space: p.scope_current(), attributes: [], methods: [] })
+    index
+}
+
+priv fn Parser.member_add(mut p: Parser, class: u32, text: view str) fails { scene.Error } {
+    let member = graph.trim(text)
+    // Static (`$`) and abstract (`*`) markers need underline and italics, which text commands lack:
+    // they are dropped.
+    if member.ends_with("$") || member.ends_with("*") { member = graph.trim(member[..member.len() - 1]) }
+    if member.is_empty() { return }
+    if p.member_count == MEMBERS_MAX { fail .Overflow }
+    p.member_count += 1
+    if member.contains("(") { p.classes[class].methods.push(member.to_owned()) } else { p.classes[class].attributes.push(member.to_owned()) }
+}
+
+/// The first `:` outside of quotes, or the text length.
+priv fn colon_find(text: view str) -> u64 {
+    let quoted = false
+    for at in 0..text.len() {
+        if text.byte(at) == '"' { quoted = !quoted }
+        if text.byte(at) == ':' && !quoted { return at }
+    }
+    text.len()
+}
+
+/// The bounds of a relation operator, markers included, and where its line starts.
+@derive(Copy)
+priv struct Operator { start: u64, end: u64, line: u64, head_start: scene.Head = .None, head_end: scene.Head = .None, dashed: bool }
+
+/// Finds a relation operator such as `<|--`, `*--`, `..>`, or `--`, outside of quotes.
+priv fn operator_find(text: view str) -> Option<Operator> {
+    let quoted = false
+    for index in 0..text.len() {
+        if text.byte(index) == '"' { quoted = !quoted }
+        if quoted || (!text.matches_at(index, "--") && !text.matches_at(index, "..")) { continue }
+        let operator = Operator { start: index, end: index + 2, line: index, dashed: text.byte(index) == '.' }
+        if index >= 2 && text.matches_at(index - 2, "<|") {
+            operator.head_start = .Triangle
+            operator.start = index - 2
+        } else if index >= 1 && marker_standalone(text.byte(index - 1), if index >= 2 { text.byte(index - 2) } else { ' ' }) {
+            operator.head_start = head_of(text.byte(index - 1))
+            operator.start = index - 1
+        }
+        let after = index + 2
+        if text.matches_at(after, "|>") {
+            operator.head_end = .Triangle
+            operator.end = after + 2
+        } else if after < text.len() && marker_standalone(text.byte(after), if after + 1 < text.len() { text.byte(after + 1) } else { ' ' }) {
+            operator.head_end = head_of(text.byte(after))
+            operator.end = after + 1
+        }
+        return .Some(operator)
+    }
+    .None
+}
+
+/// Whether the byte is a one-character marker. The letter `o` only counts when it stands apart from a
+/// class name, which its neighbor shows.
+priv fn marker_standalone(byte: u8, neighbor: u8) -> bool {
+    match byte {
+        '<' | '>' | '*' => true
+        'o' => graph.is_blank(neighbor) || neighbor == '"'
+        _ => false
+    }
+}
+
+priv fn head_of(byte: u8) -> scene.Head { match byte { '*' => .DiamondFilled, 'o' => .Diamond, _ => .ArrowOpen } }
+
+/// Rewrites generics (`List~int~` to `List<int>`). A `~` opens when an identifier follows it, and
+/// closes otherwise.
+priv fn display(text: str) -> str {
+    let out = ""
+    let start: u64 = 0
+    for at in 0..text.len() {
+        if text.byte(at) != '~' { continue }
+        let next: u8 = if at + 1 < text.len() { text.byte(at + 1) } else { ' ' }
+        out.push(text[start..at])
+        out.push(if graph.identifier_char(next) && next != '-' { "<" } else { ">" })
+        start = at + 1
+    }
+    out.push(text[start..])
+    out
+}
+
+// Layout.
+
+/// A line of text in a class box, with its height.
+priv struct Row { text: str, height: f32 }
+
+/// The compartments of a class box.
+priv struct Box {
+    annotation: Option<Row>
+    name: Row
+    attributes: Vec<Row>
+    methods: Vec<Row>
+    width: f32
+}
+
+priv fn rows_height(rows: [Row]) -> f32 {
+    let height = 2.0 * PADDING_COMPARTMENT
+    for row in rows { height += row.height }
+    height
+}
+
+priv fn Box.name_height(box: Box) -> f32 {
+    let height = box.name.height + 2.0 * PADDING_COMPARTMENT
+    if box.annotation is .Some(row) { height + row.height } else { height }
+}
+
+priv fn Box.row(mut box: Box, move text: str, font: scene.Font) -> Row needs { scene.Measurer } {
+    let size = scene.Measurer.measure(text, font)
+    box.width = box.width.max(size.width)
+    Row { text, height: size.height }
+}
+
+priv fn Box.new(class: Class) -> Box needs { scene.Measurer } {
+    let box = Box { annotation: .None, name: Row { text: "", height: 0.0 }, attributes: [], methods: [], width: 0.0 }
+    let name = if class.generic.is_empty() { class.name.clone() } else { "${class.name}~${class.generic}~" }
+    box.name = box.row(display(name), .Bold)
+    if !class.annotation.is_empty() { box.annotation = .Some(box.row("«${display(class.annotation)}»", .Small)) }
+    for text in class.attributes { box.attributes.push(box.row(display(text), .Regular)) }
+    for text in class.methods { box.methods.push(box.row(display(text), .Regular)) }
+    box.width = (box.width + 2.0 * PADDING_HORIZONTAL).max(CLASS_WIDTH_MIN)
+    box
+}
+
+priv struct Labels {
+    boxes: Vec<Box>
+    /// By class, and by relation. Both are optional.
+    notes: Vec<Option<graph.Label>>
+    relations: Vec<Option<graph.Label>>
+    titles: Vec<graph.Label>
+}
+
+priv fn graph_build(p: Parser, mut g: graph.Graph) -> Labels needs { scene.Measurer } fails { scene.Error } {
+    let labels = Labels { boxes: [], notes: [], relations: [], titles: [] }
+    for space in p.namespaces {
+        let title = graph.Label.new(space.name, .Regular)?
+        let _ = g.cluster_add(space.parent, title.size)?
+        labels.titles.push(title)
+    }
+    for class in p.classes {
+        let box = Box.new(class)
+        let height = box.name_height() + rows_height(box.attributes) + rows_height(box.methods)
+        let node = g.node_add(scene.Size { width: box.width, height }, .Rect, class.space)?
+        labels.boxes.push(box)
+        if class.note.is_empty() {
+            labels.notes.push(.None)
+            continue
+        }
+        let note = graph.Label.new(class.note, .Regular)?
+        g.nodes[node].attachment = scene.Size { width: note.size.width + 2.0 * NOTE_PADDING, height: note.size.height + 2.0 * NOTE_PADDING }
+        labels.notes.push(.Some(note))
+    }
+    for relation in p.relations {
+        let size = scene.Size {}
+        if relation.text.is_empty() {
+            labels.relations.push(.None)
+        } else {
+            let label = graph.Label.new(relation.text, .Small)?
+            size = label.size
+            labels.relations.push(.Some(label))
+        }
+        let _ = g.edge_add(relation.source, relation.target, size, 1)?
+    }
+    labels
+}
+
+// Drawing.
+
+priv fn Box.draw(box: Box, mut out: scene.Scene, rect: scene.Rect) {
+    out.add(.Rect { rect, radius: 3.0, fill: .NodeFill, stroke: .NodeStroke })
+    let x = rect.x + rect.width / 2.0
+    let y = rect.y + PADDING_COMPARTMENT
+    if box.annotation is .Some(row) {
+        out.add(.Text { origin: scene.Point { x, y: y + row.height / 2.0 }, font: .Small, text: out.text_add(row.text) })
+        y += row.height
+    }
+    out.add(.Text { origin: scene.Point { x, y: y + box.name.height / 2.0 }, font: .Bold, text: out.text_add(box.name.text) })
+    let attributes_top = rect.y + box.name_height()
+    let methods_top = attributes_top + rows_height(box.attributes)
+    divider_draw(mut out, rect, attributes_top)
+    divider_draw(mut out, rect, methods_top)
+    rows_draw(mut out, box.attributes, rect.x, attributes_top)
+    rows_draw(mut out, box.methods, rect.x, methods_top)
+}
+
+priv fn divider_draw(mut out: scene.Scene, rect: scene.Rect, y: f32) {
+    let points = out.points_add([scene.Point { x: rect.x, y }, scene.Point { x: rect.x + rect.width, y }])
+    out.add(.Line { points, stroke: .NodeStroke })
+}
+
+priv fn rows_draw(mut out: scene.Scene, rows: [Row], left: f32, top: f32) {
+    let y = top + PADDING_COMPARTMENT
+    for row in rows {
+        let origin = scene.Point { x: left + PADDING_HORIZONTAL, y: y + row.height / 2.0 }
+        out.add(.Text { origin, anchor: .Start, text: out.text_add(row.text) })
+        y += row.height
+    }
+}
+
+/// Places a cardinality beside the route, a little way from the end it describes, on the side away from
+/// the node, and pushed along the route until it clears the node box.
+priv fn cardinality_draw(mut out: scene.Scene, text: str, size: scene.Size, node: scene.Rect, end: scene.Point, toward: scene.Point) needs { scene.Measurer } {
+    if text.is_empty() { return }
+    let text_size = scene.Measurer.measure(text, .Small)
+    let dx = toward.x - end.x
+    let dy = toward.y - end.y
+    let length = (dx * dx + dy * dy).sqrt().max(0.001)
+    let along = scene.Point { x: dx / length, y: dy / length }
+    let across = scene.Point { x: -along.y, y: along.x }
+    let outward = across.x * (end.x - (node.x + node.width / 2.0)) + across.y * (end.y - (node.y + node.height / 2.0))
+    if outward < 0.0 { across = scene.Point { x: -across.x, y: -across.y } }
+    let distance_across = CARDINALITY_OFFSET_ACROSS + text_size.width / 2.0
+    let distance_along = CARDINALITY_OFFSET_ALONG + text_size.height / 2.0
+    let origin = end
+    for _ in 0..CARDINALITY_STEPS_MAX {
+        origin = scene.Point {
+            x: end.x + along.x * distance_along + across.x * distance_across
+            y: end.y + along.y * distance_along + across.y * distance_across
+        }
+        if !rects_overlap(graph.rect_centered(origin, text_size), node) { break }
+        distance_along += CARDINALITY_STEP
+    }
+    // Keep the text inside the scene even where a route ends near the margin.
+    origin.x = origin.x.min(size.width - text_size.width / 2.0).max(text_size.width / 2.0)
+    origin.y = origin.y.min(size.height - text_size.height / 2.0).max(text_size.height / 2.0)
+    out.add(.Text { origin, font: .Small, text: out.text_add(text) })
+}
+
+priv fn rects_overlap(a: scene.Rect, b: scene.Rect) -> bool {
+    a.x < b.x + b.width && b.x < a.x + a.width && a.y < b.y + b.height && b.y < a.y + a.height
+}
+
+pub fn render(source: view str) -> scene.Scene needs { scene.Measurer } fails { scene.Error } {
+    let p = parse(source)?
+    let g = graph.Graph.new(p.direction)
+    let labels = graph_build(p, mut g)?
+    g.layout()?
+    let out = scene.Scene.new()
+    g.clusters_draw(mut out, labels.titles)
+    for index in 0..p.relations.len() {
+        let style = graph.EdgeStyle {
+            dash: if p.relations[index].dashed { .Dashed } else { .Solid }
+            head_start: p.relations[index].head_start
+            head_end: p.relations[index].head_end
+        }
+        g.edge_draw(mut out, index.to_u32(), style)
+    }
+    for index in 0..labels.boxes.len() {
+        let node = g.nodes[index]
+        labels.boxes[index].draw(mut out, graph.node_rect(node))
+        if labels.notes[index] is .Some(note) {
+            let rect = graph.rect_centered(node.attachment_center, node.attachment)
+            out.add(.Rect { rect, radius: 2.0, fill: .NoteFill, stroke: .NoteStroke })
+            note.draw(mut out, node.attachment_center, .Text)
+        }
+    }
+    for index in 0..p.relations.len() {
+        if labels.relations[index] is .Some(label) { label.draw(mut out, g.edges[index].label_center, .Text) }
+        let route = g.edge_points(index.to_u32())
+        let last = route.len() - 1
+        let source_rect = graph.node_rect(g.nodes[p.relations[index].source])
+        let target_rect = graph.node_rect(g.nodes[p.relations[index].target])
+        cardinality_draw(mut out, p.relations[index].cardinality_start, g.size, source_rect, route[0], route[1])
+        cardinality_draw(mut out, p.relations[index].cardinality_end, g.size, target_rect, route[last], route[last - 1])
+    }
+    out.size = g.size
+    out
+}

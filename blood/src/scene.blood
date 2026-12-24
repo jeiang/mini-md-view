@@ -1,0 +1,149 @@
+/// Display list shared by diagram layout and the AppKit canvas.
+///
+/// Layout code appends commands and the canvas replays them in order. Coordinates are in points, the
+/// origin is the top-left corner, and y grows downward. Every command lies inside `Scene.size`.
+namespace scene
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    /// The diagram source is malformed or uses a construct that is not supported.
+    Syntax
+    /// The diagram is over a limit.
+    Overflow
+}
+
+@derive(Copy, Eq, Show)
+pub struct Point { pub x: f32 = 0.0, pub y: f32 = 0.0 }
+
+@derive(Copy, Eq, Show)
+pub struct Size { pub width: f32 = 0.0, pub height: f32 = 0.0 }
+
+@derive(Copy, Eq, Show)
+pub struct Rect { pub x: f32 = 0.0, pub y: f32 = 0.0, pub width: f32 = 0.0, pub height: f32 = 0.0 }
+
+pub const SERIES_COUNT: u32 = 8
+
+/// Semantic colors. The canvas resolves them against the system appearance and accent color, so
+/// layout code never chooses a concrete color.
+@derive(Copy, Eq, Show)
+pub enum Color {
+    None
+    Text
+    TextMuted
+    /// Edges, lifelines, axes.
+    Line
+    NodeFill
+    NodeStroke
+    /// Subgraphs, composite states, loop frames, gantt sections.
+    GroupFill
+    GroupStroke
+    NoteFill
+    NoteStroke
+    /// The system accent color, and a translucent variant for large filled areas.
+    Accent
+    AccentFill
+    /// A categorical color, less than `SERIES_COUNT`.
+    Series(u32)
+}
+
+/// The categorical color for an index. Indexes wrap around.
+pub fn Color.series(index: u32) -> Color { .Series(index % SERIES_COUNT) }
+
+@derive(Copy, Eq, Show)
+pub enum Font { Regular, Bold, Small }
+
+@derive(Copy, Eq, Show)
+pub enum Anchor { Start, Middle, End }
+
+@derive(Copy, Eq, Show)
+pub enum Dash { Solid, Dashed, Dotted }
+
+/// Line endings. The head sits at the line's end point and points along its last segment.
+@derive(Copy, Eq, Show)
+pub enum Head {
+    None
+    /// Filled triangle.
+    Arrow
+    /// Two strokes, not filled.
+    ArrowOpen
+    Cross
+    Circle
+    CircleFilled
+    Diamond
+    DiamondFilled
+    /// Hollow triangle, as in UML inheritance.
+    Triangle
+}
+
+/// A run of items in `Scene.points` or `Scene.text`.
+@derive(Copy, Eq, Show)
+pub struct Range { pub start: u32 = 0, pub end: u32 = 0 }
+
+@derive(Copy, Eq, Show)
+pub enum Command {
+    Rect {
+        rect: Rect
+        radius: f32 = 0.0
+        fill: Color = .None
+        stroke: Color = .None
+        stroke_width: f32 = 1.0
+        dash: Dash = .Solid
+    }
+    Ellipse { rect: Rect, fill: Color = .None, stroke: Color = .None, stroke_width: f32 = 1.0 }
+    /// Closed polygon through the points.
+    Polygon { points: Range, fill: Color = .None, stroke: Color = .None, stroke_width: f32 = 1.0 }
+    /// Open polyline through the points. When `smooth`, the canvas draws a curve that passes through
+    /// every point instead of straight segments.
+    Line {
+        points: Range
+        stroke: Color = .Line
+        stroke_width: f32 = 1.0
+        dash: Dash = .Solid
+        smooth: bool = false
+        head_start: Head = .None
+        head_end: Head = .None
+    }
+    /// Pie slice. Angles are radians, 0 points along +x, and angles grow clockwise on screen.
+    Wedge { center: Point, radius: f32, angle_start: f32, angle_end: f32, fill: Color = .None, stroke: Color = .None }
+    /// One line of text. `origin.x` is the anchor position and `origin.y` is the vertical center of the
+    /// line box.
+    Text { origin: Point, anchor: Anchor = .Middle, font: Font = .Regular, color: Color = .Text, text: Range }
+}
+
+/// Measures one line of text. The canvas implements this with the native text system.
+pub service Measurer { fn measure(text: str, font: Font) -> Size; }
+
+/// Every byte is 7 points wide and every line 16 points high, or 6 and 14 in the small font.
+pub layer Measurer.Fixed: Measurer {
+    fn measure(text: str, font: Font) -> Size {
+        let count = text.len().to_f32()
+        if font is .Small { Size { width: count * 6.0, height: 14.0 } } else { Size { width: count * 7.0, height: 16.0 } }
+    }
+}
+
+pub struct Scene {
+    pub commands: Vec<Command>
+    pub points: Vec<Point>
+    pub text: str
+    pub size: Size
+}
+
+pub fn Scene.new() -> Scene { Scene { commands: [], points: [], text: "", size: Size {} } }
+
+pub fn Scene.add(mut s: Scene, command: Command) { s.commands.push(command) }
+
+pub fn Scene.points_add(mut s: Scene, points: [Point]) -> Range {
+    let start = s.points.len().to_u32()
+    for point in points { s.points.push(point) }
+    Range { start, end: s.points.len().to_u32() }
+}
+
+/// Copies a line of text for a `Text` command.
+pub fn Scene.text_add(mut s: Scene, text: str) -> Range {
+    let start = s.text.len().to_u32()
+    s.text.push(text)
+    Range { start, end: s.text.len().to_u32() }
+}
+
+pub fn Scene.points_at(s: Scene, range: Range) -> [Point] { s.points[range.start..range.end] }
+pub fn Scene.text_at(s: Scene, range: Range) -> view str { s.text[range.start..range.end] }
