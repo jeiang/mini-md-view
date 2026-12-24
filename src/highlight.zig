@@ -5,8 +5,8 @@
 //! bounded: the size of a highlighted block, the number of spans, the work that a parse and a
 //! query may do, and the nesting of captures. Past a limit the block is not highlighted at all.
 //!
-//! The parser, the query cursor and the compiled queries are global and kept for the life of the
-//! process. Only one thread may highlight: the viewer does it on the main thread.
+//! The parser, the query cursor, the compiled queries and the known blocks are global and kept for
+//! the life of the process. Only one thread may highlight: the viewer does it on the main thread.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -14,7 +14,7 @@ const languages = @import("highlight_languages.zig").languages;
 const queries = @import("highlight_queries");
 
 pub const source_size_max = 32 * 1024;
-pub const spans_max = 16 * 1024;
+const spans_max = 16 * 1024;
 const captures_max = 2 * spans_max;
 const depth_max = 128;
 const capture_names_max = 256;
@@ -110,10 +110,63 @@ pub fn document_deadline() u64 {
     return clock_gettime_nsec_np(clock_uptime_raw) + document_time_max_ns;
 }
 
+/// A highlighted block. A zoom step or a reload asks for most of the same blocks again.
+const Known = struct {
+    language: Language,
+    source: []const u8,
+    spans: []const Span,
+};
+
+/// Slots by hash, with linear probing. At least half of them are free.
+var known: [1024]?Known = @splat(null);
+var known_count: u32 = 0;
+var known_sources: [16 * source_size_max]u8 = undefined;
+var known_sources_size: u32 = 0;
+var known_spans: [4 * spans_max]Span = undefined;
+var known_spans_count: u32 = 0;
+
+/// The slot of a block, or the free slot where it belongs.
+fn known_slot(language: Language, source: []const u8) *?Known {
+    assert(known_count <= known.len / 2);
+    var index = std.hash.Wyhash.hash(@backingInt(language), source) % known.len;
+    while (known[index]) |block| : (index = (index + 1) % known.len) {
+        if (block.language == language and std.mem.eql(u8, block.source, source)) break;
+    }
+    return &known[index];
+}
+
 /// Highlights the source of one code block. Returns spans that are sorted, do not overlap and
 /// lie in the source, or null when the block is to be shown plain: it is over a limit, the
-/// deadline from `document_deadline` passed, or the language failed to load.
-pub fn highlight(
+/// deadline from `document_deadline` passed, or the language failed to load. The spans are valid
+/// until the next call.
+pub fn highlight(language: Language, source: []const u8, deadline_document: u64) ?[]const Span {
+    if (source.len > source_size_max) return null;
+    if (known_slot(language, source).*) |block| return block.spans;
+    if (known_count == known.len / 2 or
+        known_sources.len - known_sources_size < source.len or
+        known_spans.len - known_spans_count < spans_max)
+    {
+        known = @splat(null);
+        known_count = 0;
+        known_sources_size = 0;
+        known_spans_count = 0;
+    }
+    const spans_free = known_spans[known_spans_count..][0..spans_max];
+    const spans = spans_find(language, source, spans_free, deadline_document) orelse return null;
+    const source_known = known_sources[known_sources_size..][0..source.len];
+    @memcpy(source_known, source);
+    known_slot(language, source).* = .{
+        .language = language,
+        .source = source_known,
+        .spans = spans,
+    };
+    known_count += 1;
+    known_sources_size += @intCast(source.len);
+    known_spans_count += @intCast(spans.len);
+    return spans;
+}
+
+fn spans_find(
     language: Language,
     source: []const u8,
     spans: *[spans_max]Span,
@@ -121,7 +174,7 @@ pub fn highlight(
 ) ?[]const Span {
     const index = @backingInt(language);
     assert(index < languages.len);
-    if (source.len > source_size_max) return null;
+    assert(source.len <= source_size_max);
     const state = language_load(index) orelse return null;
     const tree_parser = parser.?;
     assert(ts_parser_set_language(tree_parser, grammars[index]()));
@@ -638,8 +691,7 @@ extern fn clock_gettime_nsec_np(c_int) u64;
 const testing = std.testing;
 
 fn expect_spans(name: []const u8, source: []const u8, expected: []const Span) !void {
-    var spans: [spans_max]Span = undefined;
-    const found = highlight(language_find(name).?, source, &spans, document_deadline()).?;
+    const found = highlight(language_find(name).?, source, document_deadline()).?;
     errdefer for (found) |span| {
         std.debug.print("{d}..{d} {t} {s}\n", .{
             span.start,
@@ -720,13 +772,12 @@ test "non-ASCII text" {
 }
 
 test "limits" {
-    var spans: [spans_max]Span = undefined;
     var source: [source_size_max + 1]u8 = undefined;
     const json = language_find("json").?;
     @memset(&source, ' ');
-    try testing.expectEqual(null, highlight(json, &source, &spans, document_deadline()));
+    try testing.expectEqual(null, highlight(json, &source, document_deadline()));
     const deadline_document = document_deadline();
-    const blank = highlight(json, source[0..source_size_max], &spans, deadline_document);
+    const blank = highlight(json, source[0..source_size_max], deadline_document);
     try testing.expect(blank != null);
     // More spans than fit.
     source[0] = '[';
@@ -734,9 +785,23 @@ test "limits" {
     while (index + 2 < source_size_max) : (index += 2) @memcpy(source[index..][0..2], "1,");
     source[index] = '1';
     source[index + 1] = ']';
-    const many = highlight(json, source[0 .. index + 2], &spans, deadline_document);
-    try testing.expectEqual(null, many);
+    try testing.expectEqual(null, highlight(json, source[0 .. index + 2], deadline_document));
     // The deadline passed.
-    try testing.expectEqual(null, highlight(json, "[1]", &spans, 0));
-    try testing.expect(highlight(json, "[1]", &spans, document_deadline()) != null);
+    try testing.expectEqual(null, highlight(json, "[1]", 0));
+    try testing.expect(highlight(json, "[1]", document_deadline()) != null);
+}
+
+test "known blocks" {
+    const json = language_find("json").?;
+    for (0..2) |_| {
+        for (0..known.len) |number| {
+            var buffer: [16]u8 = undefined;
+            const source = try std.fmt.bufPrint(&buffer, "[{d}]", .{number});
+            const spans = highlight(json, source, document_deadline()).?;
+            const end: u32 = @intCast(source.len - 1);
+            try testing.expectEqualSlices(Span, &.{
+                .{ .start = 1, .end = end, .kind = .number },
+            }, spans);
+        }
+    }
 }

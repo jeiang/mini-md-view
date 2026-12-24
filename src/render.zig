@@ -1275,8 +1275,6 @@ fn code_end(builder: *Builder) void {
     builder.block_first = false;
 }
 
-var highlight_spans: [highlight.spans_max]highlight.Span = undefined;
-
 fn code_finish(builder: *Builder) void {
     const collected = code_text[0..builder.code_text_count];
     // An NSString drops a byte order mark at its start, and the spans must match the string.
@@ -1287,8 +1285,7 @@ fn code_finish(builder: *Builder) void {
     if (builder.length() == builder.code_start) code_append(builder, "\n", false);
     const language = builder.code_language orelse return;
     if (builder.highlight_deadline == 0) builder.highlight_deadline = highlight.document_deadline();
-    const deadline = builder.highlight_deadline;
-    const spans = highlight.highlight(language, source, &highlight_spans, deadline) orelse return;
+    const spans = highlight.highlight(language, source, builder.highlight_deadline) orelse return;
     code_color(builder, location, source, spans);
 }
 
