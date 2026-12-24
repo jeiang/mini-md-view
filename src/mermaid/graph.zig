@@ -1225,7 +1225,7 @@ const Layout = struct {
         try layout.constraints_build(allocator);
         const variables = layout.count + 2 * layout.cluster_count;
         const x = layout.x[0..variables];
-        var solver = try Solver.init(allocator, variables);
+        var solver = try Solver.init(allocator, variables, layout.constraint_count);
         @memset(x, 0);
         layout.push_right(x);
         var iteration: u32 = 0;
@@ -1686,8 +1686,13 @@ const Solver = struct {
     weight_sum: []f32,
     weighted: []f32,
     position: []f32,
+    /// The constraints on a block from variables outside of it, as a list: the first and the last
+    /// one of each block, and the one after each. All are positions in `constraint_pred.items`.
+    link_head: []u32,
+    link_tail: []u32,
+    link_next: []u32,
 
-    fn init(allocator: Allocator, variables: u32) Error!Solver {
+    fn init(allocator: Allocator, variables: u32, constraints: u32) Error!Solver {
         assert(variables > 0);
         return .{
             .block = try alloc(allocator, u32, variables),
@@ -1699,6 +1704,9 @@ const Solver = struct {
             .weight_sum = try alloc(allocator, f32, variables),
             .weighted = try alloc(allocator, f32, variables),
             .position = try alloc(allocator, f32, variables),
+            .link_head = try alloc(allocator, u32, variables),
+            .link_tail = try alloc(allocator, u32, variables),
+            .link_next = try alloc(allocator, u32, constraints),
         };
     }
 
@@ -1716,6 +1724,13 @@ const Solver = struct {
             solver.weight_sum[index] = weight;
             solver.weighted[index] = weight * desired;
             solver.position[index] = desired;
+            const link_first = layout.constraint_pred.start[index];
+            const link_end = layout.constraint_pred.start[index + 1];
+            solver.link_head[index] = if (link_first < link_end) link_first else none;
+            solver.link_tail[index] = if (link_first < link_end) link_end - 1 else none;
+            for (link_first..link_end) |link| {
+                solver.link_next[link] = if (link + 1 < link_end) @intCast(link + 1) else none;
+            }
         }
         for (layout.constraint_order[0..variables]) |variable| {
             solver.merge_left(layout, solver.block[variable], variables);
@@ -1734,27 +1749,39 @@ const Solver = struct {
         var block = block_start;
         var merges: u32 = 0;
         while (merges < variables) : (merges += 1) {
-            var worst: u32 = none;
-            var violation_max: f32 = 0.001;
-            var variable = solver.head[block];
-            var steps: u32 = 0;
-            while (variable != none) : (variable = solver.next[variable]) {
-                assert(steps < variables);
-                steps += 1;
-                for (layout.constraint_pred.slice(variable)) |index| {
-                    const constraint = layout.constraints[index];
-                    if (solver.block[constraint.from] == block) continue;
-                    const violation = solver.variable_position(constraint.from) +
-                        constraint.distance - solver.variable_position(variable);
-                    if (violation > violation_max) {
-                        violation_max = violation;
-                        worst = index;
-                    }
-                }
-            }
+            const worst = solver.constraint_worst(layout, block);
             if (worst == none) return;
             block = solver.merge(layout.constraints[worst]);
         }
+    }
+
+    /// The constraint from outside of the block that it violates most, or `none`. Constraints
+    /// inside the block leave its list: blocks never split, so those hold from now on.
+    fn constraint_worst(solver: *Solver, layout: *const Layout, block: u32) u32 {
+        var worst: u32 = none;
+        var violation_max: f32 = 0.001;
+        var slot = &solver.link_head[block];
+        solver.link_tail[block] = none;
+        var steps: u32 = 0;
+        while (slot.* != none) : (steps += 1) {
+            assert(steps < solver.link_next.len);
+            const link = slot.*;
+            const index = layout.constraint_pred.items[link];
+            const constraint = layout.constraints[index];
+            if (solver.block[constraint.from] == block) {
+                slot.* = solver.link_next[link];
+                continue;
+            }
+            const violation = solver.variable_position(constraint.from) +
+                constraint.distance - solver.variable_position(constraint.to);
+            if (violation > violation_max) {
+                violation_max = violation;
+                worst = index;
+            }
+            solver.link_tail[block] = link;
+            slot = &solver.link_next[link];
+        }
+        return worst;
     }
 
     /// Merges the blocks on both sides of a violated constraint, making it tight, and returns
@@ -1779,6 +1806,12 @@ const Solver = struct {
         }
         solver.next[solver.tail[into]] = solver.head[from];
         solver.tail[into] = solver.tail[from];
+        if (solver.link_head[from] != none) {
+            const tail = solver.link_tail[into];
+            const slot = if (tail == none) &solver.link_head[into] else &solver.link_next[tail];
+            slot.* = solver.link_head[from];
+            solver.link_tail[into] = solver.link_tail[from];
+        }
         solver.size[into] += solver.size[from];
         solver.weighted[into] += solver.weighted[from] - offset_change * solver.weight_sum[from];
         solver.weight_sum[into] += solver.weight_sum[from];
