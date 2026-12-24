@@ -13,7 +13,9 @@ const frameworks = [_][]const u8{
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
-    const tree_sitter = tree_sitter_add(b, target, optimize);
+    const tree_sitter = tree_sitter_library(b, target, optimize);
+    const queries = queries_module(b, optimize);
+    licenses_install(b);
 
     const exe = b.addExecutable(.{
         .name = "mini-md-view",
@@ -27,8 +29,8 @@ pub fn build(b: *std.Build) void {
     exe.each_lib_rpath = false;
     exe.root_module.linkSystemLibrary("objc", .{});
     for (frameworks) |framework| exe.root_module.linkFramework(framework, .{});
-    exe.root_module.linkLibrary(tree_sitter.library);
-    exe.root_module.addImport("highlight_queries", tree_sitter.queries);
+    exe.root_module.linkLibrary(tree_sitter);
+    exe.root_module.addImport("highlight_queries", queries);
     // Zig does not search the macOS SDK on its own when it runs inside a Nix shell.
     if (b.graph.environ_map.get("SDKROOT")) |sdk| {
         exe.root_module.addLibraryPath(.{ .cwd_relative = b.pathJoin(&.{ sdk, "usr/lib" }) });
@@ -95,25 +97,19 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
         }),
     });
-    tests.root_module.linkLibrary(tree_sitter.library);
-    tests.root_module.addImport("highlight_queries", tree_sitter.queries);
+    tests.root_module.linkLibrary(tree_sitter);
+    tests.root_module.addImport("highlight_queries", queries);
     const test_step = b.step("test", "Run tests");
     test_step.dependOn(&b.addRunArtifact(tests).step);
 }
 
-const TreeSitter = struct {
-    library: *std.Build.Step.Compile,
-    /// The module `highlight_queries`: one joined highlight query per language.
-    queries: *std.Build.Module,
-};
-
 /// Compiles the tree-sitter runtime and the grammars of `src/highlight_languages.zig` from the
-/// fetched packages, embeds their highlight queries, and installs their licenses in the bundle.
-fn tree_sitter_add(
+/// fetched packages.
+fn tree_sitter_library(
     b: *std.Build,
     target: std.Build.ResolvedTarget,
     optimize: std.builtin.OptimizeMode,
-) TreeSitter {
+) *std.Build.Step.Compile {
     // Upstream C is not tested with the undefined behavior sanitizer.
     const flags = &.{ "-std=c11", "-fno-sanitize=undefined" };
     const library = b.addLibrary(.{
@@ -126,19 +122,13 @@ fn tree_sitter_add(
         }),
     });
     const runtime = package_path(b, "tree_sitter", "lib");
-    library.root_module.addCSourceFile(.{ .file = runtime.path(b, "src/lib.c"), .flags = flags });
+    library.root_module.addCSourceFile(.{ .file = b.path("src/query_image.c"), .flags = flags });
     library.root_module.addIncludePath(runtime.path(b, "include"));
     library.root_module.addIncludePath(runtime.path(b, "src"));
     library.root_module.addCMacro("_POSIX_C_SOURCE", "200112L");
     library.root_module.addCMacro("_DEFAULT_SOURCE", "");
     library.root_module.addCMacro("_DARWIN_C_SOURCE", "");
-    license_install(b, "tree_sitter");
-
-    const queries = b.addWriteFiles();
-    var queries_source: std.ArrayList(u8) = .empty;
-    queries_source.appendSlice(b.allocator, "pub const sources = [_][]const u8{\n") catch
-        @panic("OOM");
-    for (highlight_languages, 0..) |language, language_index| {
+    for (highlight_languages) |language| {
         const grammar = package_path(b, language.package, language.directory);
         library.root_module.addCSourceFile(.{
             .file = grammar.path(b, "src/parser.c"),
@@ -149,30 +139,32 @@ fn tree_sitter_add(
             library.root_module.addCSourceFile(.{ .file = scanner, .flags = flags });
         } else |_| {}
         library.root_module.addIncludePath(grammar.path(b, "src"));
-
-        queries_source.appendSlice(b.allocator, "   ") catch @panic("OOM");
-        for (language.queries, 0..) |query, query_index| {
-            const name = b.fmt("{d}-{d}.scm", .{ language_index, query_index });
-            _ = queries.addCopyFile(package_path(b, query.package, query.path), name);
-            const separator = if (query_index == 0) "" else " ++ \"\\n\" ++";
-            queries_source.appendSlice(b.allocator, b.fmt("{s} @embedFile(\"{s}\")", .{
-                separator,
-                name,
-            })) catch @panic("OOM");
-        }
-        queries_source.appendSlice(b.allocator, ",\n") catch @panic("OOM");
-
-        const first = for (highlight_languages[0..language_index]) |previous| {
-            if (std.mem.eql(u8, previous.package, language.package)) break false;
-        } else true;
-        if (first) license_install(b, language.package);
     }
-    queries_source.appendSlice(b.allocator, "};\n") catch @panic("OOM");
-    const queries_root = queries.add("queries.zig", queries_source.items);
-    return .{
-        .library = library,
-        .queries = b.createModule(.{ .root_source_file = queries_root }),
-    };
+    return library;
+}
+
+/// The module `highlight_queries`: the compiled highlight query of each language.
+fn queries_module(b: *std.Build, optimize: std.builtin.OptimizeMode) *std.Build.Module {
+    const tool = b.addExecutable(.{
+        .name = "queries",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/queries.zig"),
+            .target = b.graph.host,
+            .optimize = optimize,
+        }),
+    });
+    tool.root_module.linkLibrary(tree_sitter_library(b, b.graph.host, optimize));
+    tool.root_module.addAnonymousImport("highlight_languages", .{
+        .root_source_file = b.path("src/highlight_languages.zig"),
+    });
+    const run = b.addRunArtifact(tool);
+    const directory = run.addOutputDirectoryArg2("queries", .{});
+    for (highlight_languages) |language| {
+        for (language.queries) |query| {
+            run.addFileArg(package_path(b, query.package, query.path));
+        }
+    }
+    return b.createModule(.{ .root_source_file = directory.path(b, "queries.zig") });
 }
 
 /// A path in a fetched package. `b.dependency` would compile and run the package's build script,
@@ -187,6 +179,17 @@ fn package_path(b: *std.Build, package: []const u8, sub_path: []const u8) std.Bu
         }
     }
     std.debug.panic("build.zig.zon has no dependency {s}", .{package});
+}
+
+/// Installs the licenses of tree-sitter and the grammars in the bundle.
+fn licenses_install(b: *std.Build) void {
+    license_install(b, "tree_sitter");
+    for (highlight_languages, 0..) |language, language_index| {
+        const first = for (highlight_languages[0..language_index]) |previous| {
+            if (std.mem.eql(u8, previous.package, language.package)) break false;
+        } else true;
+        if (first) license_install(b, language.package);
+    }
 }
 
 fn license_install(b: *std.Build, package: []const u8) void {

@@ -31,7 +31,7 @@ const block_time_max_ns = 100 * std.time.ns_per_ms;
 const document_time_max_ns = 1000 * std.time.ns_per_ms;
 
 comptime {
-    assert(languages.len == queries.sources.len);
+    assert(languages.len == queries.images.len);
     assert(languages.len <= std.math.maxInt(u8));
     assert(source_size_max <= std.math.maxInt(u32));
     assert(captures_max >= spans_max);
@@ -323,7 +323,7 @@ pub fn utf16_length(bytes: []const u8) usize {
 // Languages.
 
 const State = struct {
-    query: ?*TSQuery = null,
+    query: ?*const TSQuery = null,
     failed: bool = false,
     capture_count: u32 = 0,
     capture_kinds: [capture_names_max]?Kind = undefined,
@@ -347,9 +347,8 @@ var stack: [depth_max]Capture = undefined;
 var deadline: u64 = 0;
 var deadline_passed: bool = false;
 
-/// Compiles the language's query on first use. A grammar that the runtime rejects or a query
-/// that does not compile is a programmer error that the tests catch. At run time the language
-/// stays plain.
+/// Loads the language's query on first use. A grammar that the runtime rejects or a query over a
+/// limit is a programmer error that the tests catch. At run time the language stays plain.
 fn language_load(index: u8) ?*State {
     assert(index < languages.len);
     const state = &states[index];
@@ -363,18 +362,9 @@ fn language_load(index: u8) ?*State {
     }
     const grammar = grammars[index]();
     if (!ts_parser_set_language(parser.?, grammar)) return null;
-    const source = queries.sources[index];
-    var error_offset: u32 = 0;
-    var error_type: TSQueryError = .none;
-    const source_length: u32 = @intCast(source.len);
-    const query =
-        ts_query_new(grammar, source.ptr, source_length, &error_offset, &error_type) orelse
-        return null;
+    const query = query_image_read(@ptrCast(queries.images[index]), grammar);
     const capture_count = ts_query_capture_count(query);
-    if (capture_count > capture_names_max or !predicates_load(index, query)) {
-        ts_query_delete(query);
-        return null;
-    }
+    if (capture_count > capture_names_max or !predicates_load(index, query)) return null;
     state.capture_count = capture_count;
     for (state.capture_kinds[0..capture_count], 0..) |*kind, capture_id| {
         var length: u32 = 0;
@@ -420,7 +410,7 @@ fn predicate_find(name: []const u8) Predicate {
 
 /// Checks the shape of every text predicate and compiles the regular expressions. Other
 /// predicates, such as `#set!` and `#is-not? local`, do not filter matches here.
-fn predicates_load(index: u8, query: *TSQuery) bool {
+fn predicates_load(index: u8, query: *const TSQuery) bool {
     const pattern_count = ts_query_pattern_count(query);
     for (0..pattern_count) |pattern_index| {
         var step_count: u32 = 0;
@@ -642,8 +632,6 @@ const TSQueryPredicateStep = extern struct {
     value_id: u32,
 };
 
-const TSQueryError = enum(c_uint) { none, syntax, node_type, field, capture, structure, language };
-
 extern fn ts_parser_new() *TSParser;
 extern fn ts_parser_set_language(*TSParser, *const TSLanguage) bool;
 extern fn ts_parser_parse_with_options(*TSParser, ?*const TSTree, TSInput, TSParseOptions) ?*TSTree;
@@ -652,8 +640,7 @@ extern fn ts_tree_delete(*TSTree) void;
 extern fn ts_tree_root_node(*const TSTree) TSNode;
 extern fn ts_node_start_byte(TSNode) u32;
 extern fn ts_node_end_byte(TSNode) u32;
-extern fn ts_query_new(*const TSLanguage, [*]const u8, u32, *u32, *TSQueryError) ?*TSQuery;
-extern fn ts_query_delete(*TSQuery) void;
+extern fn query_image_read([*]const u32, *const TSLanguage) *const TSQuery;
 extern fn ts_query_pattern_count(*const TSQuery) u32;
 extern fn ts_query_capture_count(*const TSQuery) u32;
 extern fn ts_query_capture_name_for_id(*const TSQuery, u32, *u32) [*]const u8;

@@ -72,6 +72,7 @@ tree-sitter and the grammars are in the app bundle, in `Contents/Resources/licen
 | `src/markdown.zig`, `src/markdown_inline.zig` | Markdown to a flat event stream |
 | `src/mermaid.zig`, `src/mermaid/` | Mermaid source to a display list |
 | `src/highlight.zig`, `src/highlight_languages.zig` | Code to colored spans, with tree-sitter |
+| `src/query_image.c`, `tools/queries.zig` | The highlight queries, compiled during the build |
 | `src/scene.zig` | The display list: shapes, lines and text with semantic colors |
 | `src/render.zig` | Events to an attributed string for TextKit |
 | `src/canvas.zig` | Display list to CoreGraphics, as a text attachment |
