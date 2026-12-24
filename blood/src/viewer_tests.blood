@@ -1,0 +1,61 @@
+namespace viewer
+
+test "links to headings, addresses and files" {
+    assert link_parse("#deep-one") == .Fragment("deep-one")
+    assert link_parse("https://example.com/x?y=1#z") == .Address("https://example.com/x?y=1#z")
+    assert link_parse("HTTP://EXAMPLE.com") == .Address("HTTP://EXAMPLE.com")
+    assert link_parse("me@example.com") == .Address("mailto:me@example.com")
+    assert link_parse("a%20b.md?x=1#part") == .File { path: "a%20b.md", fragment: "part" }
+    assert link_parse("./a:b.md") == .File { path: "./a:b.md", fragment: "" }
+    assert link_parse("me@example.com/a.md") == .File { path: "me@example.com/a.md", fragment: "" }
+    assert link_parse("file:///etc/hosts") == .File { path: "/etc/hosts", fragment: "" }
+}
+
+test "a link starts no other URL handler" {
+    for destination in ["", "?x", ":", "javascript:alert(1)", "ftp://example.com/a", "ssh:example.com", "vscode://file/a.sh", " https://example.com", "x-apple.systempreferences:"] {
+        assert link_parse(destination) == .Refused
+    }
+}
+
+test "anchor names" {
+    assert slug("Getting Started!") == "getting-started"
+    assert slug("A_b-c (1)") == "a_b-c-1"
+    assert slug("Über uns") == "Über-uns"
+}
+
+priv fn missing(images: Map<str, Source>, source: str) -> Option<str> {
+    match image_find(images, source) { .Missing(address) => .Some(address), .Image(_) => .None }
+}
+
+test "a redirect needs an approval of its own" {
+    let images: Map<str, Source> = Map.new()
+    assert images_undecided(images, ["https://a.example/1", "https://a.example/1"]) == ["https://a.example/1"]
+    images.insert("https://a.example/1", .Redirect("https://b.example/2"))
+    assert missing(images, "https://a.example/1") == .Some("https://b.example/2")
+    assert images_undecided(images, ["https://b.example/2"]) == ["https://b.example/2"]
+    images.insert("https://b.example/2", .Image(Id { raw: 1 }))
+    assert missing(images, "https://a.example/1").is_none()
+    images.insert("https://b.example/2", .Redirect("https://a.example/1"))
+    assert missing(images, "https://a.example/1").is_some()
+}
+
+test "a decision holds until the user asks again" {
+    let images: Map<str, Source> = Map.new()
+    images.insert("https://a.example/1", .Declined)
+    images.insert("https://a.example/2", .Failed)
+    images.insert("https://a.example/3", .Fetching)
+    let sources: Vec<str> = ["https://a.example/1", "https://a.example/2", "https://a.example/3"]
+    assert images_undecided(images, sources).is_empty()
+    images_forget(mut images)
+    assert images_undecided(images, sources) == ["https://a.example/1", "https://a.example/2"]
+}
+
+test "limits of remote images" {
+    let images: Map<str, Source> = Map.new()
+    let sources = ["https://a.example/$index" for index in 0..SOURCES_MAX + 1]
+    assert images_undecided(images, sources).len() == SOURCES_MAX
+    for index in 0..DECISIONS_MAX { images.insert("https://b.example/$index", .Declined) }
+    assert images_undecided(images, sources).is_empty()
+    assert pixels_allowed(8192, 8192) && pixels_allowed(0, 0)
+    assert !pixels_allowed(8192, 8193) && !pixels_allowed(std.i64.MAX, std.i64.MAX) && !pixels_allowed(-1, 1)
+}
