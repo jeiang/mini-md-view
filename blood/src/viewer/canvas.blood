@@ -280,6 +280,7 @@ pub extern service CellCallbacks {
     @c_symbol("mmv_cell_frame") fn frame() -> std.ffi.CFn<fn(Id, Selector, Option<Id>, move Rect, move Point, u64) -> Rect>
     @c_symbol("mmv_cell_draw") fn draw() -> std.ffi.CFn<fn(Id, Selector, move Rect, Option<Id>)>
     @c_symbol("mmv_cell_tracks_mouse") fn tracks_mouse() -> std.ffi.CFn<fn(Id, Selector) -> bool>
+    @c_symbol("mmv_cell_copy") fn copy() -> std.ffi.CFn<fn(Id, Selector, Option<std.ffi.Ptr<u8>>) -> Id>
     @c_symbol("mmv_cell_dealloc") fn dealloc() -> std.ffi.CFn<fn(Id, Selector)>
 }
 
@@ -293,12 +294,12 @@ priv fn cell_class_define() needs { Runtime, Cocoa, CellCallbacks } {
         }
         Method { name: c"drawWithFrame:inView:", types: c"v@:{CGRect={CGPoint=dd}{CGSize=dd}}@", implementation: CellCallbacks.draw().raw() }
         Method { name: c"wantsToTrackMouse", types: c"B@:", implementation: CellCallbacks.tracks_mouse().raw() }
+        Method { name: c"copyWithZone:", types: c"@@:^{_NSZone=}", implementation: CellCallbacks.copy().raw() }
         Method { name: c"dealloc", types: c"v@:", implementation: CellCallbacks.dealloc().raw() }
     ], true)
 }
 
-/// The size on screen before the diagram is fitted. A cell that AppKit copied can outlive the box, and
-/// then has none.
+/// The size on screen before the diagram is fitted.
 priv fn cell_size_natural(cell: Id) -> Size needs { Runtime } {
     let size = std.hot.try_with_box(payload_get(cell)) { diagram: Diagram =>
         Size { width: diagram.drawn.size.width.to_f64() * diagram.zoom, height: diagram.drawn.size.height.to_f64() * diagram.zoom }
@@ -336,6 +337,11 @@ pub fn cell_draw(cell: Id, _cmd: Selector, move frame: Rect, _view: Option<Id>) 
 @c_fn("mmv_cell_tracks_mouse")
 pub fn cell_tracks_mouse(_cell: Id, _cmd: Selector) -> bool { false }
 
+/// A cell does not change, so it is its own copy. `NSCell` would copy the handle of the box, and the first
+/// of the two cells to go away would drop it.
+@c_fn("mmv_cell_copy")
+pub fn cell_copy(cell: Id, _cmd: Selector, _zone: Option<std.ffi.Ptr<u8>>) -> Id { provide { Cocoa } { Cocoa.retain(cell) } }
+
 @c_fn("mmv_cell_dealloc")
 pub fn cell_dealloc(cell: Id, _cmd: Selector) {
     provide { Runtime, Cocoa } {
@@ -347,7 +353,7 @@ pub fn cell_dealloc(cell: Id, _cmd: Selector) {
 /// An autoreleased attributed string that holds the diagram as a text attachment.
 priv fn diagram_string(move diagram: Diagram) -> Id needs { Runtime, Cocoa } {
     let cell = new(Runtime.class(c"MiniMdViewDiagramCell"))
-    payload_set(cell, std.hot.box_new(diagram))
+    payload_set(cell, std.hot.box_new_shared(diagram))
     let attachment = new(Cocoa.ns_text_attachment())
     Cocoa.set_attachment_cell(attachment, cell)
     Cocoa.attachment_string(Cocoa.ns_attributed_string(), attachment)

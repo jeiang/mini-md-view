@@ -106,9 +106,9 @@ Zig app instead, by running both:
 
 - 3,959 Markdown files and 2,836 generated documents gave the same styled text, and about 1,000 of
   them the same pixels. The Zig side ran with the table crash fixed.
-- 198 scripted steps gave the same windows, outline, menus, alerts and requests, apart from the
-  order above. They cover links, history, zoom, file changes, dropped files, remote images, the
-  document limit and restoring a session.
+- 212 scripted steps gave the same windows, outline, menus, alerts, requests and printed pages, apart
+  from the order above. They cover links, history, zoom, file changes, dropped files, remote images,
+  the document limit, copying, printing and restoring a session.
 
 `blood test` also passes with `--release`, `--guard` and `--ubsan`. `--asan` hangs and `--tsan`
 crashes on macOS 27.2.1, even for an empty test.
