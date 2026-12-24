@@ -1,0 +1,438 @@
+/// Syntax highlighting: the source of one code block to colored spans, with tree-sitter.
+///
+/// The work is bounded: the size of a highlighted block, the number of spans, and the time that a
+/// parse and a query may take. Past a limit the block is not highlighted at all.
+namespace highlight
+
+pub const SOURCE_SIZE_MAX: u64 = 32_768
+priv const SPANS_MAX: u64 = 16_384
+priv const CAPTURES_MAX: u64 = 32_768
+/// In-progress matches per query. Past it tree-sitter drops matches, so the block is plain.
+priv const MATCHES_MAX: u32 = 256
+/// Time that one block may take to parse and to query. Error recovery on hostile input can take
+/// seconds.
+priv const BLOCK_TIME_MAX: u64 = 100_000_000
+/// Time that the blocks of one document may take together, so that a reload does not hang.
+priv const DOCUMENT_TIME_MAX: u64 = 1_000_000_000
+
+@derive(Copy, Eq, Show)
+pub enum Kind { Keyword, String, Comment, Number, Constant, Type, Function, Variable, Property, Operator, Punctuation, Tag, Attribute }
+
+/// A byte range of the source.
+@derive(Copy, Eq, Show)
+pub struct Span { pub start: u64, pub end: u64, pub kind: Kind }
+
+/// tree-sitter capture names and their kinds. A capture name maps to the longest entry that is equal to
+/// it or a dot-separated prefix of it: `keyword.control` maps to `keyword`.
+priv const KIND_NAMES: [(str, Kind); 24] = [
+    ("attribute", .Attribute), ("boolean", .Constant), ("character", .String), ("comment", .Comment), ("constant", .Constant)
+    ("constructor", .Type), ("escape", .Constant), ("field", .Property), ("float", .Number), ("function", .Function), ("keyword", .Keyword)
+    ("method", .Function), ("module", .Type), ("namespace", .Type), ("number", .Number), ("operator", .Operator), ("property", .Property)
+    ("punctuation", .Punctuation), ("string", .String), ("string.escape", .Constant), ("tag", .Tag), ("type", .Type), ("variable", .Variable)
+    ("variable.builtin", .Constant)
+]
+
+priv fn kind_find(name: str) -> Option<Kind> {
+    let found: Option<Kind> = .None
+    let size: u64 = 0
+    for index in 0..KIND_NAMES.len() {
+        let (prefix, kind) = KIND_NAMES[index]
+        if !name.starts_with(prefix) || (name.len() > prefix.len() && name.byte(prefix.len()) != '.') { continue }
+        if prefix.len() > size {
+            found = .Some(kind)
+            size = prefix.len()
+        }
+    }
+    found
+}
+
+/// Fence names and their grammars in `nix/tree-sitter.nix`.
+priv const LANGUAGES: [(str, str); 33] = [
+    ("bash", "bash"), ("sh", "bash"), ("shell", "bash"), ("zsh", "bash"), ("c", "c"), ("h", "c"), ("cpp", "cpp"), ("c++", "cpp"), ("cc", "cpp")
+    ("cxx", "cpp"), ("hpp", "cpp"), ("css", "css"), ("go", "go"), ("golang", "go"), ("html", "html"), ("javascript", "javascript")
+    ("js", "javascript"), ("jsx", "javascript"), ("mjs", "javascript"), ("json", "json"), ("jsonc", "json"), ("nix", "nix"), ("python", "python")
+    ("py", "python"), ("rust", "rust"), ("rs", "rust"), ("toml", "toml"), ("tsx", "tsx"), ("typescript", "typescript"), ("ts", "typescript")
+    ("yaml", "yaml"), ("yml", "yaml"), ("zig", "zig")
+]
+
+/// The grammar for the first word of a fence info string. Case does not matter.
+pub fn grammar_find(name: [u8]) -> Option<str> {
+    for index in 0..LANGUAGES.len() {
+        if std.bytes.eq_ignore_ascii_case(name, 0, name.len(), LANGUAGES[index].0) { return .Some(LANGUAGES[index].1) }
+    }
+    .None
+}
+
+// C types: the tree-sitter API (`tree_sitter/api.h`) and POSIX regular expressions in the layout of
+// macOS (`_regex.h`).
+
+@derive(Copy)
+@repr(transparent) priv struct Grammar { priv raw: u64 }
+@derive(Copy)
+@repr(transparent) priv struct TreeParser { priv raw: u64 }
+@derive(Copy)
+@repr(transparent) priv struct Tree { priv raw: u64 }
+@derive(Copy)
+@repr(transparent) priv struct Query { priv raw: u64 }
+@derive(Copy)
+@repr(transparent) priv struct Cursor { priv raw: u64 }
+
+@derive(Copy)
+@repr(C) priv struct Position { row: u32, column: u32 }
+
+@derive(Copy)
+@repr(C) priv struct Input { payload: u64, read: u64, encoding: u32, decode: u64 }
+
+/// `TSParseOptions` and `TSQueryCursorOptions`, with the deadline as the payload.
+@derive(Copy)
+@repr(C) priv struct Options { deadline: u64, progress: u64 }
+
+/// The start of `TSParseState` and `TSQueryCursorState`.
+@derive(Copy)
+@repr(C) priv struct Progress { deadline: u64 }
+
+@derive(Copy)
+@repr(C) priv struct TreeNode { context: [u32; 4], id: u64, tree: u64 }
+
+@derive(Copy)
+@repr(C) priv struct QueryCapture { node: TreeNode, index: u32 }
+
+@derive(Copy)
+@repr(C) priv struct QueryMatch { id: u32, pattern_index: u16, capture_count: u16, captures: u64 }
+
+@derive(Copy)
+@repr(C) priv struct PredicateStep { kind: u32, value_id: u32 }
+
+priv const STEP_DONE: u32 = 0
+priv const STEP_CAPTURE: u32 = 1
+priv const STEP_STRING: u32 = 2
+
+@derive(Copy)
+@repr(C) priv struct RegexMatch { start: i64, end: i64 }
+
+priv const REGEX_SIZE: u64 = 32
+priv const REG_EXTENDED: i32 = 1
+priv const REG_STARTEND: i32 = 4
+priv const REG_ENHANCED: i32 = 256
+priv const CLOCK_UPTIME_RAW: i32 = 8
+
+pub extern service C {
+    fn language(@ptr name: [u8], size: u64, mut query: Option<std.ffi.Ptr<u8>>, mut query_size: u32) -> Option<Grammar> = "mmv_language"
+
+    fn parser_new() -> TreeParser = "ts_parser_new"
+    fn parser_set_language(parser: TreeParser, grammar: Grammar) -> bool = "ts_parser_set_language"
+    fn parser_parse(parser: TreeParser, old_tree: Option<Tree>, move input: Input, move options: Options) -> Option<Tree> = "ts_parser_parse_with_options"
+    fn parser_reset(parser: TreeParser) = "ts_parser_reset"
+    fn tree_delete(tree: Tree) = "ts_tree_delete"
+    fn tree_root(tree: Tree) -> TreeNode = "ts_tree_root_node"
+    fn node_start(move node: TreeNode) -> u32 = "ts_node_start_byte"
+    fn node_end(move node: TreeNode) -> u32 = "ts_node_end_byte"
+    fn query_new(grammar: Grammar, source: std.ffi.Ptr<u8>, size: u32, mut error_offset: u32, mut error_kind: u32) -> Option<Query> = "ts_query_new"
+    fn query_pattern_count(query: Query) -> u32 = "ts_query_pattern_count"
+    fn query_capture_count(query: Query) -> u32 = "ts_query_capture_count"
+    fn query_capture_name(query: Query, id: u32, mut size: u32) -> std.ffi.Ptr<u8> = "ts_query_capture_name_for_id"
+    fn query_string(query: Query, id: u32, mut size: u32) -> std.ffi.Ptr<u8> = "ts_query_string_value_for_id"
+    fn query_predicates(query: Query, pattern: u32, mut count: u32) -> Option<std.ffi.Ptr<PredicateStep>> = "ts_query_predicates_for_pattern"
+    fn cursor_new() -> Cursor = "ts_query_cursor_new"
+    fn cursor_set_match_limit(cursor: Cursor, limit: u32) = "ts_query_cursor_set_match_limit"
+    fn cursor_exceeded_match_limit(cursor: Cursor) -> bool = "ts_query_cursor_did_exceed_match_limit"
+    fn cursor_exec(cursor: Cursor, query: Query, move node: TreeNode, options: Options) = "ts_query_cursor_exec_with_options"
+    fn cursor_next_capture(cursor: Cursor, mut found: QueryMatch, mut capture_index: u32) -> bool = "ts_query_cursor_next_capture"
+    fn cursor_remove_match(cursor: Cursor, id: u32) = "ts_query_cursor_remove_match"
+
+    fn regcomp(regex: u64, pattern: std.ffi.CStr, flags: i32) -> i32 = "regcomp"
+    fn regexec(regex: u64, @ptr text: [u8], count: u64, mut range: RegexMatch, flags: i32) -> i32 = "regexec"
+
+    fn malloc(size: u64) -> u64 = "malloc"
+    fn free(address: u64) = "free"
+    fn memcpy(to_address: u64, @ptr bytes: [u8], size: u64) -> u64 = "memcpy"
+    fn clock(id: i32) -> u64 = "clock_gettime_nsec_np"
+
+    @c_symbol("mmv_input_read") fn input_read_callback() -> std.ffi.CFn<fn(std.ffi.Ptr<u64>, u32, move Position, std.ffi.MutPtr<u32>) -> std.ffi.Ptr<u8>>
+    @c_symbol("mmv_progress") fn progress_callback() -> std.ffi.CFn<fn(std.ffi.Ptr<Progress>) -> bool>
+}
+
+/// Gives tree-sitter the text from `offset` on. The payload is the size of the text, with the text
+/// behind it.
+@c_fn("mmv_input_read")
+pub fn input_read(payload: std.ffi.Ptr<u64>, offset: u32, move _position: Position, size: std.ffi.MutPtr<u32>) -> std.ffi.Ptr<u8> {
+    provide { std.Unsafe } {
+        let start = std.num.min(offset.to_u64(), payload.read())
+        size.write((payload.read() - start).to_u32())
+        std.ffi.Ptr.from_raw(payload.raw() + 8 + start)
+    }
+}
+
+/// Stops tree-sitter once the deadline passed.
+@c_fn("mmv_progress")
+pub fn progress(state: std.ffi.Ptr<Progress>) -> bool {
+    provide { std.Unsafe, C } { C.clock(CLOCK_UPTIME_RAW) >= state.read().deadline }
+}
+
+// Languages.
+
+/// A text predicate of a query pattern. The runtime parses predicates but leaves their evaluation to
+/// the caller.
+priv struct Predicate { capture: u32, positive: bool, condition: Condition }
+
+priv enum Condition {
+    /// Equal to the text of another capture.
+    Capture(u32)
+    /// Equal to one of the texts.
+    Texts(Vec<str>)
+    /// Matches a compiled regular expression.
+    Regex(u64)
+}
+
+priv struct Language {
+    grammar: Grammar
+    query: Query
+    /// By capture id.
+    kinds: Vec<Option<Kind>>
+    /// By pattern.
+    predicates: Vec<Vec<Predicate>>
+}
+
+/// The parser, the query cursor and the compiled queries, which are kept for the life of the process.
+pub struct Highlighter {
+    priv parser: TreeParser
+    priv cursor: Cursor
+    /// By grammar name. `.None` marks a grammar that does not load.
+    priv languages: Map<str, Option<Language>>
+}
+
+pub fn Highlighter.new() -> Highlighter needs { C } {
+    let cursor = C.cursor_new()
+    C.cursor_set_match_limit(cursor, MATCHES_MAX)
+    Highlighter { parser: C.parser_new(), cursor, languages: Map.new() }
+}
+
+priv fn text_at(bytes: std.ffi.Ptr<u8>, size: u32) -> str needs { std.Unsafe } {
+    let text: Vec<u8> = Vec.with_capacity(size.to_u64())
+    for at in 0..size.to_u64() { text.push(bytes.read_at(at)) }
+    std.text.from_utf8_lossy(text)
+}
+
+/// Compiles the query of a grammar. A grammar that the runtime rejects or a query that does not compile
+/// is a mistake in the program that the tests catch. At run time the language stays plain.
+priv fn Highlighter.load(h: Highlighter, name: str) -> Option<Language> needs { C, std.Unsafe } {
+    let query_source: Option<std.ffi.Ptr<u8>> = .None
+    let size: u32 = 0
+    let .Some(grammar) = C.language(name, name.len(), mut query_source, mut size) else { return .None }
+    let .Some(source) = query_source else { return .None }
+    if !C.parser_set_language(h.parser, grammar) { return .None }
+    let error_offset: u32 = 0
+    let error_kind: u32 = 0
+    let .Some(query) = C.query_new(grammar, source, size, mut error_offset, mut error_kind) else { return .None }
+    let language = Language { grammar, query, kinds: [], predicates: [] }
+    for id in 0..C.query_capture_count(query) {
+        let capture_name = C.query_capture_name(query, id, mut size)
+        language.kinds.push(kind_find(text_at(capture_name, size)))
+    }
+    for pattern in 0..C.query_pattern_count(query) {
+        let .Some(predicates) = predicates_load(query, pattern) else { return .None }
+        language.predicates.push(predicates)
+    }
+    .Some(language)
+}
+
+/// The text predicates of a pattern, or `.None` when one has the wrong shape. Other predicates, such as
+/// `#set!` and `#is-not? local`, do not filter matches here.
+priv fn predicates_load(query: Query, pattern: u32) -> Option<Vec<Predicate>> needs { C, std.Unsafe } {
+    let predicates: Vec<Predicate> = []
+    let count: u32 = 0
+    let .Some(steps) = C.query_predicates(query, pattern, mut count) else { return .Some(predicates) }
+    let arguments: Vec<PredicateStep> = []
+    for at in 0..count.to_u64() {
+        let step = steps.read_at(at)
+        if step.kind != STEP_DONE {
+            arguments.push(step)
+            continue
+        }
+        if arguments.is_empty() || arguments[0].kind != STEP_STRING { return .None }
+        let name = query_text(query, arguments[0].value_id)
+        let positive = !name.starts_with("not-")
+        // The Lua patterns in the queries are also regular expressions with the same meaning, except
+        // for the ones with `%`.
+        let lua = name.ends_with("lua-match?")
+        let base = if positive { name } else { name[4..].clone() }
+        match base {
+            "eq?" | "any-of?" => {
+                if arguments.len() < 3 || arguments[1].kind != STEP_CAPTURE { return .None }
+                let texts: Vec<str> = []
+                for index in 2..arguments.len() {
+                    if arguments[index].kind == STEP_STRING { texts.push(query_text(query, arguments[index].value_id)) }
+                }
+                let condition: Condition = if texts.is_empty() { .Capture(arguments[2].value_id) } else { .Texts(texts) }
+                predicates.push(Predicate { capture: arguments[1].value_id, positive, condition })
+            }
+            "match?" | "lua-match?" => {
+                if arguments.len() != 3 || arguments[1].kind != STEP_CAPTURE || arguments[2].kind != STEP_STRING { return .None }
+                let source = query_text(query, arguments[2].value_id)
+                if lua && source.contains("%") { return .None }
+                let .Some(regex) = regex_new(source) else { return .None }
+                predicates.push(Predicate { capture: arguments[1].value_id, positive, condition: .Regex(regex) })
+            }
+            _ => {}
+        }
+        arguments.clear()
+    }
+    .Some(predicates)
+}
+
+priv fn query_text(query: Query, id: u32) -> str needs { C, std.Unsafe } {
+    let size: u32 = 0
+    let bytes = C.query_string(query, id, mut size)
+    text_at(bytes, size)
+}
+
+/// Compiles a regular expression with the C library. Queries use the Rust syntax. The enhanced extended
+/// syntax of macOS shares the subset that the queries use, such as `\d`.
+priv fn regex_new(source: str) -> Option<u64> needs { C } {
+    let regex = C.malloc(REGEX_SIZE)
+    provide { std.mem.Arena } {
+        let pattern = std.ffi.CStr.from_str(source) ?? return .None
+        if C.regcomp(regex, pattern, REG_EXTENDED | REG_ENHANCED) != 0 { return .None }
+    }
+    .Some(regex)
+}
+
+// Highlighting.
+
+/// The deadline for the code blocks of a document that starts rendering now.
+pub fn document_deadline() -> u64 needs { C } { C.clock(CLOCK_UPTIME_RAW) + DOCUMENT_TIME_MAX }
+
+/// Highlights the source of one code block. Returns spans that are sorted, do not overlap and lie in the
+/// source, or `.None` when the block is to be shown plain: it is over a limit, the deadline from
+/// `document_deadline` passed, or the language failed to load.
+pub fn Highlighter.highlight(mut h: Highlighter, grammar: str, source: [u8], document_deadline: u64) -> Option<Vec<Span>> needs { C, std.Unsafe } {
+    if source.len() > SOURCE_SIZE_MAX { return .None }
+    if !h.languages.contains(grammar) {
+        let loaded = h.load(grammar)
+        h.languages.insert(grammar.clone(), loaded)
+    }
+    let .Some(entry) = h.languages.get_view(grammar) else { return .None }
+    let .Some(language) = entry else { return .None }
+    let now = C.clock(CLOCK_UPTIME_RAW)
+    if now >= document_deadline { return .None }
+    let deadline = std.num.min(now + BLOCK_TIME_MAX, document_deadline)
+
+    let input = C.malloc(source.len() + 8)
+    std.ffi.MutPtr.from_raw<u64>(input).write(source.len())
+    let _ = C.memcpy(input + 8, source, source.len())
+    defer C.free(input)
+    let _ = C.parser_set_language(h.parser, language.grammar)
+    let options = Options { deadline, progress: C.progress_callback().raw() }
+    let .Some(tree) = C.parser_parse(h.parser, .None, Input { payload: input, read: C.input_read_callback().raw(), encoding: 0, decode: 0 }, options) else {
+        C.parser_reset(h.parser)
+        return .None
+    }
+    defer C.tree_delete(tree)
+    let captures = captures_collect(h.cursor, language, tree, source, options)
+    if C.clock(CLOCK_UPTIME_RAW) >= deadline || C.cursor_exceeded_match_limit(h.cursor) { return .None }
+    spans_resolve(captures ?? return .None)
+}
+
+priv fn captures_collect(cursor: Cursor, language: Language, tree: Tree, source: [u8], options: Options) -> Option<Vec<Span>> needs { C, std.Unsafe } {
+    let captures: Vec<Span> = []
+    C.cursor_exec(cursor, language.query, C.tree_root(tree), options)
+    let found = QueryMatch { id: 0, pattern_index: 0, capture_count: 0, captures: 0 }
+    let capture_index: u32 = 0
+    while C.cursor_next_capture(cursor, mut found, mut capture_index) {
+        if !predicates_hold(language.predicates[found.pattern_index], found, source) {
+            C.cursor_remove_match(cursor, found.id)
+            continue
+        }
+        let capture = found.capture(capture_index.to_u64())
+        let .Some(kind) = language.kinds[capture.index] else { continue }
+        let (start, end) = node_range(capture.node)
+        if start == end { continue }
+        if captures.len() == CAPTURES_MAX { return .None }
+        captures.push(Span { start, end, kind })
+    }
+    .Some(captures)
+}
+
+priv fn QueryMatch.capture(found: QueryMatch, index: u64) -> QueryCapture needs { std.Unsafe } {
+    std.ffi.Ptr.from_raw<QueryCapture>(found.captures).read_at(index)
+}
+
+priv fn node_range(node: TreeNode) -> (u64, u64) needs { C } { (C.node_start(node).to_u64(), C.node_end(node).to_u64()) }
+
+/// Whether the captures of the match so far satisfy the predicates of its pattern.
+priv fn predicates_hold(predicates: [Predicate], found: QueryMatch, source: [u8]) -> bool needs { C, std.Unsafe } {
+    for predicate in predicates {
+        for at in 0..found.capture_count.to_u64() {
+            let capture = found.capture(at)
+            if capture.index != predicate.capture { continue }
+            let (start, end) = node_range(capture.node)
+            let holds = match predicate.condition {
+                .Capture(other) => {
+                    let .Some((other_start, other_end)) = capture_range(found, other) else { continue }
+                    std.bytes.eq(source[start..end], source[other_start..other_end])
+                }
+                .Texts(texts) => texts.any({ text => std.bytes.eq(source[start..end], text) })
+                .Regex(regex) => {
+                    // The source has no terminating zero: the range is passed in the first match.
+                    let range = RegexMatch { start: start.to_i64(), end: end.to_i64() }
+                    C.regexec(regex, source, 1, mut range, REG_STARTEND) == 0
+                }
+            }
+            if holds != predicate.positive { return false }
+        }
+    }
+    true
+}
+
+/// The range of the first capture with the index.
+priv fn capture_range(found: QueryMatch, index: u32) -> Option<(u64, u64)> needs { C, std.Unsafe } {
+    for at in 0..found.capture_count.to_u64() {
+        let capture = found.capture(at)
+        if capture.index == index { return .Some(node_range(capture.node)) }
+    }
+    .None
+}
+
+/// Turns captures into flat spans. A capture inside another one wins over it, as does a later capture of
+/// the same node, which comes from a later query pattern. This is what tree-sitter's own highlighter
+/// does.
+priv fn spans_resolve(move captures: Vec<Span>) -> Option<Vec<Span>> {
+    // The sort is stable: captures of the same range keep the order in which tree-sitter gave them,
+    // which is the order of the query patterns.
+    captures.sort_by { a, b => if a.start != b.start { a.start.cmp(b.start) } else { b.end.cmp(a.end) } }
+    let spans: Vec<Span> = []
+    // The captures around the position, up to which everything is in `spans`.
+    let open: Vec<Span> = []
+    let position: u64 = 0
+    for index in 0..=captures.len() {
+        let next = if index < captures.len() { captures[index].start } else { std.u64.MAX }
+        while open.len() > 0 {
+            let top = open[open.len() - 1]
+            let end = std.num.min(top.end, next)
+            if end > position {
+                span_add(mut spans, Span { start: position, end, kind: top.kind })
+                position = end
+            }
+            if top.end > next { break }
+            open.truncate(open.len() - 1)
+        }
+        if index == captures.len() { break }
+        position = std.num.max(position, next)
+        // Captures are tree nodes, so they nest. This only guards against a node that does not.
+        let end = if open.len() > 0 { std.num.min(captures[index].end, open[open.len() - 1].end) } else { captures[index].end }
+        open.push(Span { end, ..captures[index] })
+    }
+    if spans.len() > SPANS_MAX { .None } else { .Some(spans) }
+}
+
+/// Adds a span, or widens the last one when it is of the same kind and right in front.
+priv fn span_add(mut spans: Vec<Span>, span: Span) {
+    if spans.len() > 0 {
+        let last = spans.len() - 1
+        if spans[last].end == span.start && spans[last].kind == span.kind {
+            spans[last].end = span.end
+            return
+        }
+    }
+    spans.push(span)
+}

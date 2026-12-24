@@ -4,4 +4,8 @@ Package {
     entry: "viewer.main"
     src: "src"
     toolchain: "0.0.21"
+    ffi: Ffi {
+        symbols: ["mmv_*", "ts_*", "regcomp", "regexec", "malloc", "free", "memcpy", "clock_gettime_nsec_np"]
+        macos: Link { libs: ["mini-md-view-tree-sitter"] }
+    }
 }

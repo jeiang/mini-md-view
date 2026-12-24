@@ -1,0 +1,72 @@
+namespace highlight
+
+priv fn spans_of(name: str, source: str) -> Vec<Span> needs { C, std.Unsafe } {
+    let h = Highlighter.new()
+    h.highlight(grammar_find(name) ?? "", source, document_deadline()) ?? []
+}
+
+test "every grammar and its query load" {
+    provide { C, std.Unsafe } {
+        let h = Highlighter.new()
+        for entry in LANGUAGES { assert h.highlight(entry.1, "x", document_deadline() + DOCUMENT_TIME_MAX).is_some() }
+        assert h.highlight("cobol", "x", document_deadline()).is_none()
+    }
+}
+
+test "fence names" {
+    for pair in [("Shell", "bash"), ("c++", "cpp"), ("CC", "cpp"), ("h", "c"), ("jsx", "javascript"), ("TSX", "tsx"), ("yml", "yaml")] {
+        assert grammar_find(pair.0) == .Some(pair.1.clone())
+    }
+    for name in ["cobol", "mermaid", ""] { assert grammar_find(name).is_none() }
+}
+
+test "keywords, strings and comments" {
+    provide { C, std.Unsafe } {
+        assert spans_of("c", "return \"a\"; // c") == [
+            Span { start: 0, end: 6, kind: .Keyword }
+            Span { start: 7, end: 10, kind: .String }
+            Span { start: 12, end: 16, kind: .Comment }
+        ]
+        // `#match?` predicates: only names in capitals are constants.
+        let script = spans_of("javascript", "const AB = 1; let y = AB;")
+        assert script.contains(Span { start: 6, end: 8, kind: .Constant })
+        assert script.contains(Span { start: 18, end: 19, kind: .Variable })
+        assert script.contains(Span { start: 22, end: 24, kind: .Constant })
+    }
+}
+
+test "spans count bytes of non-ASCII text" {
+    provide { C, std.Unsafe } {
+        let spans = spans_of("rust", "fn main() { let s = \"é\"; } // ü")
+        assert spans.contains(Span { start: 20, end: 24, kind: .String })
+        assert spans.contains(Span { start: 28, end: 33, kind: .Comment })
+    }
+}
+
+test "a capture inside another one wins" {
+    let captures: Vec<Span> = [
+        Span { start: 0, end: 10, kind: .String }
+        Span { start: 2, end: 4, kind: .Constant }
+        Span { start: 2, end: 4, kind: .Number }
+        Span { start: 12, end: 13, kind: .Operator }
+        Span { start: 13, end: 14, kind: .Operator }
+    ]
+    assert spans_resolve(move captures) == .Some([
+        Span { start: 0, end: 2, kind: .String }
+        Span { start: 2, end: 4, kind: .Number }
+        Span { start: 4, end: 10, kind: .String }
+        Span { start: 12, end: 14, kind: .Operator }
+    ])
+}
+
+test "limits" {
+    provide { C, std.Unsafe } {
+        let h = Highlighter.new()
+        let source: Vec<u8> = Vec.filled(SOURCE_SIZE_MAX + 1, ' ')
+        assert h.highlight("json", source, document_deadline()).is_none()
+        assert h.highlight("json", source[1..], document_deadline()).is_some()
+        // The deadline passed.
+        assert h.highlight("json", "[1]", 0).is_none()
+        assert h.highlight("json", "[1]", document_deadline()).is_some()
+    }
+}
