@@ -48,7 +48,37 @@ fn attributes_for(font: scene.Font) Id {
     return attributes;
 }
 
+/// Longer texts are measured each time.
+const text_known_length_max = 64;
+
+const TextSize = struct {
+    bytes: [text_known_length_max]u8,
+    length: u8,
+    font: scene.Font,
+    size: cocoa.Size,
+};
+
+/// Sizes of texts that were measured before. Layout measures a label several times, and every
+/// redraw, zoom step and reload measures all labels again. A text can be in one slot only, which
+/// keeps the last text that was measured for it.
+var text_sizes: [4096]?TextSize = @splat(null);
+
 fn text_size(bytes: []const u8, font: scene.Font) cocoa.Size {
+    const slot = &text_sizes[std.hash.Wyhash.hash(@backingInt(font), bytes) % text_sizes.len];
+    if (slot.*) |*known| {
+        if (known.font == font and std.mem.eql(u8, known.bytes[0..known.length], bytes)) {
+            return known.size;
+        }
+    }
+    const size = text_measure(bytes, font);
+    if (bytes.len <= text_known_length_max) {
+        slot.* = .{ .bytes = undefined, .length = @intCast(bytes.len), .font = font, .size = size };
+        @memcpy(slot.*.?.bytes[0..bytes.len], bytes);
+    }
+    return size;
+}
+
+fn text_measure(bytes: []const u8, font: scene.Font) cocoa.Size {
     const size = objc.send(
         cocoa.Size,
         cocoa.string(bytes),
