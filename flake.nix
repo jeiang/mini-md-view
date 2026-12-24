@@ -73,6 +73,14 @@
           # AppKit enables Liquid Glass only for binaries linked against the macOS 26 SDK or newer.
           buildInputs = [ pkgs.apple-sdk_27 ];
         };
+        # The port in blood/.
+        blood = pkgs.mkShell {
+          packages = [ (pkgs.callPackage ./nix/blood.nix { }) ];
+          buildInputs = [
+            pkgs.apple-sdk_27
+            (pkgs.callPackage ./nix/tree-sitter.nix { sources = depsFor pkgs; })
+          ];
+        };
       });
 
       formatter = forAllSystems (pkgs: pkgs.nixfmt);
