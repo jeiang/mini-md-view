@@ -29,6 +29,7 @@ priv struct State {
     note_before: bool = false
 }
 
+@derive(Copy)
 priv struct Composite { state: u32, parent: u32 }
 
 priv struct Transition { source: u32, target: u32, text: str }

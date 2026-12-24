@@ -145,6 +145,7 @@ priv enum Event {
     BlockEnd(u64)
 }
 
+@derive(Copy)
 priv enum Open { Box, Block(u64) }
 
 priv struct Diagram {

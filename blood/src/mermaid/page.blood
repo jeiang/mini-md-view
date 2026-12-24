@@ -79,8 +79,8 @@ pub fn Page.finish(move p: Page) -> scene.Scene {
         point.x += dx
         point.y += dy
     }
-    for index in 0..p.out.commands.len() {
-        p.out.commands[index] = match p.out.commands[index] {
+    for command in mut p.out.commands {
+        command = match command {
             .Rect { rect, radius, fill, stroke, stroke_width, dash } => .Rect { rect: moved(rect, dx, dy), radius, fill, stroke, stroke_width, dash }
             .Ellipse { rect, fill, stroke, stroke_width } => .Ellipse { rect: moved(rect, dx, dy), fill, stroke, stroke_width }
             .Text { origin, anchor, font, color, text } => .Text { origin: scene.Point { x: origin.x + dx, y: origin.y + dy }, anchor, font, color, text }

@@ -76,6 +76,7 @@ pub struct DocumentState {
     images_missing: bool = false
 }
 
+@derive(Copy)
 pub struct TooManyDocuments {}
 
 /// Why a file is not shown.
@@ -342,9 +343,10 @@ pub fn files_changed(stream: EventStream, app: App, _count: u64, _paths: u64, _f
         // A callback can be queued just before its stream stops, and then finds no document.
         let .Some(document) = app.documents().find({ document => document.with({ mut state => state.stream }) == .Some(stream) }) else { return }
         let (known, notice) = document.with { mut state => (state.file.modified, state.notice) }
-        let unchanged = try { file_modified(document.path())? == known } catch { _ => false }
-        if unchanged && notice.is_none() { return }
-        try { document.reload()? } catch {
+        try {
+            if file_modified(document.path())? == known && notice.is_none() { return }
+            document.reload()?
+        } catch {
             error => {
                 document.with { mut state => state.notice = .Some(error) }
                 document.title_update()

@@ -81,6 +81,7 @@ priv struct Token {
 }
 
 /// Turns `text` into tokens in `Parser.tokens`.
+@derive(Copy)
 priv struct Scanner {
     text: Span
     position: u32

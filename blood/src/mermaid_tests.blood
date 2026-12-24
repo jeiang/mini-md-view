@@ -14,12 +14,8 @@ pub fn assert_robust(source: str) needs { scene.Measurer } {
 }
 
 priv fn assert_renders_or_fails(source: str) needs { scene.Measurer } {
-    try {
-        let out = render(source)?
-        assert out.size.width > 0.0 && out.size.height > 0.0
-    } catch {
-        scene.Error.Syntax | scene.Error.Overflow => {}
-    }
+    let size = try { render(source)?.size } catch { scene.Error.Syntax | scene.Error.Overflow => return }
+    assert size.width > 0.0 && size.height > 0.0
 }
 
 /// How rendering the source ends.

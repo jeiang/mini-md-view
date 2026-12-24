@@ -570,6 +570,7 @@ priv fn path_add_rounded(context: Context, bounds: Rect, radius: f64) needs { Qu
 
 // Classes that this program defines.
 
+@derive(Copy)
 priv struct Method { name: std.ffi.CStr, types: std.ffi.CStr, implementation: u64 }
 
 /// Defines and registers a class. With `payload`, its instances have one pointer-sized variable, which

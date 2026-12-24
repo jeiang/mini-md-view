@@ -108,7 +108,6 @@ priv struct Table {
     cells: Vec<Id> = []
 }
 
-@derive(Copy)
 priv struct Paragraph {
     before: f64 = 0.0
     after: f64 = 0.0

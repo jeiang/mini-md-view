@@ -256,7 +256,9 @@ pub fn open_document(app: App, _cmd: Selector, _sender: Option<Id>) { provide { 
 pub fn reload_document(app: App, _cmd: Selector, _sender: Option<Id>) {
     provide { Frameworks, std.Unsafe, std.sys.SystemFs } {
         let .Some(document) = app.document_current() else { return }
-        try { document.reload()? } catch { _ => alert_show("The document could not be reloaded.", "The file is missing or is no longer text.") }
+        try { document.reload()? } catch {
+            LoadError.Unreadable | LoadError.TooLarge | LoadError.NotText => alert_show("The document could not be reloaded.", "The file is missing or is no longer text.")
+        }
     }
 }
 
