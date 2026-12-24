@@ -49,9 +49,9 @@ priv struct Parser {
 
 priv fn parse(source: view str) -> Parser fails { scene.Error } {
     let p = Parser { states: [], state_indexes: Map.new(), transitions: [], composites: [], scopes: [] }
-    let statements = graph.statements(source)
+    let statements = mermaid.statements(source)
     if statements.is_empty() { fail .Syntax }
-    if !graph.word_is(statements[0], "stateDiagram") && !graph.word_is(statements[0], "stateDiagram-v2") { fail .Syntax }
+    if !mermaid.word_is(statements[0], "stateDiagram") && !mermaid.word_is(statements[0], "stateDiagram-v2") { fail .Syntax }
     let index: u64 = 1
     while index < statements.len() {
         p.statement_parse(statements, mut index)?
@@ -71,16 +71,16 @@ priv fn Parser.statement_parse(mut p: Parser, statements: Vec<view str>, mut ind
         p.scopes.truncate(p.scopes.len() - 1)
         return
     }
-    if graph.word_is(text, "direction") {
-        let direction = graph.Direction.parse(graph.trim(text["direction".len()..])) ?? fail scene.Error.Syntax
+    if mermaid.word_is(text, "direction") {
+        let direction = graph.Direction.parse(mermaid.trim(text["direction".len()..])) ?? fail scene.Error.Syntax
         // Composite states share the diagram direction: the engine lays out one graph.
         if p.scopes.is_empty() { p.direction = direction }
         return
     }
-    for word in IGNORED_WORDS { if graph.word_is(text, word) { return } }
+    for word in IGNORED_WORDS { if mermaid.word_is(text, word) { return } }
     if text == "--" { return }
-    if graph.word_is(text, "note") { return p.note_parse(statements, mut index)? }
-    if graph.word_is(text, "state") { return p.declaration_parse(graph.trim(text["state".len()..]))? }
+    if mermaid.word_is(text, "note") { return p.note_parse(statements, mut index)? }
+    if mermaid.word_is(text, "state") { return p.declaration_parse(mermaid.trim(text["state".len()..]))? }
     if std.text.find_sub_in(text, 0, text.len(), "-->") is .Some(arrow) { return p.transition_parse(text, arrow)? }
     let colon = std.text.find_byte_in(text, 0, text.len(), ':')
     if colon == text.len() || text.matches_at(colon, ":::") {
@@ -88,7 +88,7 @@ priv fn Parser.statement_parse(mut p: Parser, statements: Vec<view str>, mut ind
         return
     }
     let state = p.state_get(text[..colon])?
-    let description = graph.trim(text[colon + 1..])
+    let description = mermaid.trim(text[colon + 1..])
     if description.is_empty() { return }
     if p.description_count == DESCRIPTIONS_MAX { fail .Overflow }
     p.description_count += 1
@@ -102,12 +102,12 @@ priv fn Parser.transition_parse(mut p: Parser, text: view str, arrow: u64) fails
     let target = p.endpoint_get(rest[..colon], .End)?
     let label: view str = if colon < rest.len() { rest[colon + 1..] } else { rest[..0] }
     if p.transitions.len() == TRANSITIONS_MAX { fail .Overflow }
-    p.transitions.push(Transition { source, target, text: graph.unquote(label).to_owned() })
+    p.transitions.push(Transition { source, target, text: mermaid.unquote(label).to_owned() })
 }
 
 /// `[*]` is the start of the current scope as a source, and its end as a target.
 priv fn Parser.endpoint_get(mut p: Parser, text: view str, kind: Kind) -> u32 fails { scene.Error } {
-    let trimmed = graph.trim(text)
+    let trimmed = mermaid.trim(text)
     if trimmed != "[*]" { return p.state_get(trimmed)? }
     let current = p.scope_current()
     for index in 0..p.states.len() {
@@ -134,20 +134,20 @@ priv fn Parser.state_add(mut p: Parser, id: view str, kind: Kind) -> u32 fails {
 /// `state "Name" as id`, `state id <<choice>>`, and `state id {` to open a composite.
 priv fn Parser.declaration_parse(mut p: Parser, text: view str) fails { scene.Error } {
     let opens = text.ends_with("{")
-    let rest: view str = if opens { graph.trim(text[..text.len() - 1]) } else { text }
+    let rest: view str = if opens { mermaid.trim(text[..text.len() - 1]) } else { text }
     let name: view str = rest[..0]
     let named = rest.starts_with("\"")
     if named {
         let close = std.text.find_sub_in(rest, 1, rest.len(), "\"") ?? fail scene.Error.Syntax
         name = rest[1..close]
-        rest = graph.trim(rest[close + 1..])
-        if !graph.word_is(rest, "as") { fail .Syntax }
-        rest = graph.trim(rest["as".len()..])
+        rest = mermaid.trim(rest[close + 1..])
+        if !mermaid.word_is(rest, "as") { fail .Syntax }
+        rest = mermaid.trim(rest["as".len()..])
     }
     let end: u64 = 0
-    while end < rest.len() && !graph.is_blank(rest.byte(end)) { end += 1 }
+    while end < rest.len() && !mermaid.is_blank(rest.byte(end)) { end += 1 }
     let state = p.state_get(rest[..end])?
-    let kind = stereotype_parse(graph.trim(rest[end..]))?
+    let kind = stereotype_parse(mermaid.trim(rest[end..]))?
     if named { p.states[state].name = name.to_owned() }
     if kind != .Normal { p.states[state].kind = kind }
     if opens { p.composite_open(state)? }
@@ -166,13 +166,13 @@ priv fn Parser.composite_open(mut p: Parser, state: u32) fails { scene.Error } {
 
 /// `note left of id : text`, or a block of lines that ends at `end note`.
 priv fn Parser.note_parse(mut p: Parser, statements: Vec<view str>, mut index: u64) fails { scene.Error } {
-    let rest = graph.trim(statements[index]["note".len()..])
+    let rest = mermaid.trim(statements[index]["note".len()..])
     // Floating notes (`note "text" as N`) have no state to sit beside: they are skipped.
     if rest.starts_with("\"") { return }
-    let before = graph.word_is(rest, "left")
-    if !before && !graph.word_is(rest, "right") { fail .Syntax }
-    rest = graph.trim(rest[(if before { "left".len() } else { "right".len() })..])
-    if !graph.word_is(rest, "of") { fail .Syntax }
+    let before = mermaid.word_is(rest, "left")
+    if !before && !mermaid.word_is(rest, "right") { fail .Syntax }
+    rest = mermaid.trim(rest[(if before { "left".len() } else { "right".len() })..])
+    if !mermaid.word_is(rest, "of") { fail .Syntax }
     rest = rest["of".len()..]
     let colon = std.text.find_byte_in(rest, 0, rest.len(), ':')
     let state = p.state_get(rest[..colon])?
@@ -183,7 +183,7 @@ priv fn Parser.note_parse(mut p: Parser, statements: Vec<view str>, mut index: u
         p.states[state].note_before = before
     }
     if colon < rest.len() {
-        p.states[state].note.push(graph.trim(rest[colon + 1..]).to_owned())
+        p.states[state].note.push(mermaid.trim(rest[colon + 1..]).to_owned())
         return
     }
     index += 1
@@ -197,17 +197,17 @@ priv fn Parser.note_parse(mut p: Parser, statements: Vec<view str>, mut index: u
 
 /// A state id, without a `:::class` suffix.
 priv fn identifier_parse(text: view str) -> view str fails { scene.Error } {
-    let id = suffix_drop(graph.trim(text))
+    let id = suffix_drop(mermaid.trim(text))
     if id.is_empty() { fail .Syntax }
     for at in 0..id.len() {
-        if !graph.identifier_char(id.byte(at)) && id.byte(at) != '.' { fail .Syntax }
+        if !mermaid.identifier_char(id.byte(at)) && id.byte(at) != '.' { fail .Syntax }
     }
     id
 }
 
 priv fn suffix_drop(text: view str) -> view str {
     let .Some(end) = std.text.find_sub_in(text, 0, text.len(), ":::") else { return text }
-    graph.trim(text[..end])
+    mermaid.trim(text[..end])
 }
 
 priv fn stereotype_parse(text: view str) -> Kind fails { scene.Error } {

@@ -1,0 +1,855 @@
+/// Mermaid sequence diagrams: participants with lifelines, messages, notes, activations, and block
+/// frames such as `loop` and `alt`.
+///
+/// Layout runs in three passes over the parsed events. The first finds the minimum distance between
+/// every pair of columns from the labels that sit between them, and places the columns. The second
+/// finds the horizontal extent of every block frame. The third walks down the page and adds commands.
+/// Lifelines, activation bars, and backgrounds must sit under the messages drawn later, so their
+/// places are reserved up front and filled once their extent is known.
+namespace sequence
+
+priv const PARTICIPANTS_MAX: u64 = 32
+priv const EVENTS_MAX: u64 = 2048
+priv const BLOCKS_MAX: u64 = 256
+priv const BOXES_MAX: u64 = 16
+priv const DEPTH_MAX: u64 = 16
+priv const ACTIVATION_DEPTH_MAX: u64 = 8
+priv const NUMBER_MAX: u32 = 999_999
+
+priv const PARTICIPANT_PADDING_X: f32 = 16.0
+priv const PARTICIPANT_PADDING_Y: f32 = 10.0
+priv const PARTICIPANT_WIDTH_MIN: f32 = 88.0
+priv const PARTICIPANT_GAP: f32 = 40.0
+priv const ACTOR_FIGURE_HEIGHT: f32 = 40.0
+priv const ACTOR_LABEL_GAP: f32 = 4.0
+priv const BOX_PADDING: f32 = 12.0
+priv const BOX_LABEL_GAP: f32 = 8.0
+priv const TITLE_GAP: f32 = 16.0
+priv const MESSAGE_PADDING: f32 = 16.0
+priv const MESSAGE_TEXT_GAP: f32 = 4.0
+priv const EVENT_GAP: f32 = 14.0
+priv const SELF_WIDTH: f32 = 34.0
+priv const SELF_HEIGHT: f32 = 22.0
+priv const NOTE_PADDING_X: f32 = 10.0
+priv const NOTE_PADDING_Y: f32 = 7.0
+priv const NOTE_GAP: f32 = 10.0
+priv const NOTE_OVERHANG: f32 = 14.0
+priv const FRAME_MARGIN: f32 = 12.0
+priv const FRAME_GAP: f32 = 12.0
+priv const FRAME_TAB_PADDING: f32 = 8.0
+priv const FRAME_TAB_NOTCH: f32 = 6.0
+priv const FRAME_HEADER_HEIGHT_MIN: f32 = 22.0
+priv const FRAME_LABEL_GAP: f32 = 8.0
+priv const BAR_WIDTH: f32 = 10.0
+priv const BAR_OFFSET: f32 = 5.0
+priv const BAR_HEIGHT_MIN: f32 = 10.0
+priv const BADGE_RADIUS: f32 = 9.0
+priv const LIFELINE_END_GAP: f32 = 16.0
+
+/// A text of one or more lines, which `<br>` tags separate. An empty text has no lines.
+priv struct Label { lines: Vec<Line>, size: scene.Size, font: scene.Font }
+
+priv struct Line { text: str, size: scene.Size }
+
+priv fn Label.new(text: view str, font: scene.Font) -> Label needs { scene.Measurer } {
+    let label = Label { lines: [], size: scene.Size {}, font }
+    let start: u64 = 0
+    while !text.is_empty() {
+        let (end, next) = mermaid.break_find(text, start, false)
+        let line = mermaid.trim(text[start..end]).to_owned()
+        let size = scene.Measurer.measure(line, font)
+        label.size.width = label.size.width.max(size.width)
+        label.size.height += size.height
+        label.lines.push(Line { text: line, size })
+        if end == text.len() { break }
+        start = next
+    }
+    label
+}
+
+/// Adds the lines from `top` down, anchored at `x`.
+priv fn Label.draw(label: Label, mut sheet: page.Page, x: f32, top: f32, anchor: scene.Anchor) {
+    let y = top
+    for line in label.lines {
+        if !line.text.is_empty() {
+            sheet.text_add(line.text, line.size, scene.Point { x, y: y + line.size.height / 2.0 }, page.TextStyle { anchor, font: label.font })
+        }
+        y += line.size.height
+    }
+}
+
+priv struct Participant {
+    id: str
+    label: Label
+    actor: bool = false
+    /// The index of the box around it.
+    box: Option<u64> = .None
+}
+
+@derive(Copy)
+priv struct Arrow { dash: scene.Dash, head_start: scene.Head, head_end: scene.Head }
+
+/// Arrow tokens, longest first wherever one token is a prefix of another.
+priv const ARROWS: [(str, Arrow); 10] = [
+    ("<<-->>", Arrow { dash: .Dashed, head_start: .Arrow, head_end: .Arrow })
+    ("<<->>", Arrow { dash: .Solid, head_start: .Arrow, head_end: .Arrow })
+    ("-->>", Arrow { dash: .Dashed, head_start: .None, head_end: .Arrow })
+    ("--x", Arrow { dash: .Dashed, head_start: .None, head_end: .Cross })
+    ("--)", Arrow { dash: .Dashed, head_start: .None, head_end: .ArrowOpen })
+    ("-->", Arrow { dash: .Dashed, head_start: .None, head_end: .None })
+    ("->>", Arrow { dash: .Solid, head_start: .None, head_end: .Arrow })
+    ("-x", Arrow { dash: .Solid, head_start: .None, head_end: .Cross })
+    ("-)", Arrow { dash: .Solid, head_start: .None, head_end: .ArrowOpen })
+    ("->", Arrow { dash: .Solid, head_start: .None, head_end: .None })
+]
+
+priv struct Message {
+    source: u64
+    target: u64
+    text: Label
+    arrow: Arrow
+    activate_target: bool
+    /// Zero when autonumbering is off.
+    number: u32
+}
+
+@derive(Copy, Eq, Show)
+priv enum Placement { Left, Right, Over }
+
+priv struct Note {
+    placement: Placement
+    first: u64
+    /// Equal to `first` unless the note spans participants (`over A,B`).
+    last: u64
+    text: Label
+}
+
+@derive(Copy, Eq, Show)
+priv enum BlockKind { Loop, Alt, Opt, Par, Critical, Break, Rect }
+
+/// The keyword of each block, and the one that separates its sections if it has sections.
+priv const BLOCK_WORDS: [(str, BlockKind, str); 7] = [
+    ("loop", .Loop, ""), ("alt", .Alt, "else"), ("opt", .Opt, ""), ("par", .Par, "and"), ("critical", .Critical, "option"), ("break", .Break, "")
+    ("rect", .Rect, "")
+]
+
+priv struct Block { kind: BlockKind, label: Label }
+
+priv enum Event {
+    Message(Message)
+    Note(Note)
+    Activate(u64)
+    Deactivate(u64)
+    BlockStart(u64)
+    BlockDivider { block: u64, label: Label }
+    BlockEnd(u64)
+}
+
+priv enum Open { Box, Block(u64) }
+
+priv struct Diagram {
+    title: Label
+    participants: Vec<Participant>
+    boxes: Vec<Label>
+    blocks: Vec<Block>
+    events: Vec<Event>
+    /// The number of activation bars, which is known before layout so that their places can be
+    /// reserved.
+    activation_count: u64 = 0
+
+    /// The open blocks and box, outermost first. A box is only at the top level.
+    stack: Vec<Open>
+    autonumber: bool = false
+    number_next: u32 = 1
+    number_step: u32 = 1
+}
+
+priv fn parse(source: view str) -> Diagram needs { scene.Measurer } fails { scene.Error } {
+    let lines = mermaid.lines(source)
+    if lines.is_empty() || !lines[0].eq_ignore_ascii_case("sequenceDiagram") { fail .Syntax }
+    let d = Diagram { title: Label.new("", .Bold), participants: [], boxes: [], blocks: [], events: [], stack: [] }
+    for index in 1..lines.len() { d.statement_parse(lines[index])? }
+    if !d.stack.is_empty() || d.participants.is_empty() { fail .Syntax }
+    d
+}
+
+/// The rest of the line, trimmed, when it starts with the word in front of a blank or the end. Mermaid
+/// ignores the case of keywords.
+priv fn keyword_strip(line: view str, word: str) -> Option<view str> from { line } {
+    if line.len() < word.len() || !std.bytes.eq_ignore_ascii_case(line, 0, word.len(), word) { return .None }
+    if line.len() > word.len() && !mermaid.is_blank(line.byte(word.len())) { return .None }
+    .Some(mermaid.trim(line[word.len()..]))
+}
+
+priv fn Diagram.event_add(mut d: Diagram, move event: Event) fails { scene.Error } {
+    if d.events.len() == EVENTS_MAX { fail .Overflow }
+    d.events.push(event)
+}
+
+/// Returns the index of the participant with the given id, creating it on first use.
+priv fn Diagram.participant_get(mut d: Diagram, text: view str) -> u64 needs { scene.Measurer } fails { scene.Error } {
+    let id = mermaid.unquote(text)
+    if id.is_empty() { fail .Syntax }
+    if d.participants.find_index({ participant => participant.id == id }) is .Some(index) { return index }
+    if d.participants.len() == PARTICIPANTS_MAX { fail .Overflow }
+    d.participants.push(Participant { id: id.to_owned(), label: Label.new(id, .Regular) })
+    d.participants.len() - 1
+}
+
+priv fn Diagram.statement_parse(mut d: Diagram, line: view str) needs { scene.Measurer } fails { scene.Error } {
+    if line.len() >= 5 && std.bytes.eq_ignore_ascii_case(line, 0, 5, "title") {
+        let rest = mermaid.trim(line[5..])
+        let title = keyword_strip(line, "title")
+        if rest.starts_with(":") { title = .Some(mermaid.trim(rest[1..])) }
+        if title is .Some(text) {
+            d.title = Label.new(text, .Bold)
+            return
+        }
+    }
+    if keyword_strip(line, "autonumber") is .Some(rest) { return d.autonumber_parse(rest)? }
+    if keyword_strip(line, "create") is .Some(rest) {
+        if !d.declaration_parse(rest)? { fail .Syntax }
+        return
+    }
+    if d.declaration_parse(line)? { return }
+    if keyword_strip(line, "destroy").is_some() { return }
+    if keyword_strip(line, "box") is .Some(rest) { return d.box_parse(rest)? }
+    if keyword_strip(line, "end") is .Some(rest) {
+        if !rest.is_empty() { fail .Syntax }
+        return d.end_parse()?
+    }
+    if keyword_strip(line, "activate") is .Some(rest) {
+        let participant = d.participant_get(rest)?
+        d.activation_count += 1
+        return d.event_add(.Activate(participant))?
+    }
+    if keyword_strip(line, "deactivate") is .Some(rest) {
+        let participant = d.participant_get(rest)?
+        return d.event_add(.Deactivate(participant))?
+    }
+    if keyword_strip(line, "note") is .Some(rest) { return d.note_parse(rest)? }
+    if d.block_parse(line)? { return }
+    for word in ["link", "links", "properties", "details"] { if keyword_strip(line, word).is_some() { return } }
+    d.message_parse(line)?
+}
+
+/// Parses `participant A`, `participant A as Alias`, and the same with `actor`. Returns false for any
+/// other line.
+priv fn Diagram.declaration_parse(mut d: Diagram, line: view str) -> bool needs { scene.Measurer } fails { scene.Error } {
+    let as_participant = keyword_strip(line, "participant")
+    let .Some(rest) = (if as_participant.is_some() { as_participant } else { keyword_strip(line, "actor") }) else { return false }
+    let alias = std.text.find_sub_in(rest, 0, rest.len(), " as ")
+    let index = d.participant_get(rest[..alias ?? rest.len()])?
+    d.participants[index].actor = as_participant.is_none()
+    if alias is .Some(at) { d.participants[index].label = Label.new(mermaid.unquote(rest[at + 4..]), .Regular) }
+    if d.stack.len() > 0 && d.stack[0] is .Box && d.participants[index].box.is_none() { d.participants[index].box = .Some(d.boxes.len() - 1) }
+    true
+}
+
+priv fn Diagram.autonumber_parse(mut d: Diagram, rest: view str) fails { scene.Error } {
+    d.autonumber = !rest.eq_ignore_ascii_case("off")
+    if !d.autonumber { return }
+    let words = std.text.words_views(rest)
+    if words.len() > 2 { fail .Syntax }
+    if words.len() > 0 { d.number_next = std.num.parse_u32(words[0].to_owned()) ?? fail scene.Error.Syntax }
+    if words.len() > 1 { d.number_step = std.num.parse_u32(words[1].to_owned()) ?? fail scene.Error.Syntax }
+    if d.number_next > NUMBER_MAX || d.number_step > NUMBER_MAX { fail .Overflow }
+}
+
+priv fn Diagram.box_parse(mut d: Diagram, rest: view str) needs { scene.Measurer } fails { scene.Error } {
+    if !d.stack.is_empty() { fail .Syntax }
+    if d.boxes.len() == BOXES_MAX { fail .Overflow }
+    d.boxes.push(Label.new(mermaid.unquote(color_strip(rest)), .Bold))
+    d.stack.push(.Box)
+}
+
+priv fn Diagram.end_parse(mut d: Diagram) fails { scene.Error } {
+    let .Some(open) = d.stack.try_pop() else { fail .Syntax }
+    if open is .Block(block) { d.event_add(.BlockEnd(block))? }
+}
+
+/// Parses the start or a section of a block. Returns false for any other line.
+priv fn Diagram.block_parse(mut d: Diagram, line: view str) -> bool needs { scene.Measurer } fails { scene.Error } {
+    for index in 0..BLOCK_WORDS.len() {
+        if keyword_strip(line, BLOCK_WORDS[index].0) is .Some(text) {
+            d.block_open(BLOCK_WORDS[index].1, text)?
+            return true
+        }
+    }
+    for index in 0..BLOCK_WORDS.len() {
+        if BLOCK_WORDS[index].2.is_empty() { continue }
+        if keyword_strip(line, BLOCK_WORDS[index].2) is .Some(text) {
+            d.block_divide(BLOCK_WORDS[index].1, text)?
+            return true
+        }
+    }
+    false
+}
+
+priv fn Diagram.block_open(mut d: Diagram, kind: BlockKind, text: view str) needs { scene.Measurer } fails { scene.Error } {
+    if d.stack.len() == DEPTH_MAX || d.blocks.len() == BLOCKS_MAX { fail .Overflow }
+    let block = d.blocks.len()
+    // A `rect` takes a color, which the semantic palette replaces.
+    let label: view str = if kind is .Rect { text[..0] } else { text }
+    d.blocks.push(Block { kind, label: Label.new(label, .Regular) })
+    d.stack.push(.Block(block))
+    d.event_add(.BlockStart(block))?
+}
+
+priv fn Diagram.block_divide(mut d: Diagram, kind: BlockKind, text: view str) needs { scene.Measurer } fails { scene.Error } {
+    if d.stack.is_empty() { fail .Syntax }
+    let .Block(block) = d.stack[d.stack.len() - 1] else { fail .Syntax }
+    if d.blocks[block].kind != kind { fail .Syntax }
+    d.event_add(.BlockDivider { block, label: Label.new(text, .Regular) })?
+}
+
+priv fn Diagram.note_parse(mut d: Diagram, rest: view str) needs { scene.Measurer } fails { scene.Error } {
+    let placement: Placement = .Over
+    let of = keyword_strip(rest, "over")
+    if keyword_strip(rest, "left") is .Some(after) {
+        placement = .Left
+        of = keyword_strip(after, "of")
+    } else if keyword_strip(rest, "right") is .Some(after) {
+        placement = .Right
+        of = keyword_strip(after, "of")
+    }
+    let .Some(participants) = of else { fail .Syntax }
+    let colon = std.text.find_byte_in(participants, 0, participants.len(), ':')
+    if colon == participants.len() { fail .Syntax }
+    let names: view str = participants[..colon]
+    let comma = std.text.find_byte_in(names, 0, names.len(), ',')
+    if comma < names.len() && placement != .Over { fail .Syntax }
+    let a = d.participant_get(names[..comma])?
+    let b = if comma < names.len() { d.participant_get(names[comma + 1..])? } else { a }
+    let text = Label.new(mermaid.trim(participants[colon + 1..]), .Regular)
+    d.event_add(.Note(Note { placement, first: std.num.min(a, b), last: std.num.max(a, b), text }))?
+}
+
+priv fn Diagram.message_parse(mut d: Diagram, line: view str) needs { scene.Measurer } fails { scene.Error } {
+    let colon = std.text.find_byte_in(line, 0, line.len(), ':')
+    let .Some(found) = arrow_find(line[..colon]) else { fail .Syntax }
+    let source = d.participant_get(line[..found.0])?
+    let target_text = mermaid.trim(line[found.0 + ARROWS[found.1].0.len()..colon])
+    let activate_target = target_text.starts_with("+")
+    let deactivate_source = target_text.starts_with("-")
+    if activate_target || deactivate_source { target_text = target_text[1..] }
+    let target = d.participant_get(target_text)?
+    let text: view str = if colon < line.len() { mermaid.trim(line[colon + 1..]) } else { line[..0] }
+    if activate_target { d.activation_count += 1 }
+    let number: u32 = 0
+    if d.autonumber {
+        number = d.number_next
+        d.number_next += d.number_step
+        if d.number_next > NUMBER_MAX { fail .Overflow }
+    }
+    d.event_add(.Message(Message { source, target, text: Label.new(text, .Regular), arrow: ARROWS[found.1].1, activate_target, number }))?
+    if deactivate_source { d.event_add(.Deactivate(source))? }
+}
+
+/// Finds the leftmost arrow token, and returns where it starts and its index in `ARROWS`. Participant
+/// names may contain dashes that start no arrow.
+priv fn arrow_find(text: view str) -> Option<(u64, u64)> {
+    for start in 0..text.len() {
+        if text.byte(start) != '-' && text.byte(start) != '<' { continue }
+        for index in 0..ARROWS.len() { if text.matches_at(start, ARROWS[index].0) { return .Some((start, index)) } }
+    }
+    .None
+}
+
+priv const COLOR_NAMES: [str; 19] = [
+    "transparent", "aqua", "black", "blue", "gray", "grey", "green", "orange", "pink", "purple", "red", "white", "yellow", "teal", "lightblue"
+    "lightgreen", "lightyellow", "lightgrey", "lightgray"
+]
+
+/// Box colors are replaced by the semantic palette, so a leading color is skipped.
+priv fn color_strip(text: view str) -> view str {
+    if text.len() >= 3 && (std.bytes.eq_ignore_ascii_case(text, 0, 3, "rgb") || std.bytes.eq_ignore_ascii_case(text, 0, 3, "hsl")) {
+        let close = std.text.find_byte_in(text, 0, text.len(), ')')
+        return if close < text.len() { mermaid.trim(text[close + 1..]) } else { text }
+    }
+    let end: u64 = 0
+    while end < text.len() && !mermaid.is_blank(text.byte(end)) { end += 1 }
+    let word: view str = text[..end]
+    let color = word.len() > 1 && word.starts_with("#")
+    for name in COLOR_NAMES { if word.eq_ignore_ascii_case(name) { color = true } }
+    if color { mermaid.trim(text[end..]) } else { text }
+}
+
+// Layout.
+
+/// A horizontal range. It starts empty.
+@derive(Copy)
+priv struct Extent { left: f32 = std.f32.INFINITY, right: f32 = std.f32.NEG_INFINITY }
+
+priv fn Extent.add(mut e: Extent, left: f32, right: f32) {
+    e.left = e.left.min(left)
+    e.right = e.right.max(right)
+}
+
+/// An open activation bar: its place among the commands, and where it starts.
+@derive(Copy)
+priv struct Activation { slot: u64, top: f32 }
+
+priv struct Layout {
+    sheet: page.Page
+    /// Column centers and widths.
+    x: Vec<f32>
+    width: Vec<f32>
+    /// The minimum distance between the centers of columns `i < j`, at `i * columns + j`.
+    span: Vec<f32>
+    rect_height: f32 = 0.0
+    header_height: f32 = 0.0
+    block_extent: Vec<Extent>
+    block_top: Vec<f32>
+    /// The first place of the boxes, the `rect` blocks, the lifelines, and the activation bars. The last
+    /// is the next free one.
+    box_slots: u64 = 0
+    rect_slots: u64 = 0
+    lifeline_slots: u64 = 0
+    bar_slot_next: u64 = 0
+    /// The open activation bars of every participant.
+    stacks: Vec<Vec<Activation>>
+    y: f32 = 0.0
+    line_y_last: f32 = 0.0
+    lifeline_top: f32 = 0.0
+    boxes_top: f32 = 0.0
+    previous_was_message: bool = false
+}
+
+pub fn render(source: view str) -> scene.Scene needs { scene.Measurer } fails { scene.Error } {
+    let d = parse(source)?
+    let l = Layout { sheet: page.Page.new(), x: [], width: [], span: [], block_extent: [], block_top: [], stacks: [] }
+    l.columns_measure(d)
+    l.spans_measure(d)
+    l.columns_place()
+    l.blocks_measure(d)
+    l.slots_reserve(d)
+    l.header_top_draw(d)
+    for event in d.events {
+        l.event_draw(d, event)?
+        l.previous_was_message = event is .Message(_)
+    }
+    l.footer_draw(d)?
+    page.Page.finish(move l.sheet)
+}
+
+priv fn Layout.columns_measure(mut l: Layout, d: Diagram) {
+    let actor_height: f32 = 0.0
+    for participant in d.participants {
+        let size = participant.label.size
+        if participant.actor {
+            l.width.push(size.width.max(PARTICIPANT_WIDTH_MIN))
+            actor_height = actor_height.max(ACTOR_FIGURE_HEIGHT + ACTOR_LABEL_GAP + size.height)
+        } else {
+            l.width.push((size.width + 2.0 * PARTICIPANT_PADDING_X).max(PARTICIPANT_WIDTH_MIN))
+            l.rect_height = l.rect_height.max(size.height + 2.0 * PARTICIPANT_PADDING_Y)
+        }
+    }
+    l.header_height = l.rect_height.max(actor_height)
+}
+
+priv fn Layout.span_require(mut l: Layout, a: u64, b: u64, distance: f32) {
+    let index = std.num.min(a, b) * l.width.len() + std.num.max(a, b)
+    l.span[index] = l.span[index].max(distance)
+}
+
+priv fn Layout.spans_measure(mut l: Layout, d: Diagram) {
+    let count = l.width.len()
+    l.span = Vec.filled(count * count, 0.0)
+    for j in 1..count {
+        let gap = PARTICIPANT_GAP + (if d.participants[j - 1].box != d.participants[j].box { 2.0 * BOX_PADDING } else { 0.0 })
+        l.span_require(j - 1, j, (l.width[j - 1] + l.width[j]) / 2.0 + gap)
+    }
+    for event in d.events {
+        match event {
+            .Message(message) => l.message_span(message)
+            .Note(note) => l.note_span(note)
+            _ => {}
+        }
+    }
+}
+
+priv fn badge_width(message: Message) -> f32 { if message.number > 0 { 2.0 * BADGE_RADIUS } else { 0.0 } }
+
+priv fn Layout.message_span(mut l: Layout, message: Message) {
+    let width = message.text.size.width
+    let badge = badge_width(message)
+    if message.source != message.target {
+        l.span_require(message.source, message.target, width + 2.0 * MESSAGE_PADDING + badge + BAR_WIDTH)
+    } else if message.source + 1 < l.width.len() {
+        let reach = (width + MESSAGE_TEXT_GAP + badge).max(SELF_WIDTH)
+        l.span_require(message.source, message.source + 1, reach + BAR_WIDTH + MESSAGE_PADDING)
+    }
+}
+
+priv fn Layout.note_span(mut l: Layout, note: Note) {
+    let width = note.text.size.width + 2.0 * NOTE_PADDING_X
+    let has_left = note.first > 0
+    let has_right = note.first + 1 < l.width.len()
+    match note.placement {
+        .Right => if has_right { l.span_require(note.first, note.first + 1, width + 2.0 * NOTE_GAP) }
+        .Left => if has_left { l.span_require(note.first - 1, note.first, width + 2.0 * NOTE_GAP) }
+        .Over => {
+            if note.first != note.last { return l.span_require(note.first, note.last, width - 2.0 * NOTE_OVERHANG) }
+            if has_left { l.span_require(note.first - 1, note.first, width / 2.0 + NOTE_GAP) }
+            if has_right { l.span_require(note.first, note.first + 1, width / 2.0 + NOTE_GAP) }
+        }
+    }
+}
+
+/// Places columns left to right. Every requirement links a column to one on its left, so a single pass
+/// finds the narrowest placement that satisfies all of them.
+priv fn Layout.columns_place(mut l: Layout) {
+    let count = l.width.len()
+    l.x.push(0.0)
+    for j in 1..count {
+        let x = l.x[j - 1]
+        for i in 0..j { x = x.max(l.x[i] + l.span[i * count + j]) }
+        l.x.push(x)
+    }
+}
+
+/// The x of the side of the participant's innermost activation bar that faces `toward_x`, or the
+/// lifeline when it has no activation.
+priv fn Layout.edge_x(l: Layout, participant: u64, toward_x: f32) -> f32 {
+    let center = l.x[participant]
+    let depth = l.stacks[participant].len()
+    if depth == 0 { return center }
+    let left = bar_left(center, depth - 1)
+    if toward_x > center { left + BAR_WIDTH } else { left }
+}
+
+priv fn bar_left(center: f32, depth: u64) -> f32 { center - BAR_WIDTH / 2.0 + depth.to_f32() * BAR_OFFSET }
+
+priv fn Layout.note_extent(l: Layout, note: Note) -> Extent {
+    let width = note.text.size.width + 2.0 * NOTE_PADDING_X
+    let first = l.x[note.first]
+    match note.placement {
+        .Right => Extent { left: first + NOTE_GAP, right: first + NOTE_GAP + width }
+        .Left => Extent { left: first - NOTE_GAP - width, right: first - NOTE_GAP }
+        .Over => {
+            let last = l.x[note.last]
+            let middle = (first + last) / 2.0
+            let span = width.max(last - first + 2.0 * NOTE_OVERHANG)
+            Extent { left: middle - span / 2.0, right: middle + span / 2.0 }
+        }
+    }
+}
+
+priv fn Layout.message_extent(l: Layout, message: Message) -> Extent {
+    let width = message.text.size.width
+    let source = l.x[message.source]
+    let target = l.x[message.target]
+    if message.source == message.target {
+        let reach = (width + MESSAGE_TEXT_GAP + badge_width(message)).max(SELF_WIDTH)
+        return Extent { left: source - BAR_WIDTH, right: source + BAR_WIDTH + reach }
+    }
+    let middle = (source + target) / 2.0
+    let extent = Extent { left: source.min(target) - BAR_WIDTH, right: source.max(target) + BAR_WIDTH }
+    extent.add(middle - width / 2.0, middle + width / 2.0)
+    extent
+}
+
+/// Finds the horizontal extent of every frame from the content inside it.
+priv fn Layout.blocks_measure(mut l: Layout, d: Diagram) needs { scene.Measurer } {
+    l.block_extent = Vec.filled(d.blocks.len(), Extent {})
+    l.block_top = Vec.filled(d.blocks.len(), 0.0)
+    let bracket_width = scene.Measurer.measure("[]", .Regular).width
+    // The open blocks: the extent of the content so far, and the width of the widest divider.
+    let open: Vec<(Extent, f32)> = []
+    for event in d.events {
+        let content = match event {
+            .Message(message) => l.message_extent(message)
+            .Note(note) => l.note_extent(note)
+            .BlockStart(_) => {
+                open.push((Extent {}, 0.0))
+                continue
+            }
+            .BlockDivider { label, .. } => {
+                let top = open.len() - 1
+                open[top].1 = open[top].1.max(condition_width(label, bracket_width))
+                continue
+            }
+            .BlockEnd(block) => {
+                let top = open.len() - 1
+                let (inner, dividers) = open[top]
+                open.truncate(top)
+                l.block_extent[block] = l.frame_extent(d.blocks[block], inner, dividers, bracket_width)
+                l.block_extent[block]
+            }
+            .Activate(_) | .Deactivate(_) => continue
+        }
+        if open.len() > 0 {
+            let top = open.len() - 1
+            open[top].0.add(content.left, content.right)
+        }
+    }
+}
+
+/// The room for a condition such as `[x > 1]` in a frame.
+priv fn condition_width(label: Label, bracket_width: f32) -> f32 {
+    if label.lines.is_empty() { 0.0 } else { label.size.width + bracket_width + 2.0 * FRAME_LABEL_GAP }
+}
+
+priv fn block_word(kind: BlockKind) -> str { match kind { .Loop => "loop", .Alt => "alt", .Opt => "opt", .Par => "par", .Critical => "critical", .Break => "break", .Rect => "rect" } }
+
+priv fn tab_width(kind: BlockKind) -> f32 needs { scene.Measurer } {
+    if kind is .Rect { 0.0 } else { scene.Measurer.measure(block_word(kind), .Bold).width + 2.0 * FRAME_TAB_PADDING }
+}
+
+priv fn Layout.frame_extent(l: Layout, block: Block, content: Extent, dividers: f32, bracket_width: f32) -> Extent needs { scene.Measurer } {
+    let extent = if content.left > content.right { Extent { left: l.x[0], right: l.x[0] } } else { content }
+    extent.left -= FRAME_MARGIN
+    extent.right += FRAME_MARGIN
+    let header = tab_width(block.kind) + condition_width(block.label, bracket_width) + FRAME_LABEL_GAP
+    let width_min = header.max(dividers)
+    if extent.right - extent.left < width_min { extent.right = extent.left + width_min }
+    extent
+}
+
+// Drawing.
+
+priv fn Layout.slots_reserve(mut l: Layout, d: Diagram) {
+    l.box_slots = l.sheet.slots_reserve(d.boxes.len())
+    l.rect_slots = l.sheet.slots_reserve(d.blocks.count({ block => block.kind is .Rect }))
+    l.lifeline_slots = l.sheet.slots_reserve(d.participants.len())
+    l.bar_slot_next = l.sheet.slots_reserve(d.activation_count)
+    for _ in d.participants { l.stacks.push([]) }
+}
+
+priv fn Layout.header_top_draw(mut l: Layout, d: Diagram) {
+    if !d.title.lines.is_empty() {
+        let last = l.x.len() - 1
+        let middle = (l.x[0] - l.width[0] / 2.0 + (l.x[last] + l.width[last] / 2.0)) / 2.0
+        d.title.draw(mut l.sheet, middle, 0.0, .Middle)
+        l.y = d.title.size.height + TITLE_GAP
+    }
+    l.boxes_top = l.y
+    if !d.boxes.is_empty() {
+        let label_height: f32 = 0.0
+        for label in d.boxes { label_height = label_height.max(label.size.height) }
+        l.y += BOX_PADDING + label_height + BOX_LABEL_GAP
+    }
+    l.headers_draw(d, l.y, true)
+    l.lifeline_top = l.y + l.header_height
+    l.y = l.lifeline_top + EVENT_GAP
+    l.line_y_last = l.y
+}
+
+/// Draws the participants above or below the lifelines, and aligned on them.
+priv fn Layout.headers_draw(mut l: Layout, d: Diagram, top: f32, above: bool) {
+    for index in 0..d.participants.len() {
+        let actor = d.participants[index].actor
+        let center = l.x[index]
+        let label_height = d.participants[index].label.size.height
+        let height = if actor { ACTOR_FIGURE_HEIGHT + ACTOR_LABEL_GAP + label_height } else { l.rect_height }
+        let header_top = if above { top + l.header_height - height } else { top }
+        let label_top = header_top + ACTOR_FIGURE_HEIGHT + ACTOR_LABEL_GAP
+        if actor {
+            actor_draw(mut l.sheet, center, header_top)
+        } else {
+            let rect = scene.Rect { x: center - l.width[index] / 2.0, y: header_top, width: l.width[index], height }
+            l.sheet.rect_add(rect, 4.0, .NodeFill, .NodeStroke)
+            label_top = header_top + (height - label_height) / 2.0
+        }
+        d.participants[index].label.draw(mut l.sheet, center, label_top, .Middle)
+    }
+}
+
+/// Draws a stick figure that is centered on `center` and starts at `top`.
+priv fn actor_draw(mut sheet: page.Page, center: f32, top: f32) {
+    let head_radius: f32 = 7.0
+    let half: f32 = 16.0
+    let neck = top + 14.0
+    let hip = top + ACTOR_FIGURE_HEIGHT - 14.0
+    let foot = top + ACTOR_FIGURE_HEIGHT
+    sheet.ellipse_add(scene.Point { x: center, y: top + head_radius }, head_radius, .NodeFill, .NodeStroke, 1.5)
+    stroke_draw(mut sheet, [scene.Point { x: center, y: neck }, scene.Point { x: center, y: hip }])
+    stroke_draw(mut sheet, [scene.Point { x: center - half * 0.75, y: neck + 6.0 }, scene.Point { x: center + half * 0.75, y: neck + 6.0 }])
+    stroke_draw(mut sheet, [
+        scene.Point { x: center - half * 0.6, y: foot }
+        scene.Point { x: center, y: hip }
+        scene.Point { x: center + half * 0.6, y: foot }
+    ])
+}
+
+priv fn stroke_draw(mut sheet: page.Page, points: [scene.Point]) { sheet.line_add(points, .NodeStroke, .Solid, .None, .None) }
+
+priv fn Layout.event_draw(mut l: Layout, d: Diagram, event: Event) needs { scene.Measurer } fails { scene.Error } {
+    // Activations that follow a message start or end at its line, as in Mermaid.
+    let activation_top = if l.previous_was_message { l.line_y_last } else { l.y }
+    match event {
+        .Message(message) => if message.source == message.target { l.self_message_draw(message)? } else { l.message_draw(message)? }
+        .Note(note) => l.note_draw(note)
+        .Activate(participant) => l.activate(participant, activation_top)?
+        .Deactivate(participant) => l.deactivate(participant, activation_top)?
+        .BlockStart(block) => l.block_start_draw(d.blocks[block], block)
+        .BlockDivider { block, label } => l.block_divider_draw(block, label)
+        .BlockEnd(block) => l.block_end_draw(d, block)
+    }
+}
+
+priv fn Layout.activate(mut l: Layout, participant: u64, top: f32) fails { scene.Error } {
+    if l.stacks[participant].len() == ACTIVATION_DEPTH_MAX { fail .Overflow }
+    l.stacks[participant].push(Activation { slot: l.bar_slot_next, top })
+    l.bar_slot_next += 1
+}
+
+priv fn Layout.deactivate(mut l: Layout, participant: u64, bottom_hint: f32) fails { scene.Error } {
+    let depth = l.stacks[participant].len()
+    if depth == 0 { fail .Syntax }
+    let activation = l.stacks[participant][depth - 1]
+    l.stacks[participant].truncate(depth - 1)
+    let bottom = bottom_hint.max(activation.top + BAR_HEIGHT_MIN)
+    l.y = l.y.max(bottom)
+    let rect = scene.Rect { x: bar_left(l.x[participant], depth - 1), y: activation.top, width: BAR_WIDTH, height: bottom - activation.top }
+    l.sheet.rect_add(rect, 0.0, .NodeFill, .NodeStroke)
+    l.sheet.slot_fill(activation.slot)
+}
+
+/// Where the line of a message goes under its text, if it has one.
+priv fn Layout.message_line_y(l: Layout, text: Label) -> f32 { l.y + text.size.height + (if text.size.height > 0.0 { MESSAGE_TEXT_GAP } else { 0.0 }) }
+
+priv fn Layout.message_draw(mut l: Layout, message: Message) needs { scene.Measurer } fails { scene.Error } {
+    let line_y = l.message_line_y(message.text)
+    let source_center = l.x[message.source]
+    let target_center = l.x[message.target]
+    let start_x = l.edge_x(message.source, target_center)
+    if message.activate_target { l.activate(message.target, line_y)? }
+    let end_x = l.edge_x(message.target, source_center)
+    message.text.draw(mut l.sheet, (source_center + target_center) / 2.0, l.y, .Middle)
+    l.arrow_draw(message, [scene.Point { x: start_x, y: line_y }, scene.Point { x: end_x, y: line_y }])
+    l.line_y_last = line_y
+    l.y = line_y + EVENT_GAP
+}
+
+priv fn Layout.self_message_draw(mut l: Layout, message: Message) needs { scene.Measurer } fails { scene.Error } {
+    let loop_top = l.message_line_y(message.text)
+    let loop_bottom = loop_top + SELF_HEIGHT
+    let center = l.x[message.source]
+    let start_x = l.edge_x(message.source, center + 1.0)
+    if message.activate_target { l.activate(message.target, loop_bottom)? }
+    let end_x = l.edge_x(message.target, center + 1.0)
+    message.text.draw(mut l.sheet, start_x + MESSAGE_TEXT_GAP + badge_width(message), l.y, .Start)
+    let reach = start_x + SELF_WIDTH
+    l.arrow_draw(message, [
+        scene.Point { x: start_x, y: loop_top }
+        scene.Point { x: reach, y: loop_top }
+        scene.Point { x: reach, y: loop_bottom }
+        scene.Point { x: end_x, y: loop_bottom }
+    ])
+    l.line_y_last = loop_bottom
+    l.y = loop_bottom + EVENT_GAP
+}
+
+/// Draws the line of a message, and its number at the start.
+priv fn Layout.arrow_draw(mut l: Layout, message: Message, points: [scene.Point]) needs { scene.Measurer } {
+    l.sheet.line_add(points, .Line, message.arrow.dash, message.arrow.head_start, message.arrow.head_end)
+    if message.number == 0 { return }
+    l.sheet.ellipse_add(points[0], BADGE_RADIUS, .NodeFill, .NodeStroke, 1.0)
+    let text = "${message.number}"
+    l.sheet.text_add(text, scene.Measurer.measure(text, .Small), points[0], page.TextStyle { font: .Small })
+}
+
+priv fn Layout.note_draw(mut l: Layout, note: Note) needs { scene.Measurer } {
+    let extent = l.note_extent(note)
+    let height = note.text.size.height.max(scene.Measurer.measure("", .Regular).height) + 2.0 * NOTE_PADDING_Y
+    l.sheet.rect_add(scene.Rect { x: extent.left, y: l.y, width: extent.right - extent.left, height }, 2.0, .NoteFill, .NoteStroke)
+    note.text.draw(mut l.sheet, (extent.left + extent.right) / 2.0, l.y + NOTE_PADDING_Y, .Middle)
+    l.y += height + EVENT_GAP
+}
+
+priv fn Layout.block_start_draw(mut l: Layout, block: Block, index: u64) needs { scene.Measurer } {
+    let left = l.block_extent[index].left
+    let top = l.y - EVENT_GAP + FRAME_GAP
+    l.block_top[index] = top
+    if block.kind is .Rect {
+        l.y = top + EVENT_GAP
+        return
+    }
+    let height = (block.label.size.height + 6.0).max(FRAME_HEADER_HEIGHT_MIN)
+    l.y = top + height + EVENT_GAP
+    let word = block_word(block.kind)
+    let word_size = scene.Measurer.measure(word, .Bold)
+    let right = left + (word_size.width + 2.0 * FRAME_TAB_PADDING)
+    let tab: [scene.Point; 5] = [
+        scene.Point { x: left, y: top }
+        scene.Point { x: right, y: top }
+        scene.Point { x: right, y: top + height - FRAME_TAB_NOTCH }
+        scene.Point { x: right - FRAME_TAB_NOTCH, y: top + height }
+        scene.Point { x: left, y: top + height }
+    ]
+    l.sheet.polygon_add(tab, .GroupFill, .Line)
+    let origin = scene.Point { x: left + (word_size.width + 2.0 * FRAME_TAB_PADDING) / 2.0, y: top + height / 2.0 }
+    l.sheet.text_add(word, word_size, origin, page.TextStyle { font: .Bold })
+    condition_draw(mut l.sheet, block.label, right + FRAME_LABEL_GAP, top, height, .Start)
+}
+
+/// Adds a block condition such as `[x > 1]`, centered vertically in a band.
+priv fn condition_draw(mut sheet: page.Page, label: Label, x: f32, top: f32, band_height: f32, anchor: scene.Anchor) needs { scene.Measurer } {
+    let y = top + (band_height - label.size.height) / 2.0
+    for index in 0..label.lines.len() {
+        let text = if index == 0 { "[" } else { "" }
+        text.push(label.lines[index].text)
+        if index + 1 == label.lines.len() { text.push("]") }
+        let height = label.lines[index].size.height
+        let origin = scene.Point { x, y: y + height / 2.0 }
+        sheet.text_add(text, scene.Measurer.measure(text, .Regular), origin, page.TextStyle { anchor, color: .TextMuted })
+        y += height
+    }
+}
+
+priv fn Layout.block_divider_draw(mut l: Layout, block: u64, label: Label) needs { scene.Measurer } {
+    let extent = l.block_extent[block]
+    let y = l.y - EVENT_GAP + FRAME_GAP
+    l.sheet.line_add([scene.Point { x: extent.left, y }, scene.Point { x: extent.right, y }], .Line, .Dashed, .None, .None)
+    let height = if label.lines.is_empty() { 0.0 } else { label.size.height + 6.0 }
+    condition_draw(mut l.sheet, label, (extent.left + extent.right) / 2.0, y + 2.0, height, .Middle)
+    l.y = y + height + EVENT_GAP
+}
+
+priv fn Layout.block_end_draw(mut l: Layout, d: Diagram, block: u64) {
+    let extent = l.block_extent[block]
+    let top = l.block_top[block]
+    let bottom = l.y - EVENT_GAP + FRAME_GAP
+    let rect = scene.Rect { x: extent.left, y: top, width: extent.right - extent.left, height: bottom - top }
+    if d.blocks[block].kind is .Rect {
+        l.sheet.rect_add(rect, 4.0, .GroupFill, .GroupStroke)
+        let before: u64 = 0
+        for index in 0..block { if d.blocks[index].kind is .Rect { before += 1 } }
+        l.sheet.slot_fill(l.rect_slots + before)
+    } else {
+        l.sheet.rect_add(rect, 2.0, .None, .Line)
+    }
+    l.y = bottom + EVENT_GAP
+}
+
+priv fn Layout.footer_draw(mut l: Layout, d: Diagram) fails { scene.Error } {
+    // Activations still open at the end run to the end of the lifelines.
+    let open_bottom = l.y - EVENT_GAP + LIFELINE_END_GAP / 2.0
+    for index in 0..l.x.len() { while !l.stacks[index].is_empty() { l.deactivate(index, open_bottom)? } }
+    let top = l.y - EVENT_GAP + LIFELINE_END_GAP
+    for index in 0..l.x.len() {
+        l.sheet.line_add([scene.Point { x: l.x[index], y: l.lifeline_top }, scene.Point { x: l.x[index], y: top }], .Line, .Dashed, .None, .None)
+        l.sheet.slot_fill(l.lifeline_slots + index)
+    }
+    l.headers_draw(d, top, false)
+    l.boxes_draw(d, top + l.header_height)
+}
+
+priv fn Layout.boxes_draw(mut l: Layout, d: Diagram, bottom: f32) {
+    for box in 0..d.boxes.len() {
+        let extent = Extent {}
+        for index in 0..d.participants.len() {
+            if d.participants[index].box != .Some(box) { continue }
+            let reach = l.width[index] / 2.0 + BOX_PADDING
+            extent.add(l.x[index] - reach, l.x[index] + reach)
+        }
+        // A box without participants still needs a place: it sits over the first column.
+        if extent.left > extent.right { extent.add(l.x[0] - BOX_PADDING, l.x[0] + BOX_PADDING) }
+        let rect = scene.Rect { x: extent.left, y: l.boxes_top, width: extent.right - extent.left, height: bottom + BOX_PADDING - l.boxes_top }
+        l.sheet.rect_add(rect, 6.0, .GroupFill, .GroupStroke)
+        l.sheet.slot_fill(l.box_slots + box)
+        d.boxes[box].draw(mut l.sheet, (extent.left + extent.right) / 2.0, l.boxes_top + BOX_PADDING / 2.0, .Middle)
+    }
+}

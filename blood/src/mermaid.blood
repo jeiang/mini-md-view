@@ -5,13 +5,16 @@ namespace mermaid
 pub fn render(source: str) -> scene.Scene needs { scene.Measurer } fails { scene.Error } {
     let body = body_find(source)
     let word_end: u64 = 0
-    while word_end < body.len() && !graph.is_blank(body.byte(word_end)) && body.byte(word_end) != '\n' && body.byte(word_end) != ';' { word_end += 1 }
+    while word_end < body.len() && !is_blank(body.byte(word_end)) && body.byte(word_end) != '\n' && body.byte(word_end) != ';' { word_end += 1 }
     let word: view str = body[..word_end]
     match word.trim_view() {
         "graph" | "flowchart" => flowchart.render(body)?
         "stateDiagram" | "stateDiagram-v2" => state.render(body)?
         "classDiagram" | "classDiagram-v2" => class.render(body)?
         "erDiagram" => er.render(body)?
+        "sequenceDiagram" => sequence.render(body)?
+        "pie" => pie.render(body)?
+        "gantt" => gantt.render(body)?
         _ => fail .Syntax
     }
 }

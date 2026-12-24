@@ -1,0 +1,501 @@
+/// Mermaid gantt charts: sections of tasks on a shared time axis.
+///
+/// Times are seconds since 1970-01-01 in a proleptic Gregorian calendar without time zones. Task starts
+/// may refer to other tasks (`after a b`) in any order, so they are resolved in passes after parsing.
+namespace gantt
+
+priv const TASKS_MAX: u64 = 256
+priv const SECTIONS_MAX: u64 = 64
+priv const TICKS_MAX: u32 = 256
+
+priv const DAY: i64 = 86_400
+priv const HOUR: i64 = 3_600
+/// Dates after this year are rejected, which keeps all arithmetic far from overflow.
+priv const YEAR_MAX: i64 = 9999
+/// 9999-12-31.
+priv const TIME_MAX: i64 = 253_402_214_400
+
+priv const CHART_WIDTH: f32 = 720.0
+priv const GUTTER_PADDING: f32 = 12.0
+priv const GUTTER_WIDTH_MIN: f32 = 64.0
+priv const TITLE_GAP: f32 = 16.0
+priv const ROW_HEIGHT: f32 = 30.0
+priv const BAR_HEIGHT: f32 = 20.0
+priv const BAR_RADIUS: f32 = 3.0
+priv const LABEL_INSET: f32 = 8.0
+priv const LABEL_GAP: f32 = 6.0
+priv const TICK_LENGTH: f32 = 5.0
+priv const TICK_LABEL_GAP: f32 = 12.0
+priv const TICK_LABEL_SPACING: f64 = 18.0
+
+priv enum Start {
+    /// The task starts when the previous task ends.
+    Previous
+    Time(i64)
+    /// Space-separated task ids: the task starts when the last of them ends.
+    After(str)
+}
+
+priv enum End {
+    Time(i64)
+    Duration(Duration)
+    /// Space-separated task ids: the task ends when the first of them starts.
+    Until(str)
+}
+
+/// Months and years have no fixed length in seconds, so they are kept apart.
+@derive(Copy, Eq, Show)
+priv struct Duration { seconds: i64 = 0, months: i64 = 0 }
+
+priv struct Task {
+    name: str
+    id: str = ""
+    /// Counted from 1. Tasks before the first section have section 0, which has no name.
+    section: u64
+    crit: bool = false
+    active: bool = false
+    done: bool = false
+    milestone: bool = false
+    start_spec: Start = .Previous
+    end_spec: End = .Time(0)
+    start: i64 = 0
+    end: i64 = 0
+    resolved: bool = false
+}
+
+priv struct Gantt { title: str, inclusive_end_dates: bool, sections: Vec<str>, tasks: Vec<Task>, time_min: i64 = 0, time_max: i64 = 0 }
+
+// Calendar arithmetic, after Howard Hinnant's `days_from_civil` and `civil_from_days`.
+
+@derive(Copy, Eq, Show)
+priv struct Civil { year: i64, month: i64, day: i64 }
+
+priv fn div_floor(a: i64, b: i64) -> i64 { if a % b < 0 { a / b - 1 } else { a / b } }
+
+priv fn days_from_civil(civil: Civil) -> i64 {
+    let year = if civil.month <= 2 { civil.year - 1 } else { civil.year }
+    let era = div_floor(year, 400)
+    let year_of_era = year - era * 400
+    let day_of_year = (153 * ((civil.month + 9) % 12) + 2) / 5 + civil.day - 1
+    era * 146_097 + year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year - 719_468
+}
+
+priv fn civil_from_days(days: i64) -> Civil {
+    let shifted = days + 719_468
+    let era = div_floor(shifted, 146_097)
+    let day_of_era = shifted - era * 146_097
+    let year_of_era = (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100)
+    let month_from_march = (5 * day_of_year + 2) / 153
+    let day = day_of_year - (153 * month_from_march + 2) / 5 + 1
+    let month = if month_from_march < 10 { month_from_march + 3 } else { month_from_march - 9 }
+    Civil { year: year_of_era + era * 400 + (if month <= 2 { 1 } else { 0 }), month, day }
+}
+
+priv fn days_in_month(year: i64, month: i64) -> i64 {
+    match month {
+        2 => if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) { 29 } else { 28 }
+        4 | 6 | 9 | 11 => 30
+        _ => 31
+    }
+}
+
+/// Adds calendar months to a time, clamping the day to the end of a shorter month.
+priv fn months_add(time: i64, months: i64) -> i64 fails { scene.Error } {
+    let days = div_floor(time, DAY)
+    let civil = civil_from_days(days)
+    let month_index = civil.year * 12 + civil.month - 1 + months
+    let year = div_floor(month_index, 12)
+    if year > YEAR_MAX { fail .Overflow }
+    let month = month_index - year * 12 + 1
+    let day = std.num.min(civil.day, days_in_month(year, month))
+    days_from_civil(Civil { year, month, day }) * DAY + time - days * DAY
+}
+
+/// Parses `YYYY-MM-DD` into seconds.
+priv fn date_parse(text: view str) -> Option<i64> {
+    if text.len() != 10 { return .None }
+    let digits: [i64; 3] = [0, 0, 0]
+    let part: u64 = 0
+    for at in 0..10u64 {
+        let byte = text.byte(at)
+        if at == 4 || at == 7 {
+            if byte != '-' { return .None }
+            part += 1
+            continue
+        }
+        if !std.text.is_ascii_digit(byte) { return .None }
+        digits[part] = digits[part] * 10 + (byte - '0').to_i64()
+    }
+    let year = digits[0]
+    let month = digits[1]
+    let day = digits[2]
+    if year < 1 || month < 1 || month > 12 || day < 1 || day > days_in_month(year, month) { return .None }
+    .Some(days_from_civil(Civil { year, month, day }) * DAY)
+}
+
+/// Parses durations such as `3d`, `2w`, `12h`, `1.5d`, `30m`, `5ms`, `1M`, or `1y`.
+priv fn duration_parse(text: view str) -> Option<Duration> {
+    let digits: u64 = 0
+    while digits < text.len() && !std.text.is_ascii_alpha(text.byte(digits)) { digits += 1 }
+    if digits == 0 || !std.text.is_ascii_digit(text.byte(0)) { return .None }
+    let number = std.num.parse_f64(text[..digits]) ?? return .None
+    if number > 1_000_000.0 { return .None }
+    let unit: view str = text[digits..]
+    if unit == "M" || unit == "y" {
+        if number != number.floor() { return .None }
+        return .Some(Duration { months: number.to_i64() * (if unit == "y" { 12 } else { 1 }) })
+    }
+    let unit_seconds: f64 = match unit {
+        "w" => 604_800.0
+        "d" => 86_400.0
+        "h" => 3_600.0
+        "m" => 60.0
+        "s" => 1.0
+        "ms" => 0.001
+        _ => return .None
+    }
+    .Some(Duration { seconds: (number * unit_seconds).round().to_i64() })
+}
+
+/// Statements that configure rendering details this layout does not implement.
+priv const IGNORED_WORDS: [str; 10] = [
+    "axisFormat", "tickInterval", "excludes", "includes", "todayMarker", "weekday", "weekend", "displayMode", "topAxis", "click"
+]
+
+priv fn is_ignored(line: view str) -> bool {
+    for word in IGNORED_WORDS { if mermaid.word_is(line, word) { return true } }
+    false
+}
+
+priv fn parse(source: view str) -> Gantt fails { scene.Error } {
+    let gantt = Gantt { title: "", inclusive_end_dates: false, sections: [], tasks: [] }
+    let lines = mermaid.lines(source)
+    if lines.is_empty() || lines[0] != "gantt" { fail .Syntax }
+    for index in 1..lines.len() {
+        let line = lines[index]
+        if is_ignored(line) { continue }
+        if mermaid.word_strip(line, "title") is .Some(title) {
+            gantt.title = title.to_owned()
+        } else if mermaid.word_strip(line, "dateFormat") is .Some(format) {
+            if format != "YYYY-MM-DD" { fail .Syntax }
+        } else if mermaid.word_is(line, "inclusiveEndDates") {
+            gantt.inclusive_end_dates = true
+        } else if mermaid.word_strip(line, "section") is .Some(name) {
+            if gantt.sections.len() == SECTIONS_MAX { fail .Overflow }
+            gantt.sections.push(name.to_owned())
+        } else {
+            let task = task_parse(line, gantt.sections.len(), gantt.inclusive_end_dates)?
+            if gantt.tasks.len() == TASKS_MAX { fail .Overflow }
+            gantt.tasks.push(task)
+        }
+    }
+    if gantt.tasks.is_empty() { fail .Syntax }
+    gantt
+}
+
+priv fn task_parse(line: view str, section: u64, inclusive: bool) -> Task fails { scene.Error } {
+    let colon = std.text.find_byte_in(line, 0, line.len(), ':')
+    let name = mermaid.trim(line[..colon])
+    if colon == line.len() || name.is_empty() { fail .Syntax }
+    let task = Task { name: name.to_owned(), section }
+    let data: Vec<view str> = []
+    let start = colon + 1
+    while start <= line.len() {
+        let end = std.text.find_byte_in(line, start, line.len(), ',')
+        let token = mermaid.trim(line[start..end])
+        start = end + 1
+        match token {
+            "crit" => task.crit = true
+            "active" => task.active = true
+            "done" => task.done = true
+            "milestone" => task.milestone = true
+            _ => data.push(token)
+        }
+    }
+    let count = data.len()
+    if count == 0 || count > 3 { fail .Syntax }
+    if count == 3 { task.id = data[0].to_owned() }
+    if count >= 2 { task.start_spec = start_parse(data[count - 2])? }
+    task.end_spec = end_parse(data[count - 1], inclusive)?
+    if task.id.contains(" ") || task.id.contains("\t") { fail .Syntax }
+    task
+}
+
+priv fn start_parse(text: view str) -> Start fails { scene.Error } {
+    if mermaid.word_strip(text, "after") is .Some(ids) {
+        if ids.is_empty() { fail .Syntax }
+        return .After(ids.to_owned())
+    }
+    .Time(date_parse(text) ?? fail scene.Error.Syntax)
+}
+
+priv fn end_parse(text: view str, inclusive: bool) -> End fails { scene.Error } {
+    if mermaid.word_strip(text, "until") is .Some(ids) {
+        if ids.is_empty() { fail .Syntax }
+        return .Until(ids.to_owned())
+    }
+    if date_parse(text) is .Some(time) { return .Time(if inclusive { time + DAY } else { time }) }
+    .Duration(duration_parse(text) ?? fail scene.Error.Syntax)
+}
+
+/// Resolves start and end times. Each pass resolves at least one task or stops; tasks left over depend
+/// on each other in a cycle.
+priv fn resolve(mut gantt: Gantt) fails { scene.Error } {
+    let left = gantt.tasks.len()
+    while left > 0 {
+        let before = left
+        for index in 0..gantt.tasks.len() {
+            if gantt.tasks[index].resolved { continue }
+            if gantt.task_times(index)? is .Some(times) {
+                gantt.tasks[index].start = times.0
+                gantt.tasks[index].end = times.1
+                gantt.tasks[index].resolved = true
+                left -= 1
+            }
+        }
+        if left == before { fail .Syntax }
+    }
+    gantt.time_min = gantt.tasks[0].start
+    gantt.time_max = gantt.tasks[0].end
+    for task in gantt.tasks {
+        gantt.time_min = std.num.min(gantt.time_min, task.start)
+        gantt.time_max = std.num.max(gantt.time_max, task.end)
+    }
+    // A chart of milestones only still needs a time span to draw an axis.
+    if gantt.time_max == gantt.time_min { gantt.time_max += DAY }
+}
+
+/// The start and end of a task, or `.None` while a task that it refers to is not resolved.
+priv fn Gantt.task_times(gantt: Gantt, index: u64) -> Option<(i64, i64)> fails { scene.Error } {
+    let start = match gantt.tasks[index].start_spec {
+        .Time(time) => time
+        .Previous => {
+            if index == 0 { fail .Syntax }
+            if !gantt.tasks[index - 1].resolved { return .None }
+            gantt.tasks[index - 1].end
+        }
+        .After(ids) => {
+            let latest = std.i64.MIN
+            for word in std.text.words_views(ids) {
+                let task = gantt.task_find(word)?
+                if !gantt.tasks[task].resolved { return .None }
+                latest = std.num.max(latest, gantt.tasks[task].end)
+            }
+            latest
+        }
+    }
+    let end = match gantt.tasks[index].end_spec {
+        .Time(time) => time
+        .Duration(duration) => months_add(start + duration.seconds, duration.months)?
+        .Until(ids) => {
+            let earliest = std.i64.MAX
+            for word in std.text.words_views(ids) {
+                let task = gantt.task_find(word)?
+                if !gantt.tasks[task].resolved { return .None }
+                earliest = std.num.min(earliest, gantt.tasks[task].start)
+            }
+            earliest
+        }
+    }
+    if end < start { fail .Syntax }
+    if end > TIME_MAX { fail .Overflow }
+    .Some((start, end))
+}
+
+priv fn Gantt.task_find(gantt: Gantt, id: view str) -> u64 fails { scene.Error } {
+    gantt.tasks.find_index({ task => task.id == id }) ?? fail scene.Error.Syntax
+}
+
+// Drawing.
+
+@derive(Copy)
+priv struct Geometry {
+    gutter_width: f32
+    rows_top: f32
+    rows_bottom: f32
+    time_min: i64
+    /// Points per second.
+    scale: f64
+}
+
+priv fn Geometry.x(geometry: Geometry, time: i64) -> f32 {
+    geometry.gutter_width + ((time - geometry.time_min).to_f64() * geometry.scale).to_f32()
+}
+
+priv fn Geometry.right(geometry: Geometry) -> f32 { geometry.gutter_width + CHART_WIDTH }
+
+pub fn render(source: view str) -> scene.Scene needs { scene.Measurer } fails { scene.Error } {
+    let gantt = parse(source)?
+    resolve(mut gantt)?
+    let sheet = page.Page.new()
+    let section_sizes: Vec<scene.Size> = []
+    let gutter_width = GUTTER_WIDTH_MIN
+    for name in gantt.sections {
+        let size = scene.Measurer.measure(name, .Bold)
+        gutter_width = gutter_width.max(size.width + 2.0 * GUTTER_PADDING)
+        section_sizes.push(size)
+    }
+    let rows_top: f32 = 0.0
+    if !gantt.title.is_empty() {
+        let size = scene.Measurer.measure(gantt.title, .Bold)
+        let origin = scene.Point { x: (gutter_width + CHART_WIDTH) / 2.0, y: size.height / 2.0 }
+        sheet.text_add(gantt.title, size, origin, page.TextStyle { font: .Bold })
+        rows_top = size.height + TITLE_GAP
+    }
+    let geometry = Geometry {
+        gutter_width
+        rows_top
+        rows_bottom: rows_top + gantt.tasks.len().to_f32() * ROW_HEIGHT
+        time_min: gantt.time_min
+        scale: CHART_WIDTH.to_f64() / (gantt.time_max - gantt.time_min).to_f64()
+    }
+    sections_draw(mut sheet, gantt, section_sizes, geometry)
+    axis_draw(mut sheet, gantt, geometry)?
+    for index in 0..gantt.tasks.len() { task_draw(mut sheet, gantt.tasks[index], geometry, rows_top + (index.to_f32() + 0.5) * ROW_HEIGHT) }
+    page.Page.finish(move sheet)
+}
+
+/// Draws a band for every run of tasks that share a section.
+priv fn sections_draw(mut sheet: page.Page, gantt: Gantt, sizes: [scene.Size], geometry: Geometry) {
+    let first: u64 = 0
+    let filled = true
+    while first < gantt.tasks.len() {
+        let section = gantt.tasks[first].section
+        let end = first + 1
+        while end < gantt.tasks.len() && gantt.tasks[end].section == section { end += 1 }
+        let top = geometry.rows_top + first.to_f32() * ROW_HEIGHT
+        let height = (end - first).to_f32() * ROW_HEIGHT
+        sheet.rect_add(scene.Rect { x: 0.0, y: top, width: geometry.right(), height }, 0.0, if filled { .GroupFill } else { .None }, .None)
+        if section > 0 {
+            let origin = scene.Point { x: GUTTER_PADDING, y: top + height / 2.0 }
+            sheet.text_add(gantt.sections[section - 1], sizes[section - 1], origin, page.TextStyle { anchor: .Start, font: .Bold })
+        }
+        filled = !filled
+        first = end
+    }
+}
+
+@derive(Copy, Eq)
+priv enum Unit { Hour, Day, Month, Year }
+
+/// Tick steps from fine to coarse. Weeks are days counted from a Monday.
+priv const TICK_STEPS: [(Unit, i64); 18] = [
+    (.Hour, 1), (.Hour, 3), (.Hour, 6), (.Hour, 12), (.Day, 1), (.Day, 2), (.Day, 7), (.Day, 14), (.Month, 1), (.Month, 3), (.Month, 6)
+    (.Year, 1), (.Year, 2), (.Year, 5), (.Year, 10), (.Year, 50), (.Year, 100), (.Year, 1000)
+]
+
+priv fn step_seconds(unit: Unit, count: i64) -> i64 { count * (match unit { .Hour => HOUR, .Day => DAY, .Month => 30 * DAY, .Year => 365 * DAY }) }
+
+/// Picks the finest step whose labels do not crowd each other.
+priv fn step_choose(span: i64) -> (Unit, i64) needs { scene.Measurer } {
+    for step in TICK_STEPS {
+        let sample = match step.0 { .Hour => "12-31 23:00", .Day => "2000-12-31", .Month => "2000-12", .Year => "2000" }
+        let spacing = step_seconds(step.0, step.1).to_f64() * CHART_WIDTH.to_f64() / span.to_f64()
+        if spacing >= scene.Measurer.measure(sample, .Small).width.to_f64() + TICK_LABEL_SPACING { return step }
+    }
+    (.Year, 1000)
+}
+
+/// The first multiple of `size` that is not less than `value`.
+priv fn round_up(value: i64, size: i64) -> i64 { div_floor(value + size - 1, size) * size }
+
+/// The first tick at or after `time` that lies on the step's grid.
+priv fn tick_first(time: i64, unit: Unit, count: i64) -> i64 {
+    if unit is .Hour | .Day {
+        // 1970-01-01 was a Thursday, so weekly grids are shifted to start on Mondays.
+        let shift = if unit is .Day && count % 7 == 0 { 4 * DAY } else { 0 }
+        return round_up(time - shift, step_seconds(unit, count)) + shift
+    }
+    let days = div_floor(time, DAY)
+    let civil = civil_from_days(days)
+    let month_index = civil.year * 12 + civil.month - 1
+    if civil.day != 1 || time != days * DAY { month_index += 1 }
+    month_index = round_up(month_index, if unit is .Year { 12 * count } else { count })
+    let year = div_floor(month_index, 12)
+    days_from_civil(Civil { year, month: month_index - year * 12 + 1, day: 1 }) * DAY
+}
+
+priv fn push_padded(mut out: str, value: i64, width: u64) { out.push_u64_pad_start(value.to_u64(), width, std.text.Char('0')) }
+
+priv fn tick_label(time: i64, unit: Unit) -> str {
+    let days = div_floor(time, DAY)
+    let civil = civil_from_days(days)
+    let out = ""
+    if !(unit is .Hour) { push_padded(mut out, civil.year, 4) }
+    if unit is .Day | .Month { out.push("-") }
+    if !(unit is .Year) { push_padded(mut out, civil.month, 2) }
+    if unit is .Hour | .Day {
+        out.push("-")
+        push_padded(mut out, civil.day, 2)
+    }
+    if unit is .Hour {
+        out.push(" ")
+        push_padded(mut out, (time - days * DAY) / HOUR, 2)
+        out.push(":00")
+    }
+    out
+}
+
+priv fn axis_draw(mut sheet: page.Page, gantt: Gantt, geometry: Geometry) needs { scene.Measurer } fails { scene.Error } {
+    let axis_y = geometry.rows_bottom
+    let (unit, count) = step_choose(gantt.time_max - gantt.time_min)
+    let time = tick_first(gantt.time_min, unit, count)
+    for _ in 0..TICKS_MAX {
+        if time > gantt.time_max { break }
+        let x = geometry.x(time)
+        let ends: [scene.Point; 2] = [scene.Point { x, y: geometry.rows_top }, scene.Point { x, y: axis_y + TICK_LENGTH }]
+        sheet.line_add(ends, .Line, .Dotted, .None, .None)
+        let label = tick_label(time, unit)
+        let origin = scene.Point { x, y: axis_y + TICK_LENGTH + TICK_LABEL_GAP }
+        sheet.text_add(label, scene.Measurer.measure(label, .Small), origin, page.TextStyle { font: .Small, color: .TextMuted })
+        time = match unit {
+            .Hour | .Day => time + step_seconds(unit, count)
+            .Month => months_add(time, count)?
+            .Year => months_add(time, 12 * count)?
+        }
+    }
+    let axis: [scene.Point; 2] = [scene.Point { x: geometry.gutter_width, y: axis_y }, scene.Point { x: geometry.right(), y: axis_y }]
+    sheet.line_add(axis, .Line, .Solid, .None, .None)
+}
+
+/// The fill and the stroke of a bar.
+priv fn bar_colors(task: Task) -> (scene.Color, scene.Color) {
+    if task.crit { return (if task.done { .GroupStroke } else { .Series(4) }, .Series(4)) }
+    if task.done { return (.GroupStroke, .TextMuted) }
+    if task.active { return (.AccentFill, .Accent) }
+    (.NodeFill, .NodeStroke)
+}
+
+priv fn task_draw(mut sheet: page.Page, task: Task, geometry: Geometry, middle: f32) needs { scene.Measurer } {
+    let (fill, stroke) = bar_colors(task)
+    let left = geometry.x(task.start)
+    let right = geometry.x(task.end).max(left + 2.0)
+    if task.milestone {
+        let half = BAR_HEIGHT / 2.0
+        left -= half
+        right = left + BAR_HEIGHT
+        let corners: [scene.Point; 4] = [
+            scene.Point { x: left + half, y: middle - half }
+            scene.Point { x: right, y: middle }
+            scene.Point { x: left + half, y: middle + half }
+            scene.Point { x: left, y: middle }
+        ]
+        sheet.polygon_add(corners, if task.crit { .Series(4) } else { .Accent }, stroke)
+    } else {
+        sheet.rect_add(scene.Rect { x: left, y: middle - BAR_HEIGHT / 2.0, width: right - left, height: BAR_HEIGHT }, BAR_RADIUS, fill, stroke)
+    }
+    // The label sits inside the bar when it fits, otherwise beside it where the chart has room.
+    let size = scene.Measurer.measure(task.name, .Regular)
+    let fits_inside = !task.milestone && size.width + 2.0 * LABEL_INSET <= right - left
+    let fits_right = right + LABEL_GAP + size.width <= geometry.right()
+    let fits_left = left - LABEL_GAP - size.width >= geometry.gutter_width
+    let (x, anchor): (f32, scene.Anchor) = if fits_inside {
+        ((left + right) / 2.0, .Middle)
+    } else if !fits_right && fits_left {
+        (left - LABEL_GAP, .End)
+    } else {
+        (right + LABEL_GAP, .Start)
+    }
+    sheet.text_add(task.name, size, scene.Point { x, y: middle }, page.TextStyle { anchor })
+}

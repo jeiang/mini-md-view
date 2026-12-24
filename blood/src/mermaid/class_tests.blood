@@ -1,0 +1,97 @@
+namespace class
+
+priv const SAMPLE: str = """
+    classDiagram
+      class Animal {
+        <<abstract>>
+        +String name
+        +int age
+        +makeSound() void
+      }
+      class Duck {
+        +String beakColor
+        +swim()
+        +quack()
+      }
+      class Fish { -int sizeInFeet; -canEat() }
+      class Zebra
+      Zebra : +bool is_wild
+      Zebra : +run()
+      Animal <|-- Duck
+      Animal <|-- Fish
+      Animal <|-- Zebra
+      class Repository~T~
+      <<interface>> Repository
+      Repository : +find(id) List~T~
+      Zoo "1" *-- "many" Animal : houses
+      Zoo o-- Keeper
+      Keeper ..> Repository : uses
+      Zoo ..|> Repository
+      Keeper --> Duck
+      Keeper -- Fish
+      Keeper .. Zebra
+      note for Zoo "Open daily"
+    """
+
+test "classes, members, and relations" {
+    let p = parse(SAMPLE)?
+    assert p.classes[0].id == "Animal" && p.classes[0].annotation == "abstract"
+    assert p.classes[0].attributes == ["+String name", "+int age"] && p.classes[0].methods == ["+makeSound() void"]
+    assert p.classes[2].methods.len() == 1
+    assert p.classes[4].generic == "T" && p.classes[4].annotation == "interface"
+    assert p.relations[0].target == 1 && p.relations[0].head_start == .Triangle
+    assert p.relations[3].head_start == .DiamondFilled && p.relations[3].text == "houses"
+    assert p.relations[3].cardinality_start == "1" && p.relations[3].cardinality_end == "many"
+    assert p.relations[4].head_start == .Diamond
+    assert p.relations[5].dashed && p.relations[5].head_end == .ArrowOpen
+    assert p.relations[6].head_end == .Triangle
+    assert p.relations[8].head_end == .None
+    assert p.relations[9].dashed
+}
+
+test "display text rewrites generics" {
+    assert display("List~List~int~~") == "List<List<int>>"
+}
+
+test "malformed input" {
+    let sources = [
+        "classDiagram"
+        "classDiagram\n  class A {\n  +x"
+        "classDiagram\n  }"
+        "classDiagram\n  A <|-- "
+        "classDiagram\n  class A~T"
+        "classDiagram\n  note over A"
+        "classDiagram\n  a b c"
+    ]
+    provide { scene.Measurer.Fixed } {
+        for source in sources { assert mermaid.outcome(source) == "syntax" }
+    }
+}
+
+test "too many members overflow" {
+    let source = "classDiagram\n"
+    for index in 0..=MEMBERS_MAX { source.push("A : +m$index\n") }
+    provide { scene.Measurer.Fixed } { assert mermaid.outcome(source) == "overflow" }
+}
+
+test "a sample renders without overlaps" {
+    provide { scene.Measurer.Fixed } {
+        scene.assert_inside(render(SAMPLE)?)
+        let p = parse(SAMPLE)?
+        let g = graph.Graph.new(p.direction)
+        let _ = graph_build(p, mut g)?
+        g.layout()?
+        g.assert_nodes_disjoint()
+    }
+}
+
+test "an empty namespace and a wide cardinality are drawn" {
+    provide { scene.Measurer.Fixed } {
+        assert render("classDiagram\nA\nnamespace N {\nA\n}")?.texts() == "N\nA\n"
+        assert mermaid.outcome("classDiagram\nA \"a cardinality that is wider than the diagram\" -- B") == "drawn"
+    }
+}
+
+test "every prefix and every deletion renders or fails cleanly" {
+    provide { scene.Measurer.Fixed } { mermaid.assert_robust(SAMPLE) }
+}

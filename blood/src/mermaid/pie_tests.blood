@@ -1,0 +1,53 @@
+namespace pie
+
+test "header, title, and slices" {
+    let pie = parse("pie showData title Pets adopted\n  %% comment\n  \"Dogs\" : 386\n  \"Cats\" : 85.5;\n  \"Rats\" : 0")?
+    assert pie.show_data && pie.title == "Pets adopted" && pie.slices.len() == 3
+    assert pie.slices[1].label == "Cats" && pie.slices[1].value == 85.5
+    let second = parse("pie\r\n  title Key elements\r\n  \"A\" : 1\r\n")?
+    assert second.title == "Key elements" && !second.show_data
+}
+
+test "malformed input" {
+    let sources = [
+        "pie\n\"A\" : -1"
+        "pie\n\"A\" : 0\n\"B\" : 0"
+        "pie"
+        "pie\nA : 1"
+        "pie\n\"A\" 1"
+        "pie\n\"A\" : x"
+        "pie\n\"A\" : nan"
+        "pie bogus\n\"A\" : 1"
+    ]
+    provide { scene.Measurer.Fixed } {
+        for source in sources { assert mermaid.outcome(source) == "syntax" }
+    }
+}
+
+test "too many slices overflow" {
+    let source = "pie\n"
+    for _ in 0..=SLICES_MAX { source.push("\"x\" : 1\n") }
+    provide { scene.Measurer.Fixed } { assert mermaid.outcome(source) == "overflow" }
+}
+
+test "wedges go once around from the top" {
+    provide { scene.Measurer.Fixed } {
+        let out = render("pie showData\ntitle Where time goes\n\"Meetings\" : 40\n\"Code\" : 35\n\"Email\" : 20\n\"Coffee\" : 5\n\"Nothing\" : 0")?
+        scene.assert_inside(out)
+        let angle = -std.f32.HALF_PI
+        let wedges: u32 = 0
+        for command in out.commands {
+            if command is .Wedge { angle_start, angle_end, .. } {
+                assert (angle_start - angle).abs() < 0.0001
+                angle = angle_end
+                wedges += 1
+            }
+        }
+        assert wedges == 4 && (angle - 1.5 * std.f32.PI).abs() < 0.0001
+        assert render("pie\n\"Everything\" : 3")?.commands[0] is .Ellipse { .. }
+    }
+}
+
+test "every prefix and every deletion renders or fails cleanly" {
+    provide { scene.Measurer.Fixed } { mermaid.assert_robust("pie showData title Pets\naccDescr {\nmulti line }\n\"Dogs\" : 386\n\"Cats\" : 85\n\"Rats\" : 15.5") }
+}

@@ -1,0 +1,116 @@
+namespace gantt
+
+test "calendar arithmetic" {
+    let dates: [(i64, Civil); 5] = [
+        (0, Civil { year: 1970, month: 1, day: 1 })
+        (10957, Civil { year: 2000, month: 1, day: 1 })
+        (11017, Civil { year: 2000, month: 3, day: 1 })
+        (-719468, Civil { year: 0, month: 3, day: 1 })
+        (-25508, Civil { year: 1900, month: 3, day: 1 })
+    ]
+    for date in dates {
+        assert days_from_civil(date.1) == date.0
+        assert civil_from_days(date.0) == date.1
+    }
+    assert days_in_month(2024, 2) == 29 && days_in_month(2100, 2) == 28 && days_in_month(2000, 2) == 29
+    // Round trip across leap days and century boundaries.
+    for days in days_from_civil(Civil { year: 1899, month: 12, day: 25 })..=days_from_civil(Civil { year: 2101, month: 1, day: 5 }) {
+        let civil = civil_from_days(days)
+        assert days_from_civil(civil) == days && civil.day <= days_in_month(civil.year, civil.month)
+    }
+    assert TIME_MAX == days_from_civil(Civil { year: 9999, month: 12, day: 31 }) * DAY
+}
+
+test "dates and durations" {
+    assert date_parse("2024-02-29").is_some() && date_parse("2000-02-29").is_some()
+    for text in ["2023-02-29", "1900-02-29", "2024-13-01", "2024-1-011", "0000-01-01"] { assert date_parse(text).is_none() }
+    let january_end = date_parse("2024-01-31") ?? 0
+    assert date_parse("2024-02-29") == .Some(months_add(january_end, 1)?)
+    assert date_parse("2025-02-28") == .Some(months_add(date_parse("2024-02-29") ?? 0, 12)?)
+    let durations: [(str, Duration); 6] = [
+        ("3d", Duration { seconds: 3 * DAY })
+        ("2w", Duration { seconds: 14 * DAY })
+        ("12h", Duration { seconds: 12 * HOUR })
+        ("1.5d", Duration { seconds: 36 * HOUR })
+        ("30m", Duration { seconds: 1800 })
+        ("2y", Duration { months: 24 })
+    ]
+    for index in 0..durations.len() { assert duration_parse(durations[index].0) == .Some(durations[index].1) }
+    for text in ["d", "-3d", "3q", "1.5M", "3"] { assert duration_parse(text).is_none() }
+}
+
+test "tasks resolve in any order" {
+    let gantt = parse("""
+        gantt
+            title Plan
+            dateFormat YYYY-MM-DD
+            axisFormat %m/%d
+            excludes weekends
+            section Design
+            Research      :done, research, 2024-01-01, 5d
+            Mockups       :active, mockups, after research, 1w
+            section Build
+            Backend       :crit, backend, after mockups, 10d
+            Frontend      :frontend, after review, 3d
+            Review        :milestone, review, after backend, 0d
+            Polish        :2d
+            Freeze        :2024-02-20, until polish2
+            Polish two    :polish2, 2024-03-01, 2024-03-04
+        """)?
+    resolve(mut gantt)?
+    let day = DAY
+    let first = date_parse("2024-01-01") ?? 0
+    assert gantt.title == "Plan" && gantt.sections.len() == 2 && gantt.tasks.len() == 8
+    assert gantt.tasks[0].done && gantt.tasks[0].end == first + 5 * day
+    assert gantt.tasks[1].start == first + 5 * day
+    assert gantt.tasks[2].crit && gantt.tasks[2].end == first + 22 * day
+    assert gantt.tasks[4].milestone && gantt.tasks[4].start == first + 22 * day
+    assert gantt.tasks[3].end == first + 25 * day && gantt.tasks[3].section == 2
+    assert gantt.tasks[5].start == gantt.tasks[4].end
+    assert date_parse("2024-03-01") == .Some(gantt.tasks[6].end)
+}
+
+test "malformed input" {
+    let sources = [
+        "gantt"
+        "gantt\nTask : 3d"
+        "gantt\ndateFormat DD-MM\nA : 2024-01-01, 1d"
+        "gantt\nA : a, after b, 1d\nB : b, after a, 1d"
+        "gantt\nA : a, after zz, 1d"
+        "gantt\nA : 2024-01-05, 2024-01-01"
+        "gantt\nA : 2024-01-01, 1d, 2d, 3d"
+        "gantt\nA without colon"
+        "gantt\nA : 2024-02-30, 1d"
+    ]
+    provide { scene.Measurer.Fixed } {
+        for source in sources { assert mermaid.outcome(source) == "syntax" }
+    }
+}
+
+test "charts of any span stay inside the scene" {
+    provide { scene.Measurer.Fixed } {
+        assert mermaid.outcome("gantt\nA : 9999-12-01, 2M") == "overflow"
+        for tasks in [
+            "title A rather long title for a small chart\nsection Section one\nA task with a very long label that cannot fit :a1, 2024-01-01, 1d\nsection Two\nShip :milestone, crit, 2024-01-21, 0d"
+            "Only hours : 2024-01-01, 7h\nNext : 30m"
+            "Century : 1900-01-01, 2000-01-01"
+        ] { scene.assert_inside(render("gantt\n$tasks")?) }
+    }
+}
+
+test "every prefix and every deletion renders or fails cleanly" {
+    provide { scene.Measurer.Fixed } {
+        mermaid.assert_robust("""
+            gantt
+                title Plan
+                dateFormat YYYY-MM-DD
+                section Design
+                Research      :done, research, 2024-01-01, 5d
+                Mockups       :active, mockups, after research, 1w
+                section Build
+                Backend       :crit, backend, after mockups, 10d
+                Review        :milestone, review, after backend, 0d
+                Polish        :2d
+            """)
+    }
+}

@@ -45,8 +45,8 @@ priv struct Parser {
 
 priv fn parse(source: view str) -> Parser fails { scene.Error } {
     let p = Parser { entities: [], entity_indexes: Map.new(), relationships: [] }
-    let statements = graph.statements(source)
-    if statements.is_empty() || !graph.word_is(statements[0], "erDiagram") { fail .Syntax }
+    let statements = mermaid.statements(source)
+    if statements.is_empty() || !mermaid.word_is(statements[0], "erDiagram") { fail .Syntax }
     for index in 1..statements.len() {
         if p.body != graph.NONE { p.body_parse(statements[index])? } else { p.statement_parse(statements[index])? }
     }
@@ -55,23 +55,23 @@ priv fn parse(source: view str) -> Parser fails { scene.Error } {
 }
 
 priv fn Parser.statement_parse(mut p: Parser, text: view str) fails { scene.Error } {
-    if graph.word_is(text, "direction") {
-        p.direction = graph.Direction.parse(graph.trim(text["direction".len()..])) ?? fail scene.Error.Syntax
+    if mermaid.word_is(text, "direction") {
+        p.direction = graph.Direction.parse(mermaid.trim(text["direction".len()..])) ?? fail scene.Error.Syntax
         return
     }
-    for word in ["classDef", "class", "style", "accTitle", "accDescr"] { if graph.word_is(text, word) { return } }
+    for word in ["classDef", "class", "style", "accTitle", "accDescr"] { if mermaid.word_is(text, word) { return } }
     if operator_find(text) is .Some(operator) { return p.relationship_parse(text, operator)? }
     let brace = std.text.find_byte_in(text, 0, text.len(), '{')
     let entity = p.entity_get(text[..brace])?
     if brace == text.len() { return }
     p.body = entity
-    let rest = graph.trim(text[brace + 1..])
+    let rest = mermaid.trim(text[brace + 1..])
     if !rest.is_empty() { p.body_parse(rest)? }
 }
 
 priv fn Parser.body_parse(mut p: Parser, text: view str) fails { scene.Error } {
     let closes = text.ends_with("}")
-    let line: view str = if closes { graph.trim(text[..text.len() - 1]) } else { text }
+    let line: view str = if closes { mermaid.trim(text[..text.len() - 1]) } else { text }
     if !line.is_empty() { p.attribute_parse(line)? }
     if closes { p.body = graph.NONE }
 }
@@ -84,8 +84,8 @@ priv fn Parser.attribute_parse(mut p: Parser, text: view str) fails { scene.Erro
     if name.is_empty() || kind.starts_with("\"") || name.starts_with("\"") { fail .Syntax }
     let quote = std.text.find_byte_in(rest, 0, rest.len(), '"')
     if quote < rest.len() && !rest.ends_with("\"") { fail .Syntax }
-    let keys = graph.trim(rest[..quote])
-    let comment = graph.unquote(rest[quote..])
+    let keys = mermaid.trim(rest[..quote])
+    let comment = mermaid.unquote(rest[quote..])
     p.attribute_count += 1
     p.entities[p.body].attributes.push(Attribute { columns: [kind.to_owned(), name.to_owned(), keys.to_owned(), comment.to_owned()] })
 }
@@ -93,8 +93,8 @@ priv fn Parser.attribute_parse(mut p: Parser, text: view str) fails { scene.Erro
 /// The first word of the text, and the rest without blanks around it.
 priv fn word_split(text: view str) -> (view str, view str) {
     let end: u64 = 0
-    while end < text.len() && !graph.is_blank(text.byte(end)) { end += 1 }
-    (text[..end], graph.trim(text[end..]))
+    while end < text.len() && !mermaid.is_blank(text.byte(end)) { end += 1 }
+    (text[..end], mermaid.trim(text[end..]))
 }
 
 priv fn Parser.relationship_parse(mut p: Parser, text: view str, operator: Operator) fails { scene.Error } {
@@ -104,24 +104,24 @@ priv fn Parser.relationship_parse(mut p: Parser, text: view str, operator: Opera
     let source = p.entity_get(text[..operator.start - 2])?
     let target = p.entity_get(rest[..colon])?
     let label: view str = if colon < rest.len() { rest[colon + 1..] } else { rest[..0] }
-    p.relationships.push(Relationship { source, target, operator, text: graph.unquote(label).to_owned() })
+    p.relationships.push(Relationship { source, target, operator, text: mermaid.unquote(label).to_owned() })
 }
 
 /// Finds an entity by name, or declares it. Accepts `"quoted names"` and an alias in brackets:
 /// `p[Person]` or `p["Person"]`.
 priv fn Parser.entity_get(mut p: Parser, text: view str) -> u32 fails { scene.Error } {
-    let id = graph.trim(text)
+    let id = mermaid.trim(text)
     let name: Option<str> = .None
     if id.ends_with("]") {
         let open = std.text.find_byte_in(id, 0, id.len(), '[')
         if open == id.len() { fail .Syntax }
-        name = .Some(graph.unquote(id[open + 1..id.len() - 1]).to_owned())
-        id = graph.trim(id[..open])
+        name = .Some(mermaid.unquote(id[open + 1..id.len() - 1]).to_owned())
+        id = mermaid.trim(id[..open])
     }
     if id.len() >= 2 && id.starts_with("\"") && id.ends_with("\"") {
         id = id[1..id.len() - 1]
     } else {
-        for at in 0..id.len() { if !graph.identifier_char(id.byte(at)) { fail .Syntax } }
+        for at in 0..id.len() { if !mermaid.identifier_char(id.byte(at)) { fail .Syntax } }
     }
     if id.is_empty() { fail .Syntax }
     if p.entity_indexes.lookup(id) is .Some(index) {

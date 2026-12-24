@@ -73,6 +73,6 @@ test "labels break at br tags" {
 }
 
 test "statements end at line ends and semicolons outside of quotes" {
-    assert std.text.join(statements("a;b\r\n%% c\n\n \"x;y\" ; z").map { s => s.to_owned() }, "|") == "a|b|\"x;y\"|z"
-    assert unquote(" \"q\" ") == "q"
+    assert std.text.join(mermaid.statements("a;b\r\n%% c\n\n \"x;y\" ; z").map { s => s.to_owned() }, "|") == "a|b|\"x;y\"|z"
+    assert mermaid.unquote(" \"q\" ") == "q"
 }

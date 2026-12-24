@@ -1,0 +1,140 @@
+namespace sequence
+
+priv const SAMPLE: str = """
+    sequenceDiagram
+        title Checkout
+        autonumber
+        actor User
+        box Aqua Frontend
+        participant Web as Web app
+        end
+        participant API
+        participant DB as Database
+        participant Pay as Payments<br/>provider
+        User->>+Web: Open cart
+        Web->>+API: GET /cart
+        API->>DB: SELECT items
+        DB-->>API: rows
+        API-->>-Web: cart JSON
+        Note over Web,API: Cached for 30 s
+        loop Every item
+            Web->>Web: Render line
+        end
+        alt Card on file
+            Web->>Pay: Charge
+            Pay--)Web: Accepted
+        else New card
+            Web-xPay: Tokenize
+            opt 3-D Secure
+                Pay->>User: Challenge
+            end
+        end
+        Note right of Pay: Async webhook
+        deactivate Web
+        User<<->>Web: Done
+    """
+
+test "participants, messages, and blocks" {
+    provide { scene.Measurer.Fixed } {
+        let d = parse(SAMPLE)?
+        assert d.title.lines[0].text == "Checkout"
+        assert d.participants.len() == 5
+        assert d.participants[0].actor && d.participants[1].label.lines[0].text == "Web app"
+        assert d.participants[1].box == .Some(0) && d.participants[2].box == .None
+        assert d.boxes[0].lines[0].text == "Frontend"
+        assert d.blocks.len() == 3 && d.blocks[1].kind == .Alt
+        assert d.activation_count == 2
+        let .Message(first) = d.events[0] else { return assert false }
+        assert first.activate_target && first.number == 1 && first.arrow.head_end == .Arrow
+    }
+}
+
+test "arrow forms" {
+    let cases: [(str, scene.Dash, scene.Head, scene.Head); 11] = [
+        ("A->B", .Solid, .None, .None)
+        ("A-->B", .Dashed, .None, .None)
+        ("A->>B", .Solid, .None, .Arrow)
+        ("A-->>B", .Dashed, .None, .Arrow)
+        ("A-xB", .Solid, .None, .Cross)
+        ("A--xB", .Dashed, .None, .Cross)
+        ("A-)B", .Solid, .None, .ArrowOpen)
+        ("A--)B", .Dashed, .None, .ArrowOpen)
+        ("A<<->>B", .Solid, .Arrow, .Arrow)
+        ("A<<-->>B", .Dashed, .Arrow, .Arrow)
+        ("x-ray->>B", .Solid, .None, .Arrow)
+    ]
+    for index in 0..cases.len() {
+        let .Some((start, found)) = arrow_find(cases[index].0) else { return assert false }
+        let arrow = ARROWS[found].1
+        assert arrow.dash == cases[index].1 && arrow.head_start == cases[index].2 && arrow.head_end == cases[index].3
+        assert cases[index].0[start + ARROWS[found].0.len()..] == "B"
+    }
+    assert arrow_find("A B").is_none()
+}
+
+test "malformed input" {
+    let sources = [
+        "sequenceDiagram\nA B"
+        "sequenceDiagram\nloop x\nA->>B: y"
+        "sequenceDiagram\nA->>B: y\nend"
+        "sequenceDiagram\nloop\nelse\nend"
+        "sequenceDiagram\nNote over A B"
+        "sequenceDiagram\nNote left of A,B: x"
+        "sequenceDiagram\nA->>B: x\ndeactivate B"
+        "sequenceDiagram\n->>B: x"
+        "sequenceDiagram\nloop\nbox\nend\nend"
+        "sequenceDiagram\ncreate"
+        "sequenceDiagram\nautonumber 1 2 3"
+        "sequenceDiagram"
+    ]
+    provide { scene.Measurer.Fixed } {
+        for source in sources { assert mermaid.outcome(source) == "syntax" }
+    }
+}
+
+test "limits overflow" {
+    let participants = "sequenceDiagram\n"
+    for index in 0..=PARTICIPANTS_MAX { participants.push("participant P$index\n") }
+    let nested = "sequenceDiagram\n"
+    for _ in 0..=DEPTH_MAX { nested.push("loop\n") }
+    provide { scene.Measurer.Fixed } {
+        assert mermaid.outcome(participants) == "overflow"
+        assert mermaid.outcome(nested) == "overflow"
+    }
+}
+
+test "participants sit above and below without overlaps" {
+    provide { scene.Measurer.Fixed } {
+        let out = render(SAMPLE)?
+        scene.assert_inside(out)
+        let boxes: Vec<scene.Rect> = []
+        for command in out.commands {
+            if command is .Rect { rect, fill, .. } { if fill is .NodeFill && rect.width >= PARTICIPANT_WIDTH_MIN { boxes.push(rect) } }
+        }
+        assert boxes.len() == 8
+        for i in 0..boxes.len() {
+            for j in (i + 1)..boxes.len() {
+                let apart_x = boxes[i].x + boxes[i].width <= boxes[j].x || boxes[j].x + boxes[j].width <= boxes[i].x
+                assert apart_x || boxes[i].y + boxes[i].height <= boxes[j].y || boxes[j].y + boxes[j].height <= boxes[i].y
+            }
+        }
+    }
+}
+
+test "columns widen for long labels" {
+    provide { scene.Measurer.Fixed } {
+        let out = render("sequenceDiagram\nA->>B: a message label that is much wider than the participant boxes\nB->>C: short\n")?
+        let lifelines: Vec<f32> = []
+        for command in out.commands {
+            if command is .Line { points, dash, .. } { if dash is .Dashed { lifelines.push(out.points_at(points)[0].x) } }
+        }
+        let label_width = scene.Measurer.measure("a message label that is much wider than the participant boxes", .Regular).width
+        assert lifelines.len() == 3
+        assert lifelines[1] - lifelines[0] >= label_width + 2.0 * MESSAGE_PADDING
+        assert lifelines[2] - lifelines[1] < label_width
+    }
+}
+
+test "every prefix and every deletion renders or fails cleanly" {
+    provide { scene.Measurer.Fixed } { mermaid.assert_robust(SAMPLE) }
+}

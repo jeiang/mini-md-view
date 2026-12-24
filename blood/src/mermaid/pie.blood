@@ -1,0 +1,149 @@
+/// Mermaid pie charts: `pie [showData] [title Text]` followed by `"Label" : value` rows.
+///
+/// Wedges start at 12 o'clock and run clockwise. Percentages sit inside the wedges that have room for
+/// them, and a legend with color swatches sits to the right of the pie.
+namespace pie
+
+priv const SLICES_MAX: u32 = 64
+
+priv const PADDING: f32 = 16.0
+priv const RADIUS: f32 = 120.0
+priv const TITLE_GAP: f32 = 16.0
+priv const LEGEND_GAP: f32 = 36.0
+priv const LEGEND_ROW_HEIGHT: f32 = 24.0
+priv const LEGEND_SWATCH_SIZE: f32 = 14.0
+priv const LEGEND_SWATCH_GAP: f32 = 10.0
+/// Percentage labels sit at this distance from the center, where wedges are wide enough for text.
+priv const LABEL_RADIUS: f64 = 79.2
+priv const LABEL_CLEARANCE: f64 = 6.0
+
+priv struct Slice { label: str, value: f64 }
+
+priv struct Pie { title: str, show_data: bool, slices: Vec<Slice>, total: f64 }
+
+priv fn parse(source: view str) -> Pie fails { scene.Error } {
+    let pie = Pie { title: "", show_data: false, slices: [], total: 0.0 }
+    let lines = mermaid.lines(source)
+    if lines.is_empty() { fail .Syntax }
+    let rest = mermaid.word_strip(lines[0], "pie") ?? fail scene.Error.Syntax
+    if mermaid.word_strip(rest, "showData") is .Some(after) {
+        pie.show_data = true
+        rest = after
+    }
+    if mermaid.word_strip(rest, "title") is .Some(title) { pie.title = title.to_owned() } else if !rest.is_empty() { fail .Syntax }
+    for index in 1..lines.len() {
+        if mermaid.word_strip(lines[index], "title") is .Some(title) {
+            pie.title = title.to_owned()
+        } else if mermaid.word_is(lines[index], "showData") {
+            pie.show_data = true
+        } else {
+            let slice = slice_parse(lines[index])?
+            if pie.slices.len() == SLICES_MAX { fail .Overflow }
+            pie.total += slice.value
+            pie.slices.push(slice)
+        }
+    }
+    if !(pie.total > 0.0) { fail .Syntax }
+    if !pie.total.is_finite() { fail .Overflow }
+    pie
+}
+
+priv fn slice_parse(line: view str) -> Slice fails { scene.Error } {
+    if !line.starts_with("\"") { fail .Syntax }
+    let quote_end = std.text.find_sub_in(line, 1, line.len(), "\"") ?? fail scene.Error.Syntax
+    let rest = mermaid.trim(line[quote_end + 1..])
+    if !rest.starts_with(":") { fail .Syntax }
+    let value = std.num.parse_f64(mermaid.trim(rest[1..]).to_owned()) ?? fail scene.Error.Syntax
+    if !value.is_finite() || value < 0.0 { fail .Syntax }
+    Slice { label: mermaid.trim(line[1..quote_end]).to_owned(), value }
+}
+
+pub fn render(source: view str) -> scene.Scene needs { scene.Measurer } fails { scene.Error } {
+    let pie = parse(source)?
+    let out = scene.Scene.new()
+    // Legend entries come first, because their widths decide the scene width.
+    let entries: Vec<str> = []
+    let legend_text_width: f32 = 0.0
+    for slice in pie.slices {
+        let entry = slice.label.clone()
+        if pie.show_data {
+            entry.push(" [")
+            entry.push_f64_shortest_compact(slice.value)
+            entry.push("]")
+        }
+        legend_text_width = legend_text_width.max(scene.Measurer.measure(entry, .Regular).width)
+        entries.push(entry)
+    }
+    let legend_width = LEGEND_SWATCH_SIZE + LEGEND_SWATCH_GAP + legend_text_width
+    let legend_height = entries.len().to_f32() * LEGEND_ROW_HEIGHT
+    let content_width = 2.0 * RADIUS + LEGEND_GAP + legend_width
+    let content_height = legend_height.max(2.0 * RADIUS)
+
+    let top = PADDING
+    let width = content_width + 2.0 * PADDING
+    if !pie.title.is_empty() {
+        let size = scene.Measurer.measure(pie.title, .Bold)
+        width = width.max(size.width + 2.0 * PADDING)
+        out.add(.Text { origin: scene.Point { x: width / 2.0, y: top + size.height / 2.0 }, font: .Bold, text: out.text_add(pie.title) })
+        top += size.height + TITLE_GAP
+    }
+    let left = (width - content_width) / 2.0
+    let center = scene.Point { x: left + RADIUS, y: top + content_height / 2.0 }
+    wedges_draw(mut out, pie, center)
+    legend_draw(mut out, entries, scene.Point { x: left + 2.0 * RADIUS + LEGEND_GAP, y: center.y - legend_height / 2.0 })
+    out.size = scene.Size { width, height: top + content_height + PADDING }
+    out
+}
+
+/// Series colors wrap around, so the last wedge skips a color when it would otherwise touch a wedge of
+/// the same color: the first one.
+priv fn slice_color(index: u32, count: u32) -> scene.Color {
+    let wraps = count > scene.SERIES_COUNT && index % scene.SERIES_COUNT == 0
+    scene.Color.series(if wraps && index == count - 1 { index + 1 } else { index })
+}
+
+priv fn wedges_draw(mut out: scene.Scene, pie: Pie, center: scene.Point) needs { scene.Measurer } {
+    let cumulative: f64 = 0.0
+    for index in 0..pie.slices.len() {
+        let value = pie.slices[index].value
+        let fraction = value / pie.total
+        let angle_start = cumulative / pie.total * std.f64.TAU - std.f64.HALF_PI
+        cumulative += value
+        let angle_end = cumulative / pie.total * std.f64.TAU - std.f64.HALF_PI
+        if fraction == 0.0 { continue }
+        let fill = slice_color(index.to_u32(), pie.slices.len().to_u32())
+        if fraction > 0.9999 {
+            // A full turn has identical end points, which renderers draw as an empty arc.
+            let rect = scene.Rect { x: center.x - RADIUS, y: center.y - RADIUS, width: 2.0 * RADIUS, height: 2.0 * RADIUS }
+            out.add(.Ellipse { rect, fill })
+        } else {
+            out.add(.Wedge { center, radius: RADIUS, angle_start: angle_start.to_f32(), angle_end: angle_end.to_f32(), fill })
+        }
+        percentage_draw(mut out, fraction, (angle_start + angle_end) / 2.0, center)
+    }
+}
+
+/// The label must fit across the wedge (arc length) and along it (wedge height).
+priv fn percentage_draw(mut out: scene.Scene, fraction: f64, angle_middle: f64, center: scene.Point) needs { scene.Measurer } {
+    let text = "${(fraction * 100.0).round().to_u64()}%"
+    let size = scene.Measurer.measure(text, .Small)
+    let arc_length = LABEL_RADIUS * fraction * std.f64.TAU
+    let fits_across = arc_length >= size.width.to_f64() + LABEL_CLEARANCE
+    let fits_along = fraction >= 0.5 || arc_length >= size.height.to_f64() + LABEL_CLEARANCE
+    if !fits_across || !fits_along { return }
+    let origin = scene.Point {
+        x: center.x + (LABEL_RADIUS * angle_middle.cos()).to_f32()
+        y: center.y + (LABEL_RADIUS * angle_middle.sin()).to_f32()
+    }
+    out.add(.Text { origin, font: .Small, text: out.text_add(text) })
+}
+
+priv fn legend_draw(mut out: scene.Scene, entries: [str], origin: scene.Point) {
+    for index in 0..entries.len() {
+        let middle = origin.y + (index.to_f32() + 0.5) * LEGEND_ROW_HEIGHT
+        let swatch = scene.Rect { x: origin.x, y: middle - LEGEND_SWATCH_SIZE / 2.0, width: LEGEND_SWATCH_SIZE, height: LEGEND_SWATCH_SIZE }
+        out.add(.Rect { rect: swatch, radius: 3.0, fill: slice_color(index.to_u32(), entries.len().to_u32()) })
+        let text_origin = scene.Point { x: origin.x + LEGEND_SWATCH_SIZE + LEGEND_SWATCH_GAP, y: middle }
+        out.add(.Text { origin: text_origin, anchor: .Start, text: out.text_add(entries[index]) })
+    }
+}

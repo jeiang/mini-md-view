@@ -61,7 +61,7 @@ priv struct Parser {
 
 priv fn parse(source: view str) -> Parser fails { scene.Error } {
     let p = Parser { nodes: [], node_indexes: Map.new(), edges: [], subgraphs: [], stack: [] }
-    let statements = graph.statements(source)
+    let statements = mermaid.statements(source)
     if statements.is_empty() { fail .Syntax }
     p.header_parse(statements[0])?
     for index in 1..statements.len() { p.statement_parse(statements[index])? }
@@ -81,8 +81,8 @@ priv fn Parser.statement_parse(mut p: Parser, statement: view str) fails { scene
         p.stack.truncate(p.stack.len() - 1)
         return
     }
-    if graph.word_is(statement, "subgraph") { return p.subgraph_open(graph.trim(statement["subgraph".len()..]))? }
-    for word in IGNORED_WORDS { if graph.word_is(statement, word) { return } }
+    if mermaid.word_is(statement, "subgraph") { return p.subgraph_open(mermaid.trim(statement["subgraph".len()..]))? }
+    for word in IGNORED_WORDS { if mermaid.word_is(statement, word) { return } }
     if statement.starts_with("accTitle") || statement.starts_with("accDescr") { return }
     p.chain_parse(statement)?
 }
@@ -91,11 +91,11 @@ priv fn Parser.subgraph_open(mut p: Parser, rest: view str) fails { scene.Error 
     if rest.is_empty() { fail .Syntax }
     if p.subgraphs.len() == SUBGRAPHS_MAX || p.stack.len() == graph.CLUSTER_DEPTH_MAX { fail .Overflow }
     let id = rest.to_owned()
-    let title = graph.unquote(rest).to_owned()
+    let title = mermaid.unquote(rest).to_owned()
     if std.text.find_sub_in(rest, 0, rest.len(), "[") is .Some(open) {
         if rest.byte(rest.len() - 1) != ']' { fail .Syntax }
-        id = graph.trim(rest[..open]).to_owned()
-        title = graph.unquote(rest[open + 1..rest.len() - 1]).to_owned()
+        id = mermaid.trim(rest[..open]).to_owned()
+        title = mermaid.unquote(rest[open + 1..rest.len() - 1]).to_owned()
         if id.is_empty() { id = title.clone() }
     } else if rest.byte(0) == '"' {
         id = title.clone()
@@ -193,7 +193,7 @@ priv fn byte_at(text: view str, at: u64) -> u8 { if at < text.len() { text.byte(
 
 priv fn blanks_skip(text: view str, start: u64) -> u64 {
     let at = start
-    while graph.is_blank(byte_at(text, at)) { at += 1 }
+    while mermaid.is_blank(byte_at(text, at)) { at += 1 }
     at
 }
 
@@ -241,7 +241,7 @@ priv fn shape_parse(text: view str, mut at: u64) -> Option<(str, graph.Shape)> f
     }
     let .Some(end) = close_at else { fail .Syntax }
     at = end + close.len()
-    .Some((graph.unquote(text[start..end]).to_owned(), shape))
+    .Some((mermaid.unquote(text[start..end]).to_owned(), shape))
 }
 
 priv fn link_char(byte: u8) -> bool { byte == '-' || byte == '=' || byte == '.' || byte == '~' }
@@ -268,11 +268,11 @@ priv fn link_parse(text: view str, mut at: u64) -> Link fails { scene.Error } {
     if body.len() < 2 { fail .Syntax }
     link.head_end = head_end_parse(text, mut at)
     let opener = body == "--" || body == "==" || body == "-."
-    if opener && link.head_end is .None && graph.is_blank(byte_at(text, at)) {
+    if opener && link.head_end is .None && mermaid.is_blank(byte_at(text, at)) {
         // The text of `-- text -->` runs until the closing link token.
         let close_token = if body == "==" { "==" } else if body == "-." { ".-" } else { "--" }
         let close = std.text.find_sub_in(text, at, text.len(), close_token) ?? fail scene.Error.Syntax
-        link.text = graph.unquote(text[at..close]).to_owned()
+        link.text = mermaid.unquote(text[at..close]).to_owned()
         at = close
         let end = link_body(text, mut at)
         link.head_end = head_end_parse(text, mut at)
@@ -289,7 +289,7 @@ priv fn link_parse(text: view str, mut at: u64) -> Link fails { scene.Error } {
     at = blanks_skip(text, at)
     if byte_at(text, at) == '|' {
         let close = std.text.find_sub_in(text, at + 1, text.len(), "|") ?? fail scene.Error.Syntax
-        link.text = graph.unquote(text[at + 1..close]).to_owned()
+        link.text = mermaid.unquote(text[at + 1..close]).to_owned()
         at = close + 1
     }
     link

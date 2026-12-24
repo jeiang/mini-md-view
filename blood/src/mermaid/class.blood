@@ -58,9 +58,9 @@ priv struct Parser {
 
 priv fn parse(source: view str) -> Parser fails { scene.Error } {
     let p = Parser { classes: [], class_indexes: Map.new(), relations: [], namespaces: [], scopes: [] }
-    let statements = graph.statements(source)
+    let statements = mermaid.statements(source)
     if statements.is_empty() { fail .Syntax }
-    if !graph.word_is(statements[0], "classDiagram") && !graph.word_is(statements[0], "classDiagram-v2") { fail .Syntax }
+    if !mermaid.word_is(statements[0], "classDiagram") && !mermaid.word_is(statements[0], "classDiagram-v2") { fail .Syntax }
     for index in 1..statements.len() {
         if p.body != graph.NONE { p.body_parse(statements[index])? } else { p.statement_parse(statements[index])? }
     }
@@ -74,14 +74,14 @@ priv fn Parser.statement_parse(mut p: Parser, text: view str) fails { scene.Erro
         p.scopes.truncate(p.scopes.len() - 1)
         return
     }
-    if graph.word_is(text, "direction") {
-        p.direction = graph.Direction.parse(graph.trim(text["direction".len()..])) ?? fail scene.Error.Syntax
+    if mermaid.word_is(text, "direction") {
+        p.direction = graph.Direction.parse(mermaid.trim(text["direction".len()..])) ?? fail scene.Error.Syntax
         return
     }
-    for word in IGNORED_WORDS { if graph.word_is(text, word) { return } }
-    if graph.word_is(text, "namespace") { return p.namespace_open(graph.trim(text["namespace".len()..]))? }
-    if graph.word_is(text, "class") { return p.declaration_parse(graph.trim(text["class".len()..]))? }
-    if graph.word_is(text, "note") { return p.note_parse(graph.trim(text["note".len()..]))? }
+    for word in IGNORED_WORDS { if mermaid.word_is(text, word) { return } }
+    if mermaid.word_is(text, "namespace") { return p.namespace_open(mermaid.trim(text["namespace".len()..]))? }
+    if mermaid.word_is(text, "class") { return p.declaration_parse(mermaid.trim(text["class".len()..]))? }
+    if mermaid.word_is(text, "note") { return p.note_parse(mermaid.trim(text["note".len()..]))? }
     if text.starts_with("<<") {
         let close = std.text.find_sub_in(text, 0, text.len(), ">>") ?? fail scene.Error.Syntax
         let class = p.class_get(text[close + 2..])?
@@ -99,7 +99,7 @@ priv fn Parser.statement_parse(mut p: Parser, text: view str) fails { scene.Erro
 /// Lines inside `class A { }`: members, an annotation, and the closing brace.
 priv fn Parser.body_parse(mut p: Parser, text: view str) fails { scene.Error } {
     let closes = text.ends_with("}")
-    let member: view str = if closes { graph.trim(text[..text.len() - 1]) } else { text }
+    let member: view str = if closes { mermaid.trim(text[..text.len() - 1]) } else { text }
     if member.len() >= 4 && member.starts_with("<<") && member.ends_with(">>") {
         p.classes[p.body].annotation = member[2..member.len() - 2].clone()
     } else {
@@ -112,7 +112,7 @@ priv fn Parser.scope_current(p: Parser) -> u32 { if p.scopes.is_empty() { graph.
 
 priv fn Parser.namespace_open(mut p: Parser, text: view str) fails { scene.Error } {
     if !text.ends_with("{") { fail .Syntax }
-    let name = graph.trim(text[..text.len() - 1])
+    let name = mermaid.trim(text[..text.len() - 1])
     if name.is_empty() { fail .Syntax }
     if p.namespaces.len() == NAMESPACES_MAX || p.scopes.len() == graph.CLUSTER_DEPTH_MAX { fail .Overflow }
     let parent = p.scope_current()
@@ -123,7 +123,7 @@ priv fn Parser.namespace_open(mut p: Parser, text: view str) fails { scene.Error
 /// `class A`, `class A~T~`, `class A["Label"]`, each optionally opening a `{` body.
 priv fn Parser.declaration_parse(mut p: Parser, text: view str) fails { scene.Error } {
     let brace = std.text.find_byte_in(text, 0, text.len(), '{')
-    let rest = graph.trim(text[..brace])
+    let rest = mermaid.trim(text[..brace])
     let named = std.text.find_sub_in(rest, 0, rest.len(), "[\"")
     let end = named ?? rest.len()
     if named.is_some() && (!rest.ends_with("\"]") || rest.len() < end + 4) { fail .Syntax }
@@ -131,26 +131,26 @@ priv fn Parser.declaration_parse(mut p: Parser, text: view str) fails { scene.Er
     if named.is_some() { p.classes[class].name = rest[end + 2..rest.len() - 2].clone() }
     if brace == text.len() { return }
     p.body = class
-    let body = graph.trim(text[brace + 1..])
+    let body = mermaid.trim(text[brace + 1..])
     if !body.is_empty() { p.body_parse(body)? }
 }
 
 /// `note for A "text"` sits beside its class. Floating notes have no anchor: skipped.
 priv fn Parser.note_parse(mut p: Parser, text: view str) fails { scene.Error } {
     if text.starts_with("\"") { return }
-    if !graph.word_is(text, "for") { fail .Syntax }
-    let after = graph.trim(text["for".len()..])
+    if !mermaid.word_is(text, "for") { fail .Syntax }
+    let after = mermaid.trim(text["for".len()..])
     let quote = std.text.find_byte_in(after, 0, after.len(), '"')
     if quote == after.len() { fail .Syntax }
     let class = p.class_get(after[..quote])?
-    let content = graph.unquote(after[quote..])
+    let content = mermaid.unquote(after[quote..])
     if !content.is_empty() { p.classes[class].note = content.to_owned() }
 }
 
 priv fn Parser.relation_parse(mut p: Parser, text: view str, operator: Operator, colon: u64) fails { scene.Error } {
     if p.relations.len() == RELATIONS_MAX { fail .Overflow }
-    let left = graph.trim(text[..operator.start])
-    let right = graph.trim(text[operator.end..colon])
+    let left = mermaid.trim(text[..operator.start])
+    let right = mermaid.trim(text[operator.end..colon])
     // Cardinalities are quoted, between a class and the operator: `A "1" -- "*" B`.
     let left_open = left.len()
     if left.len() >= 2 && left.ends_with("\"") { left_open = std.bytes.rfind_byte(left[..left.len() - 1], '"') ?? left.len() }
@@ -170,15 +170,15 @@ priv fn Parser.relation_parse(mut p: Parser, text: view str, operator: Operator,
         dashed: operator.dashed
         cardinality_start: if left_open < left.len() { left[left_open + 1..left.len() - 1].clone() } else { "" }
         cardinality_end: if right_close > 0 { right[1..right_close - 1].clone() } else { "" }
-        text: graph.unquote(label).to_owned()
+        text: mermaid.unquote(label).to_owned()
     })
 }
 
 /// Finds a class by id, or declares it in the current namespace. A `~T~` suffix sets the generic
 /// parameter.
 priv fn Parser.class_get(mut p: Parser, text: view str) -> u32 fails { scene.Error } {
-    let id = graph.trim(text)
-    if std.text.find_sub_in(id, 0, id.len(), ":::") is .Some(end) { id = graph.trim(id[..end]) }
+    let id = mermaid.trim(text)
+    if std.text.find_sub_in(id, 0, id.len(), ":::") is .Some(end) { id = mermaid.trim(id[..end]) }
     let generic: view str = id[..0]
     let tilde = std.text.find_byte_in(id, 0, id.len(), '~')
     if tilde < id.len() {
@@ -187,7 +187,7 @@ priv fn Parser.class_get(mut p: Parser, text: view str) -> u32 fails { scene.Err
         id = id[..tilde]
     }
     if id.is_empty() { fail .Syntax }
-    for at in 0..id.len() { if !graph.identifier_char(id.byte(at)) { fail .Syntax } }
+    for at in 0..id.len() { if !mermaid.identifier_char(id.byte(at)) { fail .Syntax } }
     if p.class_indexes.lookup(id) is .Some(index) {
         if !generic.is_empty() { p.classes[index].generic = generic.to_owned() }
         return index
@@ -200,10 +200,10 @@ priv fn Parser.class_get(mut p: Parser, text: view str) -> u32 fails { scene.Err
 }
 
 priv fn Parser.member_add(mut p: Parser, class: u32, text: view str) fails { scene.Error } {
-    let member = graph.trim(text)
+    let member = mermaid.trim(text)
     // Static (`$`) and abstract (`*`) markers need underline and italics, which text commands lack:
     // they are dropped.
-    if member.ends_with("$") || member.ends_with("*") { member = graph.trim(member[..member.len() - 1]) }
+    if member.ends_with("$") || member.ends_with("*") { member = mermaid.trim(member[..member.len() - 1]) }
     if member.is_empty() { return }
     if p.member_count == MEMBERS_MAX { fail .Overflow }
     p.member_count += 1
@@ -256,7 +256,7 @@ priv fn operator_find(text: view str) -> Option<Operator> {
 priv fn marker_standalone(byte: u8, neighbor: u8) -> bool {
     match byte {
         '<' | '>' | '*' => true
-        'o' => graph.is_blank(neighbor) || neighbor == '"'
+        'o' => mermaid.is_blank(neighbor) || neighbor == '"'
         _ => false
     }
 }
@@ -272,7 +272,7 @@ priv fn display(text: str) -> str {
         if text.byte(at) != '~' { continue }
         let next: u8 = if at + 1 < text.len() { text.byte(at + 1) } else { ' ' }
         out.push(text[start..at])
-        out.push(if graph.identifier_char(next) && next != '-' { "<" } else { ">" })
+        out.push(if mermaid.identifier_char(next) && next != '-' { "<" } else { ">" })
         start = at + 1
     }
     out.push(text[start..])

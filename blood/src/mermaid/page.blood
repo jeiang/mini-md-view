@@ -1,0 +1,97 @@
+/// A drawing that finds its own size, for the diagrams that are not graphs.
+namespace page
+
+priv const PADDING: f32 = 16.0
+
+/// Appends commands while tracking their bounds. `finish` moves them so that the bounds start at the
+/// padding.
+pub struct Page { pub out: scene.Scene, priv low: scene.Point, priv high: scene.Point }
+
+@derive(Copy)
+pub struct TextStyle { pub anchor: scene.Anchor = .Middle, pub font: scene.Font = .Regular, pub color: scene.Color = .Text }
+
+pub fn Page.new() -> Page {
+    Page {
+        out: scene.Scene.new()
+        low: scene.Point { x: std.f32.INFINITY, y: std.f32.INFINITY }
+        high: scene.Point { x: std.f32.NEG_INFINITY, y: std.f32.NEG_INFINITY }
+    }
+}
+
+priv fn Page.include(mut p: Page, x: f32, y: f32) {
+    p.low = scene.Point { x: p.low.x.min(x), y: p.low.y.min(y) }
+    p.high = scene.Point { x: p.high.x.max(x), y: p.high.y.max(y) }
+}
+
+priv fn Page.include_rect(mut p: Page, rect: scene.Rect) {
+    p.include(rect.x, rect.y)
+    p.include(rect.x + rect.width, rect.y + rect.height)
+}
+
+pub fn Page.rect_add(mut p: Page, rect: scene.Rect, radius: f32, fill: scene.Color, stroke: scene.Color) {
+    p.include_rect(rect)
+    p.out.add(.Rect { rect, radius, fill, stroke })
+}
+
+pub fn Page.ellipse_add(mut p: Page, center: scene.Point, radius: f32, fill: scene.Color, stroke: scene.Color, stroke_width: f32) {
+    let rect = scene.Rect { x: center.x - radius, y: center.y - radius, width: 2.0 * radius, height: 2.0 * radius }
+    p.include_rect(rect)
+    p.out.add(.Ellipse { rect, fill, stroke, stroke_width })
+}
+
+pub fn Page.polygon_add(mut p: Page, points: [scene.Point], fill: scene.Color, stroke: scene.Color) {
+    for point in points { p.include(point.x, point.y) }
+    p.out.add(.Polygon { points: p.out.points_add(points), fill, stroke })
+}
+
+pub fn Page.line_add(mut p: Page, points: [scene.Point], stroke: scene.Color, dash: scene.Dash, head_start: scene.Head, head_end: scene.Head) {
+    for point in points { p.include(point.x, point.y) }
+    p.out.add(.Line { points: p.out.points_add(points), stroke, dash, head_start, head_end })
+}
+
+/// Adds a line of text of the given size.
+pub fn Page.text_add(mut p: Page, text: str, size: scene.Size, origin: scene.Point, style: TextStyle) {
+    let left = match style.anchor { .Start => origin.x, .Middle => origin.x - size.width / 2.0, .End => origin.x - size.width }
+    p.include_rect(scene.Rect { x: left, y: origin.y - size.height / 2.0, width: size.width, height: size.height })
+    p.out.add(.Text { origin, anchor: style.anchor, font: style.font, color: style.color, text: p.out.text_add(text) })
+}
+
+/// Puts the last command that was added at `index` instead, where a placeholder kept its place under
+/// the commands after it.
+pub fn Page.slot_fill(mut p: Page, index: u64) {
+    let last = p.out.commands.len() - 1
+    p.out.commands[index] = p.out.commands[last]
+    p.out.commands.truncate(last)
+}
+
+/// Adds placeholders for commands whose place in the order is known before their extent. Returns the
+/// index of the first.
+pub fn Page.slots_reserve(mut p: Page, count: u64) -> u64 {
+    let first = p.out.commands.len()
+    for _ in 0..count { p.out.add(.Rect { rect: scene.Rect {} }) }
+    first
+}
+
+pub fn Page.finish(move p: Page) -> scene.Scene {
+    let dx = PADDING - p.low.x
+    let dy = PADDING - p.low.y
+    for point in mut p.out.points {
+        point.x += dx
+        point.y += dy
+    }
+    for index in 0..p.out.commands.len() {
+        p.out.commands[index] = match p.out.commands[index] {
+            .Rect { rect, radius, fill, stroke, stroke_width, dash } => .Rect { rect: moved(rect, dx, dy), radius, fill, stroke, stroke_width, dash }
+            .Ellipse { rect, fill, stroke, stroke_width } => .Ellipse { rect: moved(rect, dx, dy), fill, stroke, stroke_width }
+            .Text { origin, anchor, font, color, text } => .Text { origin: scene.Point { x: origin.x + dx, y: origin.y + dy }, anchor, font, color, text }
+            other => other
+        }
+    }
+    p.out.size = scene.Size {
+        width: (p.high.x - p.low.x + 2.0 * PADDING).ceil()
+        height: (p.high.y - p.low.y + 2.0 * PADDING).ceil()
+    }
+    p.out
+}
+
+priv fn moved(rect: scene.Rect, dx: f32, dy: f32) -> scene.Rect { scene.Rect { x: rect.x + dx, y: rect.y + dy, ..rect } }

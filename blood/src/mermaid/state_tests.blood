@@ -1,0 +1,106 @@
+namespace state
+
+priv const SAMPLE: str = """
+    stateDiagram-v2
+      [*] --> Idle
+      Idle --> Moving : start
+      state Moving {
+        [*] --> Accelerating
+        Accelerating --> Cruising : speed reached
+        Cruising --> Braking
+        Braking --> [*]
+      }
+      Moving --> Idle : stop
+      state check <<choice>>
+      Idle --> check
+      check --> Error : fault
+      check --> Idle : ok
+      state "Error state" as Error
+      Error : Needs a reset<br>by hand
+      note right of Error : Logged
+      state split <<fork>>
+      Error --> split
+      split --> Repair
+      split --> Report
+      state merge <<join>>
+      Repair --> merge
+      Report --> merge
+      merge --> [*]
+      note left of Idle
+        Waits for
+        a command
+      end note
+    """
+
+priv fn find(p: Parser, id: str) -> State fails { NotFound } { p.states[p.states.find_index({ state => state.id == id }) ?? fail NotFound {}].clone() }
+
+test "states, scopes, and pseudo-states" {
+    let p = parse(SAMPLE)?
+    let moving = find(p, "Moving")?
+    assert moving.composite != graph.NONE
+    assert find(p, "Cruising")?.scope_index == moving.composite
+    assert find(p, "check")?.kind == .Choice
+    assert find(p, "split")?.kind == .Fork
+    assert find(p, "merge")?.kind == .Join
+    // One start and one end at the top level, and one of each inside `Moving`.
+    assert p.states.count({ state => state.kind is .Start }) == 2
+    assert p.states.count({ state => state.kind is .End }) == 2
+    let failed = find(p, "Error")?
+    assert failed.name == "Error state" && failed.note == ["Logged"] && !failed.note_before
+    let idle = find(p, "Idle")?
+    assert idle.note == ["Waits for", "a command"] && idle.note_before
+    assert p.transitions[3].text == "speed reached"
+}
+
+test "malformed input" {
+    let sources = [
+        "stateDiagram-v2"
+        "stateDiagram-v2\n  A -->"
+        "stateDiagram-v2\n  }"
+        "stateDiagram-v2\n  state A {\n  B"
+        "stateDiagram-v2\n  note right of A\n  text"
+        "stateDiagram-v2\n  state A <<weird>>"
+        "stateDiagram-v2\n  A b --> C"
+        "stateDiagram-v2\n  note above A : x"
+    ]
+    provide { scene.Measurer.Fixed } {
+        for source in sources { assert mermaid.outcome(source) == "syntax" }
+    }
+}
+
+test "too many states overflow" {
+    let source = "stateDiagram\n"
+    for index in 0..=STATES_MAX { source.push("s$index\n") }
+    provide { scene.Measurer.Fixed } { assert mermaid.outcome(source) == "overflow" }
+}
+
+test "nodes and notes stay apart and inside the scene" {
+    provide { scene.Measurer.Fixed } {
+        for direction in ["TB", "LR"] {
+            let source = SAMPLE.replace("stateDiagram-v2\n", "stateDiagram-v2\ndirection $direction\n")
+            scene.assert_inside(render(source)?)
+            let p = parse(source)?
+            let g = graph.Graph.new(p.direction)
+            let _ = graph_build(p, mut g)?
+            g.layout()?
+            g.assert_nodes_disjoint()
+            for owner in g.nodes {
+                if owner.attachment.width == 0.0 { continue }
+                let note = graph.rect_centered(owner.attachment_center, owner.attachment)
+                for node in g.nodes {
+                    let rect = graph.node_rect(node)
+                    let apart_x = note.x + note.width <= rect.x || rect.x + rect.width <= note.x
+                    assert apart_x || note.y + note.height <= rect.y || rect.y + rect.height <= note.y
+                }
+            }
+        }
+    }
+}
+
+test "a note without lines is not drawn" {
+    provide { scene.Measurer.Fixed } { assert render("stateDiagram\nA --> B\nnote left of A\nend note")?.texts() == "A\nB\n" }
+}
+
+test "every prefix and every deletion renders or fails cleanly" {
+    provide { scene.Measurer.Fixed } { mermaid.assert_robust(SAMPLE) }
+}

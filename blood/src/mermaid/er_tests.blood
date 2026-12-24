@@ -1,0 +1,77 @@
+namespace er
+
+priv const SAMPLE: str = """
+    erDiagram
+      CUSTOMER ||--o{ ORDER : places
+      ORDER ||--|{ LINE-ITEM : contains
+      CUSTOMER }|..|{ DELIVERY-ADDRESS : uses
+      PRODUCT |o--o| LINE-ITEM : "appears in"
+      CUSTOMER {
+        string name
+        string custNumber PK "unique per region"
+        string sector
+      }
+      ORDER {
+        int orderNumber PK
+        string deliveryAddress FK
+        date placed
+      }
+      LINE-ITEM {
+        string productCode PK, FK
+        int quantity
+        float pricePerUnit
+      }
+      p[Product] { string sku UK }
+      p }o--|| PRODUCT : variant
+      ORDER ||--|| ORDER : "follows"
+    """
+
+test "entities, attributes, and relationships" {
+    let p = parse(SAMPLE)?
+    assert p.entities[2].id == "LINE-ITEM"
+    assert p.relationships[0].operator.source == .ExactlyOne && p.relationships[0].operator.target == .ZeroOrMore
+    assert p.relationships[0].operator.identifying
+    assert p.relationships[1].operator.target == .OneOrMore
+    assert !p.relationships[2].operator.identifying && p.relationships[2].operator.source == .OneOrMore
+    assert p.relationships[3].operator.source == .ZeroOrOne && p.relationships[3].text == "appears in"
+    assert p.relationships[4].operator.source == .ZeroOrMore
+    assert p.entities[0].attributes[1].columns[2] == "PK" && p.entities[0].attributes[1].columns[3] == "unique per region"
+    assert p.entities[2].attributes[0].columns[2] == "PK, FK"
+    assert p.entities[5].name == "Product" && p.entities[5].attributes.len() == 1
+}
+
+test "malformed input" {
+    let sources = [
+        "erDiagram"
+        "erDiagram\n  A {\n  string name"
+        "erDiagram\n  A {\n  string\n  }"
+        "erDiagram\n  A ||--o{ : x"
+        "erDiagram\n  A <>--<> B"
+        "erDiagram\n  A {\n  string name \"open\n  }"
+    ]
+    provide { scene.Measurer.Fixed } {
+        for source in sources { assert mermaid.outcome(source) == "syntax" }
+    }
+}
+
+test "too many attributes overflow" {
+    let source = "erDiagram\nA {\n"
+    for index in 0..=ATTRIBUTES_MAX { source.push("int a$index\n") }
+    source.push("}\n")
+    provide { scene.Measurer.Fixed } { assert mermaid.outcome(source) == "overflow" }
+}
+
+test "a sample renders without overlaps" {
+    provide { scene.Measurer.Fixed } {
+        scene.assert_inside(render(SAMPLE)?)
+        let p = parse(SAMPLE)?
+        let g = graph.Graph.new(p.direction)
+        let _ = graph_build(p, mut g)?
+        g.layout()?
+        g.assert_nodes_disjoint()
+    }
+}
+
+test "every prefix and every deletion renders or fails cleanly" {
+    provide { scene.Measurer.Fixed } { mermaid.assert_robust(SAMPLE) }
+}

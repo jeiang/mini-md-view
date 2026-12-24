@@ -1,4 +1,4 @@
-/// Labels, shapes and statement splitting, shared by the diagrams that `Graph` lays out.
+/// Labels and shapes, shared by the diagrams that `Graph` lays out.
 namespace graph
 
 priv const LABEL_LINES_MAX: u64 = 16
@@ -26,8 +26,8 @@ pub fn Label.append(mut label: Label, text: view str) needs { scene.Measurer } f
     let start: u64 = 0
     loop {
         if label.lines.len() == LABEL_LINES_MAX { fail .Overflow }
-        let (end, next) = line_break_find(text, start)
-        let line = trim(text[start..end]).to_owned()
+        let (end, next) = mermaid.break_find(text, start, true)
+        let line = mermaid.trim(text[start..end]).to_owned()
         let size = scene.Measurer.measure(line, label.font)
         label.size.width = label.size.width.max(size.width)
         label.size.height += size.height
@@ -50,66 +50,6 @@ pub fn Label.draw(label: Label, mut out: scene.Scene, center: scene.Point, color
         y += line.height
     }
 }
-
-/// Finds the first `<br>`, `<br/>`, or `<br />` tag (any case), or a literal `\n` escape, from `start` on.
-/// Returns where it starts and ends.
-priv fn line_break_find(text: view str, start: u64) -> (u64, u64) {
-    let size = text.len()
-    for index in start..size {
-        if text.byte(index) == '\\' && index + 1 < size && text.byte(index + 1) == 'n' { return (index, index + 2) }
-        if text.byte(index) != '<' || index + 3 > size { continue }
-        if std.text.ascii_lower(text.byte(index + 1)) != 'b' || std.text.ascii_lower(text.byte(index + 2)) != 'r' { continue }
-        let cursor = index + 3
-        while cursor < size && text.byte(cursor) == ' ' { cursor += 1 }
-        if cursor < size && text.byte(cursor) == '/' { cursor += 1 }
-        if cursor < size && text.byte(cursor) == '>' { return (index, cursor + 1) }
-    }
-    (size, size)
-}
-
-/// The text without spaces and tabs at its ends.
-pub fn trim(text: view str) -> view str {
-    let start: u64 = 0
-    let end = text.len()
-    while start < end && is_blank(text.byte(start)) { start += 1 }
-    while end > start && is_blank(text.byte(end - 1)) { end -= 1 }
-    text[start..end]
-}
-
-pub fn is_blank(byte: u8) -> bool { byte == ' ' || byte == '\t' }
-
-/// Removes one pair of surrounding double quotes, if present.
-pub fn unquote(text: view str) -> view str {
-    let trimmed = trim(text)
-    let size = trimmed.len()
-    if size >= 2 && trimmed.byte(0) == '"' && trimmed.byte(size - 1) == '"' { trimmed[1..size - 1] } else { trimmed }
-}
-
-/// Splits source into trimmed statements: lines, further split at `;` outside of quotes. Leaves out
-/// blank lines and `%%` comments. The first statement is the diagram header.
-pub fn statements(source: view str) -> Vec<view str> {
-    let out: Vec<view str> = []
-    let start: u64 = 0
-    let quoted = false
-    for at in 0..=source.len() {
-        let byte: u8 = if at < source.len() { source.byte(at) } else { '\n' }
-        if byte == '"' { quoted = !quoted }
-        if byte != '\n' && (byte != ';' || quoted) { continue }
-        let statement: view str = source[start..at]
-        start = at + 1
-        quoted = false
-        let trimmed: view str = statement.trim_view()
-        if !trimmed.is_empty() && !trimmed.starts_with("%%") { out.push(trimmed) }
-    }
-    out
-}
-
-/// Whether the text is the word, alone or in front of a blank.
-pub fn word_is(text: view str, word: str) -> bool {
-    text.starts_with(word) && (text.len() == word.len() || is_blank(text.byte(word.len())))
-}
-
-pub fn identifier_char(byte: u8) -> bool { std.text.is_ascii_alnum(byte) || byte == '_' || byte == '-' || byte >= 0x80 }
 
 priv fn point(x: f32, y: f32) -> scene.Point { scene.Point { x, y } }
 
