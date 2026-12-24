@@ -129,7 +129,7 @@ const font_size_code_block = 7;
 const font_size_tiny = 8;
 const font_size_note = 9;
 
-const CodeMode = enum { none, plain, highlight, mermaid };
+const CodeMode = enum { none, text, mermaid };
 
 const Builder = struct {
     storage: Id,
@@ -163,13 +163,15 @@ const Builder = struct {
 
     code_mode: CodeMode = .none,
     code_block: ?Id = null,
-    code_line_count: u32 = 0,
-    mermaid_start: u32 = 0,
-    mermaid_overflow: bool = false,
-    highlight_language: highlight.Language = undefined,
-    highlight_start: u32 = 0,
+    /// String position where the code block begins.
+    code_start: usize = 0,
+    code_text_count: u32 = 0,
+    /// Null when the block is shown plain.
+    code_language: ?highlight.Language = null,
     /// Zero until the first highlighted block of the document.
     highlight_deadline: u64 = 0,
+    mermaid_start: u32 = 0,
+    mermaid_overflow: bool = false,
 
     table: ?Id = null,
     table_row: u32 = 0,
@@ -388,8 +390,7 @@ const Builder = struct {
         font_style: ?FontStyle = null,
     };
 
-    /// Ends the paragraph that began at `paragraph_start`, and applies its paragraph style.
-    fn paragraph_end(builder: *Builder, options: ParagraphOptions) void {
+    fn paragraph_style(builder: *Builder, options: ParagraphOptions) Id {
         const style = objc.new("NSMutableParagraphStyle");
         objc.send(void, style, "setParagraphSpacingBefore:", .{options.before});
         objc.send(void, style, "setParagraphSpacing:", .{options.after});
@@ -405,6 +406,12 @@ const Builder = struct {
                 tab_stop(.left, options.indent_rest),
             })});
         }
+        return style;
+    }
+
+    /// Ends the paragraph that began at `paragraph_start`, and applies its paragraph style.
+    fn paragraph_end(builder: *Builder, options: ParagraphOptions) void {
+        const style = builder.paragraph_style(options);
         builder.append("\n", builder.attributes(options.font_style orelse builder.style_current()));
         const range: cocoa.Range = .{
             .location = builder.paragraph_start,
@@ -999,8 +1006,7 @@ fn event_apply(builder: *Builder, event: markdown.Event) void {
         .heading_end => heading_end(builder),
         .code_block_start => |info| code_begin(builder, info),
         .code_line => |line| switch (builder.code_mode) {
-            .plain => code_line_append(builder, line, false),
-            .highlight => highlight_line_add(builder, line),
+            .text => code_line_add(builder, line),
             .mermaid => mermaid_line_add(builder, line),
             .none => unreachable,
         },
@@ -1187,6 +1193,10 @@ fn rule_add(builder: *Builder) void {
 
 // Code blocks and diagrams.
 
+/// The source of the open code block. It is appended in one piece, because that is much faster
+/// than line by line.
+var code_text: [highlight.source_size_max]u8 = undefined;
+
 fn code_begin(builder: *Builder, info: []const u8) void {
     assert(builder.code_mode == .none);
     builder.marker_flush();
@@ -1198,11 +1208,10 @@ fn code_begin(builder: *Builder, info: []const u8) void {
         builder.mermaid_overflow = false;
     } else {
         code_block_open(builder);
-        if (highlight.language_find(language)) |found| {
-            builder.code_mode = .highlight;
-            builder.highlight_language = found;
-            builder.highlight_start = builder.content.text_count;
-        }
+        builder.code_mode = .text;
+        builder.code_start = builder.length();
+        builder.code_text_count = 0;
+        builder.code_language = highlight.language_find(language);
     }
 }
 
@@ -1215,148 +1224,94 @@ fn code_block_open(builder: *Builder) void {
     block_edge_set(block, .padding, .x_min, builder.scaled(14));
     block_edge_set(block, .padding, .x_max, builder.scaled(14));
     builder.code_block = block;
-    builder.code_mode = .plain;
-    builder.code_line_count = 0;
 }
 
-fn code_line_append(builder: *Builder, line: []const u8, caption: bool) void {
+/// Appends text to the open code block: lines, a part of a line, or a caption.
+fn code_append(builder: *Builder, text: []const u8, caption: bool) void {
     assert(builder.code_block != null);
     const style: FontStyle = .{ .mono = !caption, .size = font_size_code_block };
-    const line_attributes = builder.attributes(style);
+    const text_attributes = builder.attributes(style);
     if (caption) dictionary_set(
-        line_attributes,
+        text_attributes,
         cocoa.NSForegroundColorAttributeName,
         cocoa.color("secondaryLabelColor"),
     );
-    builder.paragraph_start = builder.length();
-    builder.append(line, line_attributes);
-    builder.paragraph_end(.{
+    const paragraph = builder.paragraph_style(.{
         .block = builder.code_block,
         .line_spacing = builder.scaled(2.5),
-        .font_style = style,
     });
-    builder.code_line_count += 1;
+    dictionary_set(text_attributes, cocoa.NSParagraphStyleAttributeName, paragraph);
+    builder.append(text, text_attributes);
+}
+
+/// Collects a line of a code block. A block that does not fit in `code_text` is appended in
+/// parts, and shown plain.
+fn code_line_add(builder: *Builder, line: []const u8) void {
+    assert(builder.code_mode == .text);
+    assert(builder.code_text_count <= code_text.len);
+    if (line.len + 1 > code_text.len - builder.code_text_count) {
+        code_append(builder, code_text[0..builder.code_text_count], false);
+        builder.code_text_count = 0;
+        builder.code_language = null;
+    }
+    if (line.len + 1 > code_text.len) {
+        code_append(builder, line, false);
+        code_append(builder, "\n", false);
+        return;
+    }
+    @memcpy(code_text[builder.code_text_count..][0..line.len], line);
+    code_text[builder.code_text_count + line.len] = '\n';
+    builder.code_text_count += @intCast(line.len + 1);
 }
 
 fn code_end(builder: *Builder) void {
-    if (builder.code_mode == .highlight) highlight_finish(builder);
-    if (builder.code_mode == .mermaid) mermaid_finish(builder);
-    if (builder.code_mode == .plain and builder.code_line_count == 0) {
-        code_line_append(builder, "", false);
+    switch (builder.code_mode) {
+        .text => code_finish(builder),
+        .mermaid => mermaid_finish(builder),
+        .none => unreachable,
     }
     builder.code_block = null;
     builder.code_mode = .none;
     builder.block_first = false;
 }
 
-var highlight_spans: [highlight.spans_max]highlight.Span = undefined;
-
-/// Collects the source of a block to highlight. A block too large to highlight is shown plain.
-fn highlight_line_add(builder: *Builder, line: []const u8) void {
-    const content = builder.content;
-    assert(builder.code_mode == .highlight);
-    assert(content.text_count <= diagram_text_size_max);
-    const size = content.text_count - builder.highlight_start;
-    assert(size <= highlight.source_size_max);
-    if (line.len + 1 > highlight.source_size_max - size or
-        line.len + 1 > diagram_text_size_max - content.text_count)
-    {
-        const collected = content.text[builder.highlight_start..content.text_count];
-        highlight_lines_append(builder, collected, &.{});
-        content.text_count = builder.highlight_start;
-        builder.code_mode = .plain;
-        code_line_append(builder, line, false);
-        return;
-    }
-    @memcpy(content.text[content.text_count..][0..line.len], line);
-    content.text[content.text_count + line.len] = '\n';
-    content.text_count += @intCast(line.len + 1);
-}
-
-fn highlight_finish(builder: *Builder) void {
-    const content = builder.content;
-    assert(builder.code_mode == .highlight);
-    assert(builder.highlight_start <= content.text_count);
-    const source = content.text[builder.highlight_start..content.text_count];
+fn code_finish(builder: *Builder) void {
+    const collected = code_text[0..builder.code_text_count];
+    // An NSString drops a byte order mark at its start, and the spans must match the string.
+    const source = std.mem.cutPrefix(u8, collected, "\xEF\xBB\xBF") orelse collected;
+    const location = builder.length();
+    code_append(builder, source, false);
+    // A block without lines shows an empty one.
+    if (builder.length() == builder.code_start) code_append(builder, "\n", false);
+    const language = builder.code_language orelse return;
     if (builder.highlight_deadline == 0) builder.highlight_deadline = highlight.document_deadline();
-    const spans = highlight.highlight(
-        builder.highlight_language,
-        source,
-        &highlight_spans,
-        builder.highlight_deadline,
-    ) orelse &.{};
-    highlight_lines_append(builder, source, spans);
-    // The text view copied the source, so its space in the pool is free again.
-    content.text_count = builder.highlight_start;
-    builder.code_mode = .plain;
+    const spans = highlight.highlight(language, source, builder.highlight_deadline) orelse return;
+    code_color(builder, location, source, spans);
 }
 
-/// Appends the lines of `source`, each ended by a newline, and colors them with `spans`.
-fn highlight_lines_append(
+/// Colors `source`, which was appended at `location`, with `spans`.
+fn code_color(
     builder: *Builder,
+    location: usize,
     source: []const u8,
     spans: []const highlight.Span,
 ) void {
-    assert(source.len == 0 or source[source.len - 1] == '\n');
-    assert(source.len <= highlight.source_size_max);
-    var line_start: u32 = 0;
-    var span_index: usize = 0;
-    while (line_start < source.len) {
-        const line_end: u32 = @intCast(std.mem.indexOfScalarPos(u8, source, line_start, '\n').?);
-        const line = source[line_start..line_end];
-        code_line_append(builder, line, false);
-        span_index = code_line_color(builder, line, line_start, spans, span_index);
-        line_start = line_end + 1;
-    }
-    assert(span_index <= spans.len);
-}
-
-/// Colors the code line just appended with the spans that touch it, from `span_first` on.
-/// Returns the first span that continues on the next lines.
-fn code_line_color(
-    builder: *Builder,
-    line: []const u8,
-    line_start: u32,
-    spans: []const highlight.Span,
-    span_first: usize,
-) usize {
-    assert(span_first <= spans.len);
-    assert(builder.length() > builder.paragraph_start);
-    const line_end: u32 = line_start + @as(u32, @intCast(line.len));
-    // The text view shows invalid UTF-8 as an empty line, so byte offsets do not map to it.
-    const appended_length = builder.length() - builder.paragraph_start - 1;
-    const valid = highlight.utf16_length(line) == appended_length;
-    var span_index = span_first;
+    // An NSString of invalid UTF-8 is empty, so byte offsets do not map to it.
+    if (builder.length() - location != highlight.utf16_length(source)) return;
     var byte: u32 = 0;
-    var unit: usize = 0;
-    while (span_index < spans.len and spans[span_index].start < line_end) {
-        const span = spans[span_index];
-        const start = @max(span.start, line_start) - line_start;
-        const end = @min(span.end, line_end) - line_start;
-        if (valid and start < end) {
-            assert(byte <= start);
-            unit += highlight.utf16_length(line[byte..start]);
-            const unit_start = unit;
-            unit += highlight.utf16_length(line[start..end]);
-            byte = end;
-            if (highlight_color(span.kind)) |color| objc.send(
-                void,
-                builder.storage,
-                "addAttribute:value:range:",
-                .{
-                    cocoa.NSForegroundColorAttributeName,
-                    color,
-                    cocoa.Range{
-                        .location = builder.paragraph_start + unit_start,
-                        .length = unit - unit_start,
-                    },
-                },
-            );
-        }
-        if (span.end > line_end) break;
-        span_index += 1;
+    var unit = location;
+    for (spans) |span| {
+        const color = highlight_color(span.kind) orelse continue;
+        unit += highlight.utf16_length(source[byte..span.start]);
+        const length = highlight.utf16_length(source[span.start..span.end]);
+        objc.send(void, builder.storage, "addAttribute:value:range:", .{
+            cocoa.NSForegroundColorAttributeName,
+            color,
+            cocoa.Range{ .location = unit, .length = length },
+        });
+        unit += length;
+        byte = span.end;
     }
-    return span_index;
 }
 
 /// Null for kinds shown in the color of the text around the block.
@@ -1390,14 +1345,12 @@ fn mermaid_line_add(builder: *Builder, line: []const u8) void {
 fn mermaid_finish(builder: *Builder) void {
     const content = builder.content;
     const source = content.text[builder.mermaid_start..content.text_count];
-    const failure = mermaid_render(builder, source) orelse {
-        builder.code_mode = .none;
-        return;
-    };
+    const failure = mermaid_render(builder, source) orelse return;
     code_block_open(builder);
-    code_line_append(builder, failure, true);
-    var lines = std.mem.splitScalar(u8, std.mem.trimEnd(u8, source, "\n"), '\n');
-    while (lines.next()) |line| code_line_append(builder, line, false);
+    code_append(builder, failure, true);
+    code_append(builder, "\n", true);
+    code_append(builder, std.mem.trimEnd(u8, source, "\n"), false);
+    code_append(builder, "\n", false);
     // The text view copied the source, so its space in the pool is free again.
     content.text_count = builder.mermaid_start;
 }

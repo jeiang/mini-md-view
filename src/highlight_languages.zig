@@ -1,5 +1,5 @@
-//! The languages of highlighted code blocks. `build.zig` compiles their grammars and embeds their
-//! queries from the fetched packages, and `highlight.zig` finds fence names here.
+//! The languages of highlighted code blocks. `build.zig` compiles their grammars and queries from
+//! the fetched packages, and `highlight.zig` finds fence names here.
 
 pub const Language = struct {
     /// Fence name. The grammar exports the function `tree_sitter_<name>`.
