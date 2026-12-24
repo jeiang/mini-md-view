@@ -154,7 +154,7 @@ pub fn highlight(language: Language, source: []const u8, deadline_document: u64)
     }
     const spans_free = known_spans[known_spans_count..][0..spans_max];
     const spans = spans_find(language, source, spans_free, deadline_document);
-    // The next build has time again.
+    // A block that ran out of time is tried again when it is asked for again.
     if (deadline_passed) return null;
     const source_known = known_sources[known_sources_size..][0..source.len];
     @memcpy(source_known, source);
