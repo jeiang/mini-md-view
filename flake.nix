@@ -48,6 +48,8 @@
           preBuild = ''
             cp -r ${depsFor pkgs} zig-pkg
             chmod -R u+w zig-pkg
+            # Zig adds an rpath for every library path in it, which would keep LLVM in the closure.
+            unset NIX_LDFLAGS
           '';
           # AppKit enables Liquid Glass only for binaries linked against the macOS 26 SDK or newer.
           buildInputs = [ pkgs.apple-sdk_27 ];
