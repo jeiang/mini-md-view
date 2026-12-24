@@ -633,7 +633,6 @@ fn relation_style(relation: Relation) graph_module.EdgeStyle {
 fn cardinality_draw(
     out: *scene.Scene,
     measurer: scene.Measurer,
-    size: Size,
     node: Rect,
     end: Point,
     toward: Point,
@@ -662,11 +661,21 @@ fn cardinality_draw(
         distance_along += cardinality_step;
     }
     // Keep the text inside the scene even where a route ends near the margin.
-    origin.x = std.math.clamp(origin.x, text_size.width / 2, size.width - text_size.width / 2);
-    origin.y = std.math.clamp(origin.y, text_size.height / 2, size.height - text_size.height / 2);
+    origin.x = center_inside(origin.x, text_size.width, &out.size.width);
+    origin.y = center_inside(origin.y, text_size.height, &out.size.height);
     try out.command_add(.{ .text = .{ .origin = origin, .font = .small, .bytes = text } });
     assert(origin.x >= 0);
     assert(origin.y >= 0);
+}
+
+/// Moves the center of a text so that the text is inside the scene, along one axis. A scene that
+/// is smaller than the text grows to hold it.
+fn center_inside(center: f32, text_length: f32, scene_length: *f32) f32 {
+    if (text_length > scene_length.*) {
+        scene_length.* = text_length + 2 * graph_module.margin;
+        return scene_length.* / 2;
+    }
+    return std.math.clamp(center, text_length / 2, scene_length.* - text_length / 2);
 }
 
 fn rects_overlap(a: Rect, b: Rect) bool {
@@ -687,12 +696,12 @@ fn cardinalities_draw(
     if (relation.cardinality_start.len > 0) {
         const node = graph_module.node_rect(graph.nodes[relation.source]);
         const text = relation.cardinality_start;
-        try cardinality_draw(out, measurer, graph.size, node, points[0], points[1], text);
+        try cardinality_draw(out, measurer, node, points[0], points[1], text);
     }
     if (relation.cardinality_end.len > 0) {
         const node = graph_module.node_rect(graph.nodes[relation.target]);
         const text = relation.cardinality_end;
-        try cardinality_draw(out, measurer, graph.size, node, points[last], points[last - 1], text);
+        try cardinality_draw(out, measurer, node, points[last], points[last - 1], text);
     }
 }
 
@@ -708,6 +717,7 @@ fn draw(
         try graph_module.edge_draw(out, graph, @intCast(index), relation_style(relation));
     }
     for (graph.nodes[0..graph.node_count], 0..) |node, index| {
+        if (node.shape == .hidden) continue;
         const rect = graph_module.node_rect(node);
         try class_draw(parser, @intCast(index), labels.boxes[index], rect, measurer, out);
         if (node.attachment.width == 0) continue;
@@ -747,8 +757,8 @@ pub fn render(
     };
     try graph_build(&parser, &graph, &labels, measurer);
     try graph.layout(allocator);
-    try draw(&parser, &graph, &labels, measurer, out);
     out.size = graph.size;
+    try draw(&parser, &graph, &labels, measurer, out);
     assert(out.size.width > 0);
     assert(out.size.height > 0);
 }
@@ -884,6 +894,24 @@ test "class: render sample inside the scene without overlaps" {
     try graph_build(&parser, &graph, &labels, scene.Measurer.fixed);
     try graph.layout(allocator);
     try graph_module.testing.nodes_disjoint(&graph);
+}
+
+test "class: an empty namespace and a wide cardinality render" {
+    const scratch = try testing.allocator.alloc(u8, 8 << 20);
+    defer testing.allocator.free(scratch);
+    const cardinality = "a text that is wider than both classes and the space between them";
+    const sources = [_][]const u8{
+        "classDiagram\n  class A\n  namespace Empty {\n  }",
+        "classDiagram\n  A \"" ++ cardinality ++ "\" --> B",
+    };
+    for (sources) |source| {
+        var commands: [64]scene.Command = undefined;
+        var points: [256]Point = undefined;
+        var text: [256]u8 = undefined;
+        var out = scene.Scene.init(&commands, &points, &text);
+        try render(source, scene.Measurer.fixed, scratch, &out);
+        try graph_module.testing.scene_check(&out);
+    }
 }
 
 test "class: every prefix renders or fails cleanly" {
