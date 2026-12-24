@@ -233,6 +233,8 @@ test "footnotes" {
         "<p>z<ref 2></p><hr><fn 1><p>y</p></fn><fn 2><p>x<ref 1></p></fn>"
     )
     check_events("[link [^a]](u)\n\n[^a]: x", "<p><a u>link <ref 1></a></p><hr><fn 1><p>x</p></fn>")
+    // The end of a fence in a list looks like the start of one to the scan for definitions.
+    check_events("- ```\n  c\n  ```\n\n[^a]: x", "<ul1><li><pre >c|</pre></li></list>")
 }
 
 test "HTML comments" {

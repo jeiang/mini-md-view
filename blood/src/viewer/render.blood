@@ -735,6 +735,8 @@ priv fn Builder.code_lines_append(mut b: Builder, spans: [highlight.Span]) needs
 /// first span that continues on the next lines.
 priv fn Builder.code_line_color(b: Builder, line: [u8], line_start: u64, spans: [highlight.Span], span_first: u64) -> u64 needs { AppKit } {
     let line_end = line_start + line.len()
+    // `NSString` drops a byte order mark at the start of its text. The bytes of such a line do not map to it.
+    let mapped = utf16_length(line) == b.length() - b.paragraph_start - 1
     let span_index = span_first
     let byte: u64 = 0
     let unit: u64 = 0
@@ -742,7 +744,7 @@ priv fn Builder.code_line_color(b: Builder, line: [u8], line_start: u64, spans: 
         let span = spans[span_index]
         let start = std.num.max(span.start, line_start) - line_start
         let end = std.num.min(span.end, line_end) - line_start
-        if start < end {
+        if mapped && start < end {
             unit += utf16_length(line[byte..start])
             let length = utf16_length(line[start..end])
             if highlight_color(span.kind) is .Some(color) {
@@ -829,7 +831,9 @@ priv fn Builder.table_begin(mut b: Builder, column_count: u64) needs { AppKit } 
     b.spacer_add(height)
     let table = new(Cocoa.ns_text_table())
     Cocoa.set_number_of_columns(table, column_count.to_i64())
-    Cocoa.set_collapses_borders(table, true)
+    // To collapse borders, TextKit asks the outermost block around a cell for its table, and a quote block
+    // has none.
+    Cocoa.set_collapses_borders(table, !b.frames.any({ frame => frame is .Quote { .. } }))
     b.table = Table { table: .Some(table), widths: Vec.filled(column_count, 0.0), word_widths: Vec.filled(column_count, 0.0), start: b.length() }
 }
 

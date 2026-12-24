@@ -677,7 +677,9 @@ priv fn Parser.front_matter_add(mut p: Parser, size: u32) -> u32 {
 /// Moves the definitions of referenced footnotes to the end, in number order, below a rule.
 /// Definitions without a reference are dropped.
 priv fn Parser.footnotes_finish(mut p: Parser) {
-    if p.footnotes.len() == 0 { return }
+    // A definition can stand in the text without being in `footnotes`, when the scan for definitions took
+    // it for code.
+    let .Some(first) = p.events.find_index({ event => event is .FootnoteStart(_) }) else { return }
     let body_end = p.events.len()
     for number in 1..=p.footnote_count {
         let found = p.footnotes.find_index { footnote => footnote.number == number }
@@ -698,8 +700,8 @@ priv fn Parser.footnotes_finish(mut p: Parser) {
         p.events.push(.FootnoteEnd)
     }
     // Remove the definitions from where they were written.
-    let write: u64 = 0
-    let read: u64 = 0
+    let write = first
+    let read = first
     while read < body_end {
         if p.events[read] is .FootnoteStart(_) {
             while !(p.events[read] is .FootnoteEnd) { read += 1 }
