@@ -23,6 +23,8 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
         }),
     });
+    // The app links only to libraries of macOS, which it finds by their absolute paths.
+    exe.each_lib_rpath = false;
     exe.root_module.linkSystemLibrary("objc", .{});
     for (frameworks) |framework| exe.root_module.linkFramework(framework, .{});
     exe.root_module.linkLibrary(tree_sitter.library);
