@@ -410,7 +410,7 @@ fn note_attach(
     note_index: u32,
 ) Error!void {
     const note = &parser.notes[note_index];
-    assert(note.line_count >= 1);
+    if (note.line_count == 0) return; // `end note` can follow `note left of A` directly.
     var label: Label = .{ .font = .regular };
     for (note.lines[0..note.line_count]) |line| try label_append(&label, line, measurer);
     labels.notes[node] = label;
@@ -673,6 +673,18 @@ test "state: render sample" {
     var text: [4096]u8 = undefined;
     var out = scene.Scene.init(&commands, &points, &text);
     try render(sample, scene.Measurer.fixed, scratch, &out);
+    try graph_module.testing.scene_check(&out);
+}
+
+test "state: a note without lines renders" {
+    const scratch = try testing.allocator.alloc(u8, 8 << 20);
+    defer testing.allocator.free(scratch);
+    var commands: [64]scene.Command = undefined;
+    var points: [256]scene.Point = undefined;
+    var text: [256]u8 = undefined;
+    var out = scene.Scene.init(&commands, &points, &text);
+    const source = "stateDiagram-v2\n  A --> B\n  note left of A\n  end note";
+    try render(source, scene.Measurer.fixed, scratch, &out);
     try graph_module.testing.scene_check(&out);
 }
 
