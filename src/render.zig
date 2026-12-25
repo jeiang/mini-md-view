@@ -729,6 +729,47 @@ pub fn layout_manager_new() Id {
     return manager;
 }
 
+var container_class: ?Id = null;
+
+/// An autoreleased text container that has room for every line.
+pub fn container_new(size: cocoa.Size) Id {
+    if (container_class == null) {
+        container_class = objc.class_define("MiniMdTextContainer", "NSTextContainer", &.{.{
+            .name = line_rect_name,
+            .types = cocoa.type_rect ++ "@:" ++ cocoa.type_rect ++ "Qq^" ++ cocoa.type_rect,
+            .implementation = &container_line_rect,
+        }}, false);
+    }
+    const allocated = objc.send(Id, container_class.?, "alloc", .{});
+    return objc.autorelease(objc.send(Id, allocated, "initWithSize:", .{size}));
+}
+
+const line_rect_name = "lineFragmentRectForProposedRect:atIndex:writingDirection:remainingRect:";
+
+/// The margins of nested blocks can be wider than a narrow window, which leaves a line no width.
+/// TextKit then leaves out the rest of the text, or never finishes the layout. Such a line goes
+/// to the right edge instead.
+fn container_line_rect(
+    container: Id,
+    _: objc.Selector,
+    proposed: cocoa.Rect,
+    location: usize,
+    direction: isize,
+    remaining: ?*cocoa.Rect,
+) callconv(.c) cocoa.Rect {
+    var rect = objc.send_super(cocoa.Rect, container, "NSTextContainer", line_rect_name, .{
+        proposed,
+        location,
+        direction,
+        remaining,
+    });
+    if (rect.size.width > 0) return rect;
+    const width = objc.send(cocoa.Size, container, "size", .{}).width;
+    rect.size = .{ .width = @min(width, 64), .height = proposed.size.height };
+    rect.origin = .{ .x = width - rect.size.width, .y = proposed.origin.y };
+    return rect;
+}
+
 fn layout_completed(_: Id, _: objc.Selector, manager: Id, _: ?Id, _: bool) callconv(.c) void {
     tables_place(manager);
 }

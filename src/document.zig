@@ -864,12 +864,10 @@ fn content_create(document: *Document, controller: Id) Id {
     const text_storage = objc.send(Id, objc.alloc("NSTextStorage"), "init", .{});
     const layout_manager = render.layout_manager_new();
     objc.send(void, text_storage, "addLayoutManager:", .{layout_manager});
-    const container = objc.autorelease(objc.send(
-        Id,
-        objc.alloc("NSTextContainer"),
-        "initWithSize:",
-        .{cocoa.Size{ .width = frame.size.width, .height = dimension_max }},
-    ));
+    const container = render.container_new(.{
+        .width = frame.size.width,
+        .height = dimension_max,
+    });
     objc.send(void, container, "setWidthTracksTextView:", .{true});
     objc.send(void, layout_manager, "addTextContainer:", .{container});
 
