@@ -497,6 +497,7 @@ fn show(document: *Document, scroll: ?f64) void {
     const attributed = render.build(parsed.events, &document.content, .{
         .zoom = zoom_level,
         .column_width = document.column_width,
+        .tables_scroll = true,
         .directory = objc.send(Id, file_path, "stringByDeletingLastPathComponent", .{}),
         .scratch = &scratch,
         .truncated = parsed.truncated,
@@ -518,6 +519,41 @@ fn show(document: *Document, scroll: ?f64) void {
     if (scroll) |y| scroll_set(document, y);
     document.heading_clicked = null;
     outline_follow(document);
+}
+
+/// What the diagrams on the pages point to, because the window still shows its own content.
+var print_content: render.Content = undefined;
+
+/// Prints the document in the layout of the normal view, scaled to the width of the page. The
+/// size of the window, the zoom and the full width do not change the pages.
+pub fn print(document: *Document) void {
+    assert(document.open);
+    const file_path = cocoa.string(document.path());
+    const parsed = markdown.parse(
+        &parse_storage,
+        document.source_buffer[0..document.source_length],
+    );
+    const attributed = render.build(parsed.events, &print_content, .{
+        .zoom = 1,
+        .column_width = column_width_readable,
+        .tables_scroll = false,
+        .directory = objc.send(Id, file_path, "stringByDeletingLastPathComponent", .{}),
+        .scratch = &scratch,
+        .truncated = parsed.truncated,
+        .remote_missing = objc.new("NSMutableArray"),
+    });
+    const text_view = render.page_view_new(attributed, column_width_readable);
+
+    const class = objc.class("NSPrintOperation");
+    const operation = objc.send(Id, class, "printOperationWithView:", .{text_view});
+    const pagination_fit: usize = 1;
+    objc.send(void, objc.send(Id, operation, "printInfo", .{}), "setHorizontalPagination:", .{
+        pagination_fit,
+    });
+    objc.send(void, operation, "setJobTitle:", .{
+        objc.send(Id, file_path, "lastPathComponent", .{}),
+    });
+    _ = objc.send(bool, operation, "runOperation", .{});
 }
 
 fn scroll_get(document: *const Document) f64 {

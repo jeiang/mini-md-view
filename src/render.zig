@@ -4,7 +4,7 @@
 //! `NSTextTable`, and `NSTextBlock` subclasses that draw their own backgrounds. Diagrams and
 //! images are text attachments. The result is one attributed string in one text view, so that
 //! selection, copy, find and printing work across the whole document. The exception is a table
-//! too wide for the text column: it gets a text view of its own that scrolls sideways.
+//! too wide for the text column of a window: it gets a text view of its own that scrolls sideways.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -101,6 +101,9 @@ pub const Options = struct {
     zoom: f64,
     /// Width of the text column in points, which tables and images are fitted to.
     column_width: f64,
+    /// A table that is too wide for the column scrolls sideways. Paper cannot scroll: there the
+    /// columns of such a table get narrower.
+    tables_scroll: bool,
     /// NSString with the directory of the document, which relative image paths start from.
     directory: Id,
     /// Working memory for diagram layout.
@@ -689,6 +692,43 @@ fn code_span_append(builder: *Builder, bytes: []const u8) void {
     });
 }
 
+const background_method: objc.Method = .{
+    .name = "drawBackgroundForGlyphRange:atPoint:",
+    .types = "v@:" ++ cocoa.type_range ++ cocoa.type_point,
+    .implementation = &layout_draw_background,
+};
+
+var page_layout_manager_class: ?Id = null;
+
+/// An autoreleased text view for paper, `width` wide and as tall as the text. Its layout manager
+/// only draws inline code backgrounds. It must not find more glyphs than TextKit, as the one of a
+/// window does: AppKit then breaks pages inside table rows, and even inside lines.
+pub fn page_view_new(text: Id, width: f64) Id {
+    if (page_layout_manager_class == null) {
+        const name = "MiniMdPageLayoutManager";
+        page_layout_manager_class = objc.class_define(name, "NSLayoutManager", &.{
+            background_method,
+        }, false);
+    }
+    const manager_allocated = objc.send(Id, page_layout_manager_class.?, "alloc", .{});
+    const manager = objc.autorelease(objc.send(Id, manager_allocated, "init", .{}));
+    const text_view = objc.autorelease(objc.send(Id, objc.alloc("NSTextView"), "initWithFrame:", .{
+        cocoa.Rect.init(0, 0, width, 0),
+    }));
+    const container = objc.send(Id, text_view, "textContainer", .{});
+    objc.send(void, container, "replaceLayoutManager:", .{manager});
+    // Paper is white, also when the windows are dark.
+    objc.send(void, text_view, "setAppearance:", .{
+        objc.send(Id, objc.class("NSAppearance"), "appearanceNamed:", .{
+            cocoa.NSAppearanceNameAqua,
+        }),
+    });
+    const storage = objc.send(Id, text_view, "textStorage", .{});
+    objc.send(void, storage, "setAttributedString:", .{text});
+    objc.send(void, text_view, "sizeToFit", .{});
+    return text_view;
+}
+
 var layout_manager_class: ?Id = null;
 
 /// An autoreleased layout manager that draws inline code backgrounds, finds the glyphs of
@@ -697,11 +737,7 @@ pub fn layout_manager_new() Id {
     if (layout_manager_class == null) {
         const bounding_types = cocoa.type_range ++ "@:" ++ cocoa.type_rect ++ "@";
         layout_manager_class = objc.class_define("MiniMdLayoutManager", "NSLayoutManager", &.{
-            .{
-                .name = "drawBackgroundForGlyphRange:atPoint:",
-                .types = "v@:" ++ cocoa.type_range ++ cocoa.type_point,
-                .implementation = &layout_draw_background,
-            },
+            background_method,
             .{
                 .name = bounding_name,
                 .types = bounding_types,
@@ -1556,6 +1592,26 @@ fn word_width_max(text: Id) f64 {
 /// into lines of reasonable length. Only a longer word makes it wider.
 const column_width_reasonable = 14;
 
+/// Fills `widths` with the widths of the columns' texts up to `text_width_max`, but no narrower
+/// than their widest words. Returns the width of the table.
+fn columns_measure(
+    builder: *const Builder,
+    text_width_max: f64,
+    widths: *[markdown.table_columns_max]f64,
+) f64 {
+    const chrome = builder.scaled(2 * table_cell_padding) + 1;
+    var total: f64 = 0;
+    for (widths[0..builder.table_column_count], 0..) |*width, column| {
+        const natural = @ceil(builder.table_widths[column]);
+        width.* = @max(
+            @ceil(builder.table_word_widths[column]),
+            @min(natural, text_width_max),
+        );
+        total += width.* + chrome;
+    }
+    return total;
+}
+
 /// Sizes the columns like a web browser does. A small table keeps its natural width. A larger
 /// one fills the text column: each column gets a reasonable width first, and the rest goes to
 /// the columns with more text. A table whose reasonable widths do not fit scrolls sideways.
@@ -1565,25 +1621,23 @@ fn table_end(builder: *Builder) void {
     const chrome = builder.scaled(2 * table_cell_padding) + 1;
     // The text column, less the line fragment padding on both sides.
     const available = builder.options.column_width - builder.indent() - 10;
+    const reasonable_max = builder.scaled(size_body * column_width_reasonable);
     var natural: [markdown.table_columns_max]f64 = undefined;
     var reasonable: [markdown.table_columns_max]f64 = undefined;
-    var natural_total: f64 = 0;
-    var reasonable_total: f64 = 0;
-    for (0..column_count) |column| {
-        natural[column] = @ceil(builder.table_widths[column]);
-        reasonable[column] = @max(
-            @ceil(builder.table_word_widths[column]),
-            @min(natural[column], builder.scaled(size_body * column_width_reasonable)),
-        );
-        natural_total += natural[column] + chrome;
-        reasonable_total += reasonable[column] + chrome;
+    var natural_total = columns_measure(builder, std.math.inf(f64), &natural);
+    var reasonable_total = columns_measure(builder, reasonable_max, &reasonable);
+    if (reasonable_total > available and !builder.options.tables_scroll) {
+        // The columns start from their widest words, and grow towards their reasonable widths.
+        natural = reasonable;
+        natural_total = reasonable_total;
+        reasonable_total = columns_measure(builder, 0, &reasonable);
     }
     assert(natural_total > 0);
     const cells_known = builder.table_cell_count <= table_cells_max;
     const Layout = enum { natural, fill, scroll };
     const layout: Layout = if (natural_total <= builder.scaled(420))
         .natural
-    else if (reasonable_total > available and cells_known)
+    else if (reasonable_total > available and cells_known and builder.options.tables_scroll)
         .scroll
     else
         .fill;
@@ -1632,8 +1686,8 @@ fn table_view_key() Id {
 }
 
 /// Moves the table out of the string into a text view of its own that scrolls sideways, and
-/// puts a placeholder in its place. Find, selection and printing in the document do not reach
-/// into such a table.
+/// puts a placeholder in its place. Find and selection in the document do not reach into such a
+/// table.
 fn table_scroll_wrap(builder: *Builder, width: f64) void {
     const range: cocoa.Range = .{
         .location = builder.table_start,

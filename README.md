@@ -37,10 +37,12 @@ gives the Liquid Glass design only to such binaries. The flake provides that SDK
 - Follows the system appearance and accent color.
 - Find, copy, print and zoom work on the whole document, diagrams included. The zoom applies to
   every window, and the viewer remembers it.
+- Print fits the text to the width of the page. The size of the window, the zoom and Full Width do
+  not change the pages.
 - View > Full Width makes the text column as wide as the window, so that there is less to scroll.
   It applies to every window, and the viewer remembers it.
-- A table too wide for the text column scrolls sideways on its own. Find, selection and printing
-  in the document do not reach into such a table.
+- A table too wide for the text column scrolls sideways on its own. Find and selection in the
+  document do not reach into such a table. On paper, its columns get narrower instead.
 - Links to headings scroll, links to other Markdown files show them in the same window, and web
   and mail links go to the default application. A link to any other local file shows the file in
   Finder and does not open it, so a document cannot run a script with one click.
@@ -79,7 +81,7 @@ tree-sitter and the grammars are in the app bundle, in `Contents/Resources/licen
 | `src/render.zig` | Events to an attributed string for TextKit |
 | `src/canvas.zig` | Display list to CoreGraphics, as a text attachment |
 | `src/remote.zig`, `src/address.zig` | Remote images: which addresses, approval and fetching |
-| `src/document.zig` | The document pool, windows, loading and reloading |
+| `src/document.zig` | The document pool, windows, loading, reloading and printing |
 | `src/history.zig` | The files and scroll positions that a window showed |
 | `src/main.zig` | Application delegate, menus, toolbar |
 | `src/objc.zig`, `src/cocoa.zig` | Objective-C runtime bindings |

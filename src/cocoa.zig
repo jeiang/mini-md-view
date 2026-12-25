@@ -42,6 +42,7 @@ pub extern const NSViewBoundsDidChangeNotification: Id;
 pub extern const NSToolbarToggleSidebarItemIdentifier: Id;
 pub extern const NSToolbarSidebarTrackingSeparatorItemIdentifier: Id;
 pub extern const NSToolbarFlexibleSpaceItemIdentifier: Id;
+pub extern const NSAppearanceNameAqua: Id;
 pub extern const NSDefaultRunLoopMode: Id;
 pub extern const NSPasteboardTypeFileURL: Id;
 pub extern const NSPasteboardURLReadingFileURLsOnlyKey: Id;
