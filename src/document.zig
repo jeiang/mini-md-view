@@ -388,10 +388,20 @@ pub fn reload(document: *Document) LoadError!void {
     show(document, scroll_get(document));
 }
 
-/// Renders the kept bytes again, for example after a zoom step, and keeps the scroll position.
+/// Renders the kept bytes again, for example after a zoom step. The text at the top of the
+/// visible area stays where it is.
 pub fn rerender(document: *Document) void {
     assert(document.open);
-    show(document, scroll_get(document));
+    // A table that gets or loses its own view moves all later text in the string, so the
+    // position counts from the heading above.
+    const heading = heading_top(document);
+    const location = location_top(document);
+    const distance = location - heading_location(document, heading);
+    const offset = scroll_get(document) - location_y(document, location);
+    inset_update(document);
+    show(document, null);
+    const location_new = heading_location(document, heading) + distance;
+    scroll_set(document, offset + location_y(document, location_new));
 }
 
 /// Shows the images that arrived, in every document that waits for remote images.
@@ -421,9 +431,7 @@ pub fn zoom(change: ZoomChange) void {
     zoom_level = zoom_new;
     objc.send(void, defaults(), "setDouble:forKey:", .{ zoom_level, cocoa.string(zoom_key) });
     for (&documents) |*document| {
-        if (!document.open) continue;
-        rerender(document);
-        inset_update(document);
+        if (document.open) rerender(document);
     }
 }
 
@@ -438,20 +446,10 @@ pub fn full_width_toggle() void {
 }
 
 /// Renders the document again when its text column has another width than the one that tables
-/// and images were fitted to. The text at the top of the visible area stays where it is.
+/// and images were fitted to.
 pub fn column_update(document: *Document) void {
     assert(document.open);
-    if (document.column_width == column_width(document)) return;
-    // A table that gets or loses its own view moves all later text in the string, so the
-    // position counts from the heading above.
-    const heading = heading_top(document);
-    const location = location_top(document);
-    const distance = location - heading_location(document, heading);
-    const offset = scroll_get(document) - location_y(document, location);
-    inset_update(document);
-    rerender(document);
-    const location_new = heading_location(document, heading) + distance;
-    scroll_set(document, offset + location_y(document, location_new));
+    if (document.column_width != column_width(document)) rerender(document);
 }
 
 /// Reads the file into the kept bytes of the document and returns its modification time. On
