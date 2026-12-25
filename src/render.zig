@@ -1685,8 +1685,6 @@ fn table_scroll_wrap(builder: *Builder, width: f64) void {
     objc.send(void, attachment, "setImage:", .{image});
     objc.send(void, attachment, "setBounds:", .{cocoa.Rect.init(0, 0, 1, height)});
     const style = objc.new("NSMutableParagraphStyle");
-    objc.send(void, style, "setMinimumLineHeight:", .{height});
-    objc.send(void, style, "setMaximumLineHeight:", .{height});
     objc.send(void, style, "setFirstLineHeadIndent:", .{builder.indent()});
     objc.send(void, style, "setHeadIndent:", .{builder.indent()});
     objc.send(void, style, "setTextBlocks:", .{builder.blocks(null)});
