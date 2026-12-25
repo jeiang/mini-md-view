@@ -29,9 +29,6 @@ const diagram_text_size_max = 512 * 1024;
 const table_cells_max = 4096;
 const frames_max = markdown.depth_max + 2;
 
-/// Width of the text column at zoom 1. Text lines longer than this are hard to read.
-pub const column_width = 720;
-
 const size_body = 15;
 const sizes_heading = [6]f64{ 30, 23, 19, 16, 15, 14 };
 const size_code = 13;
@@ -102,6 +99,8 @@ const location_none = std.math.maxInt(usize);
 
 pub const Options = struct {
     zoom: f64,
+    /// Width of the text column in points, which tables and images are fitted to.
+    column_width: f64,
     /// NSString with the directory of the document, which relative image paths start from.
     directory: Id,
     /// Working memory for diagram layout.
@@ -1528,7 +1527,7 @@ fn table_end(builder: *Builder) void {
     const column_count = builder.table_column_count;
     const chrome = builder.scaled(2 * table_cell_padding) + 1;
     // The text column, less the line fragment padding on both sides.
-    const available = builder.scaled(column_width) - builder.indent() - 10;
+    const available = builder.options.column_width - builder.indent() - 10;
     var natural: [markdown.table_columns_max]f64 = undefined;
     var reasonable: [markdown.table_columns_max]f64 = undefined;
     var natural_total: f64 = 0;
@@ -1872,7 +1871,9 @@ fn image_begin(builder: *Builder, image_event: markdown.Image) void {
         .{ .width = natural.width * height / natural.height, .height = height }
     else
         natural;
-    const scale = @min(1, builder.scaled(column_width - 80) / size.width);
+    // At a high zoom, the margin of 80 can exceed the width of a narrow pane.
+    const width_max = @max(64, builder.options.column_width - builder.scaled(80));
+    const scale = @min(1, width_max / size.width);
     const attachment = objc.new("NSTextAttachment");
     objc.send(void, attachment, "setImage:", .{image});
     objc.send(void, attachment, "setBounds:", .{
@@ -1934,6 +1935,7 @@ fn notice_add(builder: *Builder) void {
 /// reset and refilled, so no text view may still show a string that was built from it.
 pub fn build(events: []const markdown.Event, content: *Content, options: Options) Id {
     assert(options.zoom > 0);
+    assert(options.column_width > 0);
     assert(options.scratch.len > 0);
     content.reset();
     var builder: Builder = .{

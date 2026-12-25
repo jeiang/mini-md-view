@@ -23,6 +23,8 @@ const zoom_min = 0.6;
 const zoom_max = 3.0;
 const zoom_step = 1.1;
 const inset_min = 28;
+/// Width of the text column at zoom 1. Text lines longer than this are hard to read.
+const column_width_readable = 720;
 /// Space between the top of the visible area and a heading that the outline scrolled to.
 const heading_margin = 16;
 
@@ -57,6 +59,8 @@ pub const Document = struct {
     outline_selecting: bool,
     /// The last render left out remote images, which were not fetched or not approved.
     remote_missing: bool,
+    /// Width of the text column that the last render fitted tables and images to.
+    column_width: f64,
     content: render.Content,
 
     pub fn path(document: *const Document) []const u8 {
@@ -84,11 +88,15 @@ var scratch: [scratch_size]u8 align(16) = undefined;
 /// The zoom of every window. It is saved in the user defaults.
 var zoom_level: f64 = 1;
 const zoom_key = "Zoom";
+/// The text of every window is as wide as its pane. It is saved in the user defaults.
+pub var full_width = false;
+const full_width_key = "FullWidth";
 
 pub fn init() void {
     for (&documents) |*document| document.open = false;
     const saved = objc.send(f64, defaults(), "doubleForKey:", .{cocoa.string(zoom_key)});
     if (saved >= zoom_min and saved <= zoom_max) zoom_level = saved;
+    full_width = objc.send(bool, defaults(), "boolForKey:", .{cocoa.string(full_width_key)});
     remote.init();
 }
 
@@ -419,6 +427,33 @@ pub fn zoom(change: ZoomChange) void {
     }
 }
 
+/// Switches every window between lines of readable length and the full width of its pane, and
+/// saves the choice.
+pub fn full_width_toggle() void {
+    full_width = !full_width;
+    objc.send(void, defaults(), "setBool:forKey:", .{ full_width, cocoa.string(full_width_key) });
+    for (&documents) |*document| {
+        if (document.open) column_update(document);
+    }
+}
+
+/// Renders the document again when its text column has another width than the one that tables
+/// and images were fitted to. The text at the top of the visible area stays where it is.
+pub fn column_update(document: *Document) void {
+    assert(document.open);
+    if (document.column_width == column_width(document)) return;
+    // A table that gets or loses its own view moves all later text in the string, so the
+    // position counts from the heading above.
+    const heading = heading_top(document);
+    const location = location_top(document);
+    const distance = location - heading_location(document, heading);
+    const offset = scroll_get(document) - location_y(document, location);
+    inset_update(document);
+    rerender(document);
+    const location_new = heading_location(document, heading) + distance;
+    scroll_set(document, offset + location_y(document, location_new));
+}
+
 /// Reads the file into the kept bytes of the document and returns its modification time. On
 /// error, the kept bytes are unchanged.
 fn file_read(document: *Document, file_path: Id) LoadError!f64 {
@@ -449,6 +484,8 @@ fn file_read(document: *Document, file_path: Id) LoadError!f64 {
 fn show(document: *Document, scroll: ?f64) void {
     assert(document.open);
     assert(document.source_length <= markdown.source_size_max);
+    // An empty document hides a scroll bar that takes room, so this comes before the text goes.
+    document.column_width = column_width(document);
     const file_path = cocoa.string(document.path());
     // The old attributed string points into `content`, so it goes away before the rebuild.
     const empty = objc.new("NSAttributedString");
@@ -461,6 +498,7 @@ fn show(document: *Document, scroll: ?f64) void {
     const remote_missing = objc.new("NSMutableArray");
     const attributed = render.build(parsed.events, &document.content, .{
         .zoom = zoom_level,
+        .column_width = document.column_width,
         .directory = objc.send(Id, file_path, "stringByDeletingLastPathComponent", .{}),
         .scratch = &scratch,
         .truncated = parsed.truncated,
@@ -522,13 +560,22 @@ fn title_update(document: *Document) void {
     objc.send(void, window, "setSubtitle:", .{cocoa.string(subtitle)});
 }
 
+fn pane_width(document: *const Document) f64 {
+    return objc.send(cocoa.Size, document.scroll_view, "contentSize", .{}).width;
+}
+
+/// Width that the text column has now: a readable line, or all of the pane in full width.
+fn column_width(document: *const Document) f64 {
+    // A window that is set below its minimum size can have a pane without room for the margins.
+    if (full_width) return @max(1, pane_width(document) - 2 * inset_min);
+    return column_width_readable * zoom_level;
+}
+
 /// Centers the text column in the pane. The pane can be wider than a readable line.
 pub fn inset_update(document: *Document) void {
     assert(document.open);
-    const width = objc.send(cocoa.Size, document.scroll_view, "contentSize", .{}).width;
-    const column = render.column_width * zoom_level;
     const inset: cocoa.Size = .{
-        .width = @floor(@max(inset_min, (width - column) / 2)),
+        .width = @floor(@max(inset_min, (pane_width(document) - column_width(document)) / 2)),
         .height = 24,
     };
     const inset_old = objc.send(cocoa.Size, document.text_view, "textContainerInset", .{});
@@ -546,6 +593,18 @@ pub fn heading_show(document: *Document, heading_index: usize) void {
 /// Scrolls the line at a string position to the top of the visible area.
 fn location_show(document: *Document, location: usize) void {
     assert(document.open);
+    const origin = objc.send(cocoa.Point, document.text_view, "textContainerOrigin", .{});
+    const insets = objc.send(cocoa.EdgeInsets, document.scroll_view, "contentInsets", .{});
+    const target: cocoa.Point = .{
+        .x = 0,
+        .y = location_y(document, location) + origin.y - insets.top - heading_margin,
+    };
+    objc.send(void, document.text_view, "scrollPoint:", .{target});
+}
+
+/// The top of the line at a string position, in the text container.
+fn location_y(document: *const Document, location: usize) f64 {
+    assert(document.open);
     const layout_manager = objc.send(Id, document.text_view, "layoutManager", .{});
     const container = objc.send(Id, document.text_view, "textContainer", .{});
     const glyphs = objc.send(
@@ -554,19 +613,12 @@ fn location_show(document: *Document, location: usize) void {
         "glyphRangeForCharacterRange:actualCharacterRange:",
         .{ cocoa.Range{ .location = location, .length = 1 }, @as(?*cocoa.Range, null) },
     );
-    const rect = objc.send(
+    return objc.send(
         cocoa.Rect,
         layout_manager,
         "boundingRectForGlyphRange:inTextContainer:",
         .{ glyphs, container },
-    );
-    const origin = objc.send(cocoa.Point, document.text_view, "textContainerOrigin", .{});
-    const insets = objc.send(cocoa.EdgeInsets, document.scroll_view, "contentInsets", .{});
-    const target: cocoa.Point = .{
-        .x = 0,
-        .y = rect.origin.y + origin.y - insets.top - heading_margin,
-    };
-    objc.send(void, document.text_view, "scrollPoint:", .{target});
+    ).origin.y;
 }
 
 /// Scrolls to the heading of the outline row that the user selected, and keeps the row selected.
@@ -596,6 +648,20 @@ pub fn outline_follow(document: *Document) void {
 fn heading_top(document: *Document) ?u32 {
     const headings = document.content.headings_slice();
     if (headings.len == 0) return null;
+    const location = location_top(document);
+    const count = std.sort.partitionPoint(render.Heading, headings, location, heading_before);
+    if (count == 0) return null;
+    return @intCast(count - 1);
+}
+
+/// The string position of a heading, or the start of the string for null.
+fn heading_location(document: *const Document, heading: ?u32) usize {
+    const index = heading orelse return 0;
+    return document.content.headings_slice()[index].location;
+}
+
+/// The string position at the top of the visible text.
+fn location_top(document: *const Document) usize {
     const layout_manager = objc.send(Id, document.text_view, "layoutManager", .{});
     const container = objc.send(Id, document.text_view, "textContainer", .{});
     const origin = objc.send(cocoa.Point, document.text_view, "textContainerOrigin", .{});
@@ -608,10 +674,7 @@ fn heading_top(document: *Document) ?u32 {
         "glyphIndexForPoint:inTextContainer:fractionOfDistanceThroughGlyph:",
         .{ cocoa.Point{ .x = 0, .y = @max(0, top) }, container, @as(?*f64, null) },
     );
-    const location = objc.send(usize, layout_manager, "characterIndexForGlyphAtIndex:", .{glyph});
-    const count = std.sort.partitionPoint(render.Heading, headings, location, heading_before);
-    if (count == 0) return null;
-    return @intCast(count - 1);
+    return objc.send(usize, layout_manager, "characterIndexForGlyphAtIndex:", .{glyph});
 }
 
 fn heading_before(location: usize, heading: render.Heading) bool {
