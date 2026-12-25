@@ -665,11 +665,7 @@ fn code_span_append(builder: *Builder, bytes: []const u8) void {
     var style = builder.style_current();
     style.mono = true;
     const code_attributes = builder.attributes(style);
-    dictionary_set(
-        code_attributes,
-        code_span_key(),
-        cocoa.color_alpha(cocoa.color("labelColor"), 0.07),
-    );
+    dictionary_set(code_attributes, code_span_key(), cocoa.color("secondarySystemFillColor"));
     // Kerning after the character before the span and after the last character of the span
     // makes room for the padding, so the background does not cover the text around it.
     const kern = cocoa.number_float(code_span_padding);
@@ -1481,7 +1477,7 @@ fn cell_begin(builder: *Builder) void {
     block_edge_set(block, .padding, .x_max, builder.scaled(table_cell_padding));
     objc.send(void, block, "setBorderColor:", .{cocoa.color("separatorColor")});
     if (builder.table_header) {
-        const fill = cocoa.color_alpha(cocoa.color("labelColor"), 0.055);
+        const fill = cocoa.color("tertiarySystemFillColor");
         objc.send(void, block, "setBackgroundColor:", .{fill});
     }
     if (builder.table_cell_count < table_cells_max) {

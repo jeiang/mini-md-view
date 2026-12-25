@@ -185,6 +185,8 @@ pub fn color(comptime name: [:0]const u8) Id {
     return objc.send(Id, objc.class("NSColor"), name, .{});
 }
 
+/// The color with another opacity. It is fixed to the current appearance, so make it when it is
+/// drawn.
 pub fn color_alpha(base: Id, alpha: f64) Id {
     assert(alpha >= 0);
     assert(alpha <= 1);
