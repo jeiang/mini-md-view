@@ -42,6 +42,7 @@ pub extern const NSViewBoundsDidChangeNotification: Id;
 pub extern const NSToolbarToggleSidebarItemIdentifier: Id;
 pub extern const NSToolbarSidebarTrackingSeparatorItemIdentifier: Id;
 pub extern const NSToolbarFlexibleSpaceItemIdentifier: Id;
+pub extern const NSAppearanceNameAqua: Id;
 pub extern const NSDefaultRunLoopMode: Id;
 pub extern const NSPasteboardTypeFileURL: Id;
 pub extern const NSPasteboardURLReadingFileURLsOnlyKey: Id;
@@ -185,6 +186,8 @@ pub fn color(comptime name: [:0]const u8) Id {
     return objc.send(Id, objc.class("NSColor"), name, .{});
 }
 
+/// The color with another opacity. It is fixed to the current appearance, so make it when it is
+/// drawn.
 pub fn color_alpha(base: Id, alpha: f64) Id {
     assert(alpha >= 0);
     assert(alpha <= 1);

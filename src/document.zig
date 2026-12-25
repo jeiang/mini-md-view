@@ -388,10 +388,20 @@ pub fn reload(document: *Document) LoadError!void {
     show(document, scroll_get(document));
 }
 
-/// Renders the kept bytes again, for example after a zoom step, and keeps the scroll position.
+/// Renders the kept bytes again, for example after a zoom step. The text at the top of the
+/// visible area stays where it is.
 pub fn rerender(document: *Document) void {
     assert(document.open);
-    show(document, scroll_get(document));
+    // A table that gets or loses its own view moves all later text in the string, so the
+    // position counts from the heading above.
+    const heading = heading_top(document);
+    const location = location_top(document);
+    const distance = location - heading_location(document, heading);
+    const offset = scroll_get(document) - location_y(document, location);
+    inset_update(document);
+    show(document, null);
+    const location_new = heading_location(document, heading) + distance;
+    scroll_set(document, offset + location_y(document, location_new));
 }
 
 /// Shows the images that arrived, in every document that waits for remote images.
@@ -421,9 +431,7 @@ pub fn zoom(change: ZoomChange) void {
     zoom_level = zoom_new;
     objc.send(void, defaults(), "setDouble:forKey:", .{ zoom_level, cocoa.string(zoom_key) });
     for (&documents) |*document| {
-        if (!document.open) continue;
-        rerender(document);
-        inset_update(document);
+        if (document.open) rerender(document);
     }
 }
 
@@ -438,20 +446,10 @@ pub fn full_width_toggle() void {
 }
 
 /// Renders the document again when its text column has another width than the one that tables
-/// and images were fitted to. The text at the top of the visible area stays where it is.
+/// and images were fitted to.
 pub fn column_update(document: *Document) void {
     assert(document.open);
-    if (document.column_width == column_width(document)) return;
-    // A table that gets or loses its own view moves all later text in the string, so the
-    // position counts from the heading above.
-    const heading = heading_top(document);
-    const location = location_top(document);
-    const distance = location - heading_location(document, heading);
-    const offset = scroll_get(document) - location_y(document, location);
-    inset_update(document);
-    rerender(document);
-    const location_new = heading_location(document, heading) + distance;
-    scroll_set(document, offset + location_y(document, location_new));
+    if (document.column_width != column_width(document)) rerender(document);
 }
 
 /// Reads the file into the kept bytes of the document and returns its modification time. On
@@ -499,6 +497,7 @@ fn show(document: *Document, scroll: ?f64) void {
     const attributed = render.build(parsed.events, &document.content, .{
         .zoom = zoom_level,
         .column_width = document.column_width,
+        .tables_scroll = true,
         .directory = objc.send(Id, file_path, "stringByDeletingLastPathComponent", .{}),
         .scratch = &scratch,
         .truncated = parsed.truncated,
@@ -520,6 +519,41 @@ fn show(document: *Document, scroll: ?f64) void {
     if (scroll) |y| scroll_set(document, y);
     document.heading_clicked = null;
     outline_follow(document);
+}
+
+/// What the diagrams on the pages point to, because the window still shows its own content.
+var print_content: render.Content = undefined;
+
+/// Prints the document in the layout of the normal view, scaled to the width of the page. The
+/// size of the window, the zoom and the full width do not change the pages.
+pub fn print(document: *Document) void {
+    assert(document.open);
+    const file_path = cocoa.string(document.path());
+    const parsed = markdown.parse(
+        &parse_storage,
+        document.source_buffer[0..document.source_length],
+    );
+    const attributed = render.build(parsed.events, &print_content, .{
+        .zoom = 1,
+        .column_width = column_width_readable,
+        .tables_scroll = false,
+        .directory = objc.send(Id, file_path, "stringByDeletingLastPathComponent", .{}),
+        .scratch = &scratch,
+        .truncated = parsed.truncated,
+        .remote_missing = objc.new("NSMutableArray"),
+    });
+    const text_view = render.page_view_new(attributed, column_width_readable);
+
+    const class = objc.class("NSPrintOperation");
+    const operation = objc.send(Id, class, "printOperationWithView:", .{text_view});
+    const pagination_fit: usize = 1;
+    objc.send(void, objc.send(Id, operation, "printInfo", .{}), "setHorizontalPagination:", .{
+        pagination_fit,
+    });
+    objc.send(void, operation, "setJobTitle:", .{
+        objc.send(Id, file_path, "lastPathComponent", .{}),
+    });
+    _ = objc.send(bool, operation, "runOperation", .{});
 }
 
 fn scroll_get(document: *const Document) f64 {
@@ -864,12 +898,10 @@ fn content_create(document: *Document, controller: Id) Id {
     const text_storage = objc.send(Id, objc.alloc("NSTextStorage"), "init", .{});
     const layout_manager = render.layout_manager_new();
     objc.send(void, text_storage, "addLayoutManager:", .{layout_manager});
-    const container = objc.autorelease(objc.send(
-        Id,
-        objc.alloc("NSTextContainer"),
-        "initWithSize:",
-        .{cocoa.Size{ .width = frame.size.width, .height = dimension_max }},
-    ));
+    const container = render.container_new(.{
+        .width = frame.size.width,
+        .height = dimension_max,
+    });
     objc.send(void, container, "setWidthTracksTextView:", .{true});
     objc.send(void, layout_manager, "addTextContainer:", .{container});
 

@@ -114,6 +114,7 @@ fn controller_class() Id {
         .{ .name = "draggingEntered:", .types = "Q@:@", .implementation = &drag_entered },
         .{ .name = "performDragOperation:", .types = "B@:@", .implementation = &drag_perform },
         .{ .name = "reloadDocument:", .types = "v@:@", .implementation = &action_reload },
+        .{ .name = "printDocument:", .types = "v@:@", .implementation = &action_print },
         .{ .name = "zoomIn:", .types = "v@:@", .implementation = &action_zoom_in },
         .{ .name = "zoomOut:", .types = "v@:@", .implementation = &action_zoom_out },
         .{ .name = "zoomReset:", .types = "v@:@", .implementation = &action_zoom_reset },
@@ -340,6 +341,10 @@ fn action_reload(_: Id, _: Selector, _: ?Id) callconv(.c) void {
             "The file is missing or is no longer text.",
         );
     };
+}
+
+fn action_print(_: Id, _: Selector, _: ?Id) callconv(.c) void {
+    if (document.current()) |shown| document.print(shown);
 }
 
 fn action_zoom_in(_: Id, _: Selector, _: ?Id) callconv(.c) void {
@@ -821,7 +826,7 @@ fn menu_bar_create() void {
         .{ .title = "Close", .action = "performClose:", .key = "w" },
         .{ .title = "Reload", .action = "reloadDocument:", .key = "r" },
         separator,
-        .{ .title = "Print…", .action = "print:", .key = "p" },
+        .{ .title = "Print…", .action = "printDocument:", .key = "p" },
     });
     menu_recent_add(file_menu);
     menu_edit_add(bar);
