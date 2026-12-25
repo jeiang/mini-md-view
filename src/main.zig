@@ -117,6 +117,7 @@ fn controller_class() Id {
         .{ .name = "zoomIn:", .types = "v@:@", .implementation = &action_zoom_in },
         .{ .name = "zoomOut:", .types = "v@:@", .implementation = &action_zoom_out },
         .{ .name = "zoomReset:", .types = "v@:@", .implementation = &action_zoom_reset },
+        .{ .name = "toggleFullWidth:", .types = "v@:@", .implementation = &action_full_width },
         .{ .name = "goBack:", .types = "v@:@", .implementation = &action_go_back },
         .{ .name = "goForward:", .types = "v@:@", .implementation = &action_go_forward },
         .{ .name = "loadRemoteImages:", .types = "v@:@", .implementation = &action_remote_load },
@@ -156,6 +157,7 @@ fn controller_class() Id {
         },
         .{ .name = toolbar_item, .types = "@@:@@B", .implementation = &toolbar_item_create },
         .{ .name = frame_changed, .types = "v@:@", .implementation = &view_frame_changed },
+        .{ .name = "viewWidthSettled:", .types = "v@:@", .implementation = &view_width_settled },
         .{ .name = "viewBoundsChanged:", .types = "v@:@", .implementation = &view_bounds_changed },
     }, false);
 }
@@ -352,6 +354,10 @@ fn action_zoom_reset(_: Id, _: Selector, _: ?Id) callconv(.c) void {
     document.zoom(.reset);
 }
 
+fn action_full_width(_: Id, _: Selector, _: ?Id) callconv(.c) void {
+    document.full_width_toggle();
+}
+
 fn action_go_back(_: Id, _: Selector, sender: ?Id) callconv(.c) void {
     history_go(sender, .back);
 }
@@ -406,6 +412,9 @@ fn validate_item(_: Id, _: Selector, item: Id) callconv(.c) bool {
     if (action == objc.selector("openDocument:")) return true;
     if (action == objc.selector("openRecent:")) return true;
     if (action == objc.selector("clearRecent:")) return recent_count() > 0;
+    if (action == objc.selector("toggleFullWidth:")) {
+        objc.send(void, item, "setState:", .{@as(isize, @intFromBool(document.full_width))});
+    }
     const shown = sender_document(item) orelse return false;
     if (action == objc.selector("goBack:")) return document.history_peek(shown, .back) != null;
     if (action == objc.selector("goForward:")) {
@@ -455,7 +464,27 @@ fn window_will_close(_: Id, _: Selector, notification: Id) callconv(.c) void {
 
 fn view_frame_changed(_: Id, _: Selector, notification: Id) callconv(.c) void {
     const view = objc.send(?Id, notification, "object", .{});
-    if (document.find(.scroll_view, view)) |resized| document.inset_update(resized);
+    const resized = document.find(.scroll_view, view) orelse return;
+    document.inset_update(resized);
+    // A render is too slow for every step of a resize, so one follows the last step. The delay
+    // does not end while the user drags.
+    const delay_seconds = 0.1;
+    const selector = objc.selector("viewWidthSettled:");
+    objc.send(
+        void,
+        objc.class("NSObject"),
+        "cancelPreviousPerformRequestsWithTarget:selector:object:",
+        .{ controller, selector, view },
+    );
+    objc.send(void, controller, "performSelector:withObject:afterDelay:", .{
+        selector,
+        view,
+        @as(f64, delay_seconds),
+    });
+}
+
+fn view_width_settled(_: Id, _: Selector, view: ?Id) callconv(.c) void {
+    if (document.find(.scroll_view, view)) |resized| document.column_update(resized);
 }
 
 fn view_bounds_changed(_: Id, _: Selector, notification: Id) callconv(.c) void {
@@ -756,6 +785,7 @@ fn menu_view_add(bar: Id) void {
         .{ .title = "Actual Size", .action = "zoomReset:", .key = "0" },
         .{ .title = "Zoom In", .action = "zoomIn:", .key = "+" },
         .{ .title = "Zoom Out", .action = "zoomOut:", .key = "-" },
+        .{ .title = "Full Width", .action = "toggleFullWidth:" },
         separator,
         .{ .title = "Load Remote Images", .action = "loadRemoteImages:" },
         separator,
