@@ -20,6 +20,17 @@ nix develop -c zig build icon               # redraw the icon from tools/icon.zi
 open zig-out/mdv.app --args "$PWD/README.md"
 ```
 
+Three steps measure a part of the app on Markdown files that you name:
+
+```sh
+nix develop -c zig build speed-text -- README.md     # parse, build and lay out, without a window
+nix develop -c zig build speed-window -- README.md   # open, zoom, reload, scroll, resize
+nix develop -c zig build pictures -- README.md       # hash what the window shows
+```
+
+To check that a change keeps every pixel, save the output of `pictures` before and after it, and
+compare the two with `diff`.
+
 The app needs Apple Silicon. Zig targets the macOS version of the build machine, so the binary
 needs that version or later. It must be linked against the macOS 26 SDK or later, because AppKit
 gives the Liquid Glass design only to such binaries. The flake provides that SDK.
@@ -86,6 +97,8 @@ tree-sitter and the grammars are in the app bundle, in `Contents/Resources/licen
 | `src/history.zig` | The files and scroll positions that a window showed |
 | `src/main.zig` | Application delegate, menus, toolbar |
 | `src/objc.zig`, `src/cocoa.zig` | Objective-C runtime bindings |
+| `tools/speed_text.zig`, `tools/speed_window.zig`, `tools/pictures.zig` | The measuring steps |
+| `tools/harness.zig`, `src/app.zig` | What those steps share, and what they use of the app |
 
 The parser and the diagram layout are plain Zig. They do not allocate and do not recurse: all
 working memory is static, which bounds what the viewer accepts. tree-sitter is the exception: it

@@ -19,26 +19,12 @@ pub fn build(b: *std.Build) void {
 
     const exe = b.addExecutable(.{
         .name = "mdv",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src/main.zig"),
-            .target = target,
-            .optimize = optimize,
-        }),
+        .root_module = app_module(b, "src/main.zig", target, optimize, tree_sitter, queries),
     });
     // The app links only to libraries of macOS, which it finds by their absolute paths.
     exe.each_lib_rpath = false;
-    exe.root_module.linkSystemLibrary("objc", .{});
-    for (frameworks) |framework| exe.root_module.linkFramework(framework, .{});
-    exe.root_module.linkLibrary(tree_sitter);
-    exe.root_module.addImport("highlight_queries", queries);
-    // Zig does not search the macOS SDK on its own when it runs inside a Nix shell.
-    if (b.graph.environ_map.get("SDKROOT")) |sdk| {
-        exe.root_module.addLibraryPath(.{ .cwd_relative = b.pathJoin(&.{ sdk, "usr/lib" }) });
-        exe.root_module.addFrameworkPath(.{
-            .cwd_relative = b.pathJoin(&.{ sdk, "System/Library/Frameworks" }),
-        });
-    }
     b.installArtifact(exe);
+    measure_steps(b, target, queries);
 
     // The application bundle: `zig-out/mdv.app`.
     const bundle_exe = b.addInstallArtifact(exe, .{
@@ -51,7 +37,9 @@ pub fn build(b: *std.Build) void {
         .{ "@VERSION@", @import("build.zig.zon").version },
         .{ "@MACOS@", b.fmt("{d}.{d}.{d}", .{ macos.major, macos.minor, macos.patch }) },
     }) |value| {
-        plist = std.mem.replaceOwned(u8, b.allocator, plist, value[0], value[1]) catch @panic("OOM");
+        plist = std.mem.replaceOwned(u8, b.allocator, plist, value[0], value[1]) catch {
+            @panic("OOM");
+        };
     }
     const bundle_plist = b.addInstallFile(
         b.addWriteFiles().add("Info.plist", plist),
@@ -102,6 +90,64 @@ pub fn build(b: *std.Build) void {
     tests.root_module.addImport("highlight_queries", queries);
     const test_step = b.step("test", "Run tests");
     test_step.dependOn(&b.addRunArtifact(tests).step);
+}
+
+/// A module with everything that the app links.
+fn app_module(
+    b: *std.Build,
+    root: []const u8,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+    tree_sitter: *std.Build.Step.Compile,
+    queries: *std.Build.Module,
+) *std.Build.Module {
+    const module = b.createModule(.{
+        .root_source_file = b.path(root),
+        .target = target,
+        .optimize = optimize,
+    });
+    module.linkSystemLibrary("objc", .{});
+    for (frameworks) |framework| module.linkFramework(framework, .{});
+    module.linkLibrary(tree_sitter);
+    module.addImport("highlight_queries", queries);
+    // Zig does not search the macOS SDK on its own when it runs inside a Nix shell.
+    if (b.graph.environ_map.get("SDKROOT")) |sdk| {
+        module.addLibraryPath(.{ .cwd_relative = b.pathJoin(&.{ sdk, "usr/lib" }) });
+        module.addFrameworkPath(.{
+            .cwd_relative = b.pathJoin(&.{ sdk, "System/Library/Frameworks" }),
+        });
+    }
+    return module;
+}
+
+/// Steps that run a part of the app on Markdown files. They use an optimized build whatever the
+/// app is built with, because the speed of a debug build says nothing.
+fn measure_steps(
+    b: *std.Build,
+    target: std.Build.ResolvedTarget,
+    queries: *std.Build.Module,
+) void {
+    const optimize: std.builtin.OptimizeMode = .safe;
+    const tree_sitter = tree_sitter_library(b, target, optimize);
+    const app = app_module(b, "src/app.zig", target, optimize, tree_sitter, queries);
+    for ([_][3][]const u8{
+        .{ "speed-text", "tools/speed_text.zig", "Time the parser, the text and its layout" },
+        .{ "speed-window", "tools/speed_window.zig", "Time the actions of a user in a window" },
+        .{ "pictures", "tools/pictures.zig", "Hash what a window shows after each action" },
+    }) |tool| {
+        const exe = b.addExecutable(.{
+            .name = tool[0],
+            .root_module = b.createModule(.{
+                .root_source_file = b.path(tool[1]),
+                .target = target,
+                .optimize = optimize,
+            }),
+        });
+        exe.root_module.addImport("app", app);
+        const run = b.addRunArtifact(exe);
+        run.addPassthruArgs();
+        b.step(tool[0], tool[2]).dependOn(&run.step);
+    }
 }
 
 /// Compiles the tree-sitter runtime and the grammars of `src/highlight_languages.zig` from the

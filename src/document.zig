@@ -83,7 +83,7 @@ pub const LoadError = error{
     NotText,
 };
 
-var documents: [documents_max]Document = undefined;
+pub var documents: [documents_max]Document = undefined;
 var parse_storage: markdown.Storage = undefined;
 var scratch: [scratch_size]u8 align(16) = undefined;
 /// The zoom of every window. It is saved in the user defaults.

@@ -58,7 +58,7 @@ const toolbar_buttons = [_]ToolbarButton{
     toolbar_zoom_in,
 };
 
-var controller: Id = undefined;
+pub var controller: Id = undefined;
 /// The command line or Finder named files to open, so the last session is not reopened.
 var files_requested = false;
 /// AppKit closes the windows when the app quits. Those closes keep the documents in the set
@@ -72,13 +72,18 @@ fn app() Id {
 pub fn main() void {
     const pool = objc.Pool.push();
     defer pool.pop();
+    app_start();
+    objc.send(void, app(), "run", .{});
+}
+
+/// Gives the application object its delegate and its menus. The caller runs the event loop.
+pub fn app_start() void {
     document.init();
     controller = objc.send(Id, objc.send(Id, controller_class(), "alloc", .{}), "init", .{});
     const activation_policy_regular: isize = 0;
     _ = objc.send(bool, app(), "setActivationPolicy:", .{activation_policy_regular});
     objc.send(void, app(), "setDelegate:", .{controller});
     menu_bar_create();
-    objc.send(void, app(), "run", .{});
 }
 
 fn controller_class() Id {
