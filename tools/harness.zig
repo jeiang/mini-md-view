@@ -98,7 +98,8 @@ fn application() Id {
 }
 
 /// Starts the app with default settings: the tool keeps its own and clears them. The windows are
-/// transparent and do not take the focus, and remote images stay missing without a question.
+/// light whatever the system is, and transparent, and do not take the focus. Remote images stay
+/// missing without a question.
 pub fn start() void {
     const pool = objc.Pool.push();
     defer pool.pop();
@@ -108,6 +109,11 @@ pub fn start() void {
         objc.send(Id, process, "processName", .{}),
     });
     app.main.app_start();
+    objc.send(void, application(), "setAppearance:", .{
+        objc.send(Id, objc.class("NSAppearance"), "appearanceNamed:", .{
+            cocoa.NSAppearanceNameAqua,
+        }),
+    });
     const activation_policy_accessory: isize = 1;
     _ = objc.send(bool, application(), "setActivationPolicy:", .{activation_policy_accessory});
     method_replace(objc.class("NSWindow"), "makeKeyAndOrderFront:", &window_show);
