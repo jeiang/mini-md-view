@@ -79,7 +79,8 @@ dropped but keep their content. Links lead to `<a name>`, and to the `id` of an 
 a dropped tag. Other HTML is shown as text.
 
 Mermaid: `flowchart`/`graph`, `sequenceDiagram`, `stateDiagram`, `classDiagram`, `erDiagram`,
-`pie` and `gantt`. A diagram that cannot be laid out is shown as its source, with the reason.
+`pie` and `gantt`. A diagram that cannot be laid out is shown as its source, with the reason. In a
+`gantt` chart, the days that `excludes` names are shaded, and do not count towards durations.
 
 Syntax highlighting: fenced code blocks in Bash, C, C++, CSS, Go, HCL (Terraform), HTML,
 JavaScript, JSON, Kotlin, Nix, Python, Rust, Swift, TOML, TSX, TypeScript, YAML and Zig are

@@ -18,6 +18,12 @@ const tasks_max = 256;
 const sections_max = 64;
 const ticks_max = 256;
 const data_tokens_max = 3;
+/// Dates that `excludes` or `includes` can name.
+const calendar_dates_max = 256;
+/// Days that the tasks of a chart can cover while it excludes days.
+const calendar_steps_max = 1 << 18;
+/// In a longer chart the excluded days are too narrow to shade.
+const shaded_span_max = 5 * 366 * seconds_per_day;
 
 const seconds_per_day = 86400;
 const seconds_per_hour = 3600;
@@ -74,7 +80,69 @@ const Task = struct {
     end_spec: End,
     start: i64 = 0,
     end: i64 = 0,
+    /// Where the bar ends: before the excluded days that `end` was moved past.
+    end_shown: i64 = 0,
     resolved: bool = false,
+};
+
+const Dates = struct {
+    times: [calendar_dates_max]i64 = undefined,
+    count: u32 = 0,
+
+    fn add(dates: *Dates, time: i64) scene.Error!void {
+        if (dates.count == calendar_dates_max) return error.Overflow;
+        dates.times[dates.count] = time;
+        dates.count += 1;
+    }
+
+    fn contains(dates: *const Dates, time: i64) bool {
+        return std.mem.indexOfScalar(i64, dates.times[0..dates.count], time) != null;
+    }
+};
+
+/// The days that do not count towards the duration of a task.
+const Calendar = struct {
+    used: bool = false,
+    weekends: bool = false,
+    /// The first day of the weekend, as a day of the week from Monday.
+    weekend_first: u32 = 5,
+    weekdays: [7]bool = @splat(false),
+    excluded: Dates = .{},
+    included: Dates = .{},
+
+    const weekday_names = [7][]const u8{
+        "monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday",
+    };
+
+    fn exclude(calendar: *Calendar, text: []const u8) scene.Error!void {
+        calendar.used = true;
+        var words = std.mem.tokenizeAny(u8, text, " \t,");
+        while (words.next()) |word| {
+            if (std.ascii.eqlIgnoreCase(word, "weekends")) calendar.weekends = true;
+            for (weekday_names, &calendar.weekdays) |name, *weekday| {
+                if (std.ascii.eqlIgnoreCase(word, name)) weekday.* = true;
+            }
+            if (date_parse(word)) |time| try calendar.excluded.add(time);
+        }
+    }
+
+    fn include(calendar: *Calendar, text: []const u8) scene.Error!void {
+        var words = std.mem.tokenizeAny(u8, text, " \t,");
+        while (words.next()) |word| {
+            if (date_parse(word)) |time| try calendar.included.add(time);
+        }
+    }
+
+    fn excludes(calendar: *const Calendar, time: i64) bool {
+        const day = @divFloor(time, seconds_per_day);
+        if (calendar.included.contains(day * seconds_per_day)) return false;
+        // 1970-01-01 was a Thursday.
+        const weekday: u32 = @intCast(@mod(day + 3, 7));
+        const first = calendar.weekend_first;
+        if (calendar.weekends and (weekday == first or weekday == first + 1)) return true;
+        if (calendar.weekdays[weekday]) return true;
+        return calendar.excluded.contains(day * seconds_per_day);
+    }
 };
 
 const Gantt = struct {
@@ -84,6 +152,8 @@ const Gantt = struct {
     section_count: u32 = 0,
     tasks: [tasks_max]Task = undefined,
     task_count: u32 = 0,
+    calendar: Calendar = .{},
+    calendar_steps: u32 = 0,
     time_min: i64 = 0,
     time_max: i64 = 0,
 };
@@ -222,8 +292,7 @@ fn duration_parse(text: []const u8) ?Duration {
 
 /// Statements that configure rendering details this layout does not implement.
 const ignored_keywords = [_][]const u8{
-    "axisFormat", "tickInterval", "excludes", "includes", "todayMarker", "weekday",
-    "weekend",    "displayMode",  "topAxis",  "click",
+    "axisFormat", "tickInterval", "todayMarker", "weekday", "displayMode", "topAxis", "click",
 };
 
 fn parse(source: []const u8, gantt: *Gantt) scene.Error!void {
@@ -242,6 +311,12 @@ fn parse(source: []const u8, gantt: *Gantt) scene.Error!void {
             if (!std.mem.eql(u8, format, "YYYY-MM-DD")) return error.Syntax;
         } else if (word_strip(line, "inclusiveEndDates") != null) {
             gantt.inclusive_end_dates = true;
+        } else if (word_strip(line, "excludes")) |days| {
+            try gantt.calendar.exclude(days);
+        } else if (word_strip(line, "includes")) |days| {
+            try gantt.calendar.include(days);
+        } else if (word_strip(line, "weekend")) |day| {
+            gantt.calendar.weekend_first = if (std.mem.eql(u8, day, "friday")) 4 else 5;
         } else if (word_strip(line, "section")) |name| {
             if (gantt.section_count == sections_max) return error.Overflow;
             gantt.sections[gantt.section_count] = name;
@@ -373,8 +448,26 @@ fn task_resolve(gantt: *Gantt, index: u32) scene.Error!bool {
     if (end > (date_parse("9999-12-31") orelse unreachable)) return error.Overflow;
     task.start = start;
     task.end = end;
+    task.end_shown = end;
+    if (gantt.calendar.used and task.end_spec != .time) try excluded_skip(gantt, task);
     task.resolved = true;
     return true;
+}
+
+/// Moves the end of a task by a day for every excluded day after its first day. When the task
+/// would end after excluded days, only the next task starts there: the bar ends before them.
+fn excluded_skip(gantt: *Gantt, task: *Task) scene.Error!void {
+    assert(task.end >= task.start);
+    var excluded = false;
+    var day = task.start + seconds_per_day;
+    while (day <= task.end) : (day += seconds_per_day) {
+        if (gantt.calendar_steps == calendar_steps_max) return error.Overflow;
+        gantt.calendar_steps += 1;
+        if (!excluded) task.end_shown = task.end;
+        excluded = gantt.calendar.excludes(day);
+        if (excluded) task.end += seconds_per_day;
+    }
+    assert(task.end_shown <= task.end);
 }
 
 /// Combines the times of the tasks named in `ids`, or returns null when one is unresolved.
@@ -454,6 +547,7 @@ fn layout(gantt: *const Gantt, canvas: *Canvas) scene.Error!void {
         .scale = chart_width / span,
     };
     try sections_emit(gantt, geometry, canvas);
+    try excluded_emit(gantt, geometry, canvas);
     try axis_emit(gantt, geometry, canvas);
     for (gantt.tasks[0..gantt.task_count], 0..) |task, index| {
         const row: f32 = @floatFromInt(index);
@@ -495,6 +589,34 @@ fn sections_emit(gantt: *const Gantt, geometry: Geometry, canvas: *Canvas) scene
             } });
         }
         row_first = row_end;
+    }
+}
+
+/// Shades the excluded days.
+fn excluded_emit(gantt: *const Gantt, geometry: Geometry, canvas: *Canvas) scene.Error!void {
+    if (!gantt.calendar.used or gantt.time_max - gantt.time_min > shaded_span_max) return;
+    var band_start: ?i64 = null;
+    var time = gantt.time_min;
+    while (time < gantt.time_max) {
+        const day_end = (@divFloor(time, seconds_per_day) + 1) * seconds_per_day;
+        const time_next = @min(day_end, gantt.time_max);
+        if (gantt.calendar.excludes(time)) {
+            const start = band_start orelse time;
+            band_start = start;
+            const last = time_next == gantt.time_max or !gantt.calendar.excludes(time_next);
+            if (last) try canvas.add(.{ .rect = .{
+                .rect = .{
+                    .x = geometry.x(start),
+                    .y = geometry.rows_top,
+                    .width = geometry.x(time_next) - geometry.x(start),
+                    .height = geometry.rows_bottom - geometry.rows_top,
+                },
+                .fill = .group_fill,
+            } });
+        } else {
+            band_start = null;
+        }
+        time = time_next;
     }
 }
 
@@ -658,7 +780,7 @@ fn task_emit(task: Task, geometry: Geometry, middle: f32, canvas: *Canvas) scene
     assert(middle > geometry.rows_top);
     const style = bar_style(task);
     var left = geometry.x(task.start);
-    var right = @max(geometry.x(task.end), left + 2);
+    var right = @max(geometry.x(task.end_shown), left + 2);
     if (task.milestone) {
         const half = bar_height / 2;
         left -= half;
@@ -779,7 +901,6 @@ test "gantt: parse and resolve tasks" {
         \\    title Plan
         \\    dateFormat YYYY-MM-DD
         \\    axisFormat %m/%d
-        \\    excludes weekends
         \\    section Design
         \\    Research      :done, research, 2024-01-01, 5d
         \\    Mockups       :active, mockups, after research, 1w
@@ -811,6 +932,52 @@ test "gantt: parse and resolve tasks" {
     try testing.expectEqual(@as(u32, 2), tasks[3].section);
 }
 
+test "gantt: excluded days" {
+    const expect_tasks = struct {
+        fn check(source: []const u8, expected: []const [3][]const u8) !void {
+            var gantt: Gantt = .{};
+            try parse(source, &gantt);
+            try resolve(&gantt);
+            try testing.expectEqual(expected.len, gantt.task_count);
+            for (gantt.tasks[0..gantt.task_count], expected) |task, dates| {
+                try testing.expectEqual(date_parse(dates[0]).?, task.start);
+                try testing.expectEqual(date_parse(dates[1]).?, task.end_shown);
+                try testing.expectEqual(date_parse(dates[2]).?, task.end);
+            }
+        }
+    }.check;
+    // The dates are those of Mermaid's own tests.
+    try expect_tasks(
+        \\gantt
+        \\  excludes weekends 2019-02-06
+        \\  excludes Friday
+        \\  One :id1, 2019-02-01, 1d
+        \\  Two :id2, after id1, 2d
+        \\  Fixed :id4, 2019-02-01, 2019-02-20
+        \\  Five :id5, after id4, 1d
+        \\  Six :id6, 2019-02-13, 2d
+        \\  Seven :id7, after id6, 1d
+    , &.{
+        .{ "2019-02-01", "2019-02-02", "2019-02-04" },
+        .{ "2019-02-04", "2019-02-06", "2019-02-07" },
+        .{ "2019-02-01", "2019-02-20", "2019-02-20" },
+        .{ "2019-02-20", "2019-02-21", "2019-02-21" },
+        .{ "2019-02-13", "2019-02-15", "2019-02-18" },
+        .{ "2019-02-18", "2019-02-19", "2019-02-19" },
+    });
+    try expect_tasks("gantt\nexcludes weekends\nweekend friday\nA : 2024-02-28, 3d", &.{
+        .{ "2024-02-28", "2024-03-04", "2024-03-04" },
+    });
+    try expect_tasks(
+        "gantt\nexcludes weekends\nincludes 2024-01-06, 2024-01-07\nA : 2024-01-01, 7d",
+        &.{.{ "2024-01-01", "2024-01-08", "2024-01-08" }},
+    );
+    var fixture: Fixture = .{};
+    const weekdays = "monday, tuesday, wednesday, thursday, friday";
+    const none = "gantt\nexcludes weekends, " ++ weekdays ++ "\nA : 2024-01-01, 2d";
+    try testing.expectError(error.Overflow, fixture.run(none));
+}
+
 test "gantt: malformed input" {
     var fixture: Fixture = .{};
     try testing.expectError(error.Syntax, fixture.run("gantt\n"));
@@ -836,6 +1003,7 @@ test "gantt: layout geometry" {
     try fixture.run(
         \\gantt
         \\    title A rather long title for a small chart
+        \\    excludes weekends
         \\    section Section one
         \\    A task with a very long label that cannot fit :a1, 2024-01-01, 1d
         \\    Another task :after a1, 20d
@@ -866,6 +1034,8 @@ test "gantt: truncated prefixes never crash" {
         \\gantt
         \\    title Plan
         \\    dateFormat YYYY-MM-DD
+        \\    excludes weekends, 2024-01-10
+        \\    includes 2024-01-06
         \\    section Design
         \\    Research      :done, research, 2024-01-01, 5d
         \\    Mockups       :active, mockups, after research, 1w
