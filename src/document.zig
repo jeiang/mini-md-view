@@ -1019,9 +1019,7 @@ fn window_create(document: *Document, controller: Id) void {
     objc.send(void, window, "setContentViewController:", .{split});
     objc.send(void, window, "setContentSize:", .{frame.size});
     objc.send(void, window, "setContentMinSize:", .{cocoa.Size{ .width = 520, .height = 320 }});
-    objc.send(void, window, "center", .{});
-    // The name that the saved position is under.
-    _ = objc.send(bool, window, "setFrameAutosaveName:", .{cocoa.string("MiniMdViewDocumentWindow")});
+    window_place(window);
 
     const center = objc.send(Id, objc.class("NSNotificationCenter"), "defaultCenter", .{});
     objc.send(void, center, "addObserver:selector:name:object:", .{
@@ -1038,6 +1036,34 @@ fn window_create(document: *Document, controller: Id) void {
         cocoa.NSViewBoundsDidChangeNotification,
         clip_view,
     });
+}
+
+/// Gives a new window the saved size, and the saved position when it is the only one. Next to other
+/// windows it goes a step below and to the right of the front one.
+fn window_place(window: Id) void {
+    const name = cocoa.string("MiniMdViewDocumentWindow");
+    var buffer: [documents_max]*Document = undefined;
+    const others = documents_ordered(&buffer);
+    if (others.len == 0) {
+        objc.send(void, window, "center", .{});
+        _ = objc.send(bool, window, "setFrameAutosaveName:", .{name});
+        return;
+    }
+    // A window with the autosave name would save the position that it gets here.
+    _ = objc.send(bool, window, "setFrameUsingName:", .{name});
+    var corner = window_corner(others[0].window);
+    for (0..others.len + 1) |_| {
+        corner = objc.send(cocoa.Point, window, "cascadeTopLeftFromPoint:", .{corner});
+        const taken = for (others) |other| {
+            if (std.meta.eql(window_corner(other.window), window_corner(window))) break true;
+        } else false;
+        if (!taken) return;
+    }
+}
+
+fn window_corner(window: Id) cocoa.Point {
+    const frame = objc.send(cocoa.Rect, window, "frame", .{});
+    return .{ .x = frame.origin.x, .y = frame.origin.y + frame.size.height };
 }
 
 fn view_controller(view: Id) Id {
