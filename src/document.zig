@@ -159,8 +159,8 @@ pub fn open(file_path: []const u8, controller: Id) OpenError!void {
         assert(!document.open);
         return err;
     };
-    path_shown(document, null);
-    inset_update(document);
+    path_shown(document);
+    outline_follow(document);
     objc.send(void, document.window, "makeKeyAndOrderFront:", .{@as(?Id, null)});
 }
 
@@ -172,29 +172,27 @@ pub fn navigate(document: *Document, file_path: []const u8, fragment: []const u8
     if (file_path.len > history.path_size_max) return error.PathTooLong;
     const modified = try file_read(document, cocoa.string(file_path));
     document.modified = modified;
-    document.history.current().scroll = scroll_get(document);
+    document.history.current().place = place_get(document);
     document.history.push(file_path);
+    path_shown(document);
     const insets = objc.send(cocoa.EdgeInsets, document.scroll_view, "contentInsets", .{});
-    path_shown(document, -insets.top);
+    layout_through(document, 0);
+    scroll_set(document, -insets.top);
     if (fragment.len > 0) _ = anchor_show(document, fragment);
 }
 
-/// Goes one step back or forward in the history, to the scroll position that the entry had. On
-/// error, the window is unchanged.
+/// Goes one step back or forward in the history, to the place in the text that the window left.
+/// On error, the window is unchanged.
 pub fn history_go(document: *Document, direction: history.Direction) LoadError!void {
     assert(document.open);
     const target = document.history.peek(direction) orelse return;
-    const scroll = scroll_get(document);
-    if (std.mem.eql(u8, target.path(), document.path())) {
-        document.history.current().scroll = scroll;
-        document.history.move(direction);
-        scroll_set(document, target.scroll);
-        return;
-    }
-    document.modified = try file_read(document, cocoa.string(target.path()));
-    document.history.current().scroll = scroll;
+    const place = place_get(document);
+    const same_file = std.mem.eql(u8, target.path(), document.path());
+    if (!same_file) document.modified = try file_read(document, cocoa.string(target.path()));
+    document.history.current().place = place;
     document.history.move(direction);
-    path_shown(document, target.scroll);
+    if (!same_file) path_shown(document);
+    place_show(document, target.place);
 }
 
 /// The path of the history entry one step in the direction, or null when there is none.
@@ -208,16 +206,16 @@ pub fn history_peek(document: *Document, direction: history.Direction) ?[]const 
 /// history.
 pub fn fragment_follow(document: *Document, fragment: []const u8) void {
     assert(document.open);
-    const scroll = scroll_get(document);
+    const place = place_get(document);
     if (!anchor_show(document, fragment)) return;
-    document.history.current().scroll = scroll;
+    document.history.current().place = place;
     document.history.push(document.path());
 }
 
 /// Shows the file of the current history entry from the kept bytes, and makes the watcher, the
-/// recent documents and the stored set follow it.
-fn path_shown(document: *Document, scroll: ?f64) void {
-    show(document, scroll);
+/// recent documents and the stored set follow it. The caller scrolls.
+fn path_shown(document: *Document) void {
+    show(document);
     watch_start(document);
     recent_note(document);
     paths_store();
@@ -386,23 +384,20 @@ fn watch_changed(
 pub fn reload(document: *Document) LoadError!void {
     assert(document.open);
     document.modified = try file_read(document, cocoa.string(document.path()));
-    show(document, scroll_get(document));
+    const scroll = scroll_get(document);
+    const location = location_top(document);
+    show(document);
+    layout_through(document, location);
+    scroll_set(document, scroll);
 }
 
 /// Renders the kept bytes again, for example after a zoom step. The text at the top of the
 /// visible area stays where it is.
 pub fn rerender(document: *Document) void {
     assert(document.open);
-    // A table that gets or loses its own view moves all later text in the string, so the
-    // position counts from the heading above.
-    const heading = heading_top(document);
-    const location = location_top(document);
-    const distance = location - heading_location(document, heading);
-    const offset = scroll_get(document) - location_y(document, location);
-    inset_update(document);
-    show(document, null);
-    const location_new = heading_location(document, heading) + distance;
-    scroll_set(document, offset + location_y(document, location_new));
+    const place = place_get(document);
+    show(document);
+    place_show(document, place);
 }
 
 /// Shows the images that arrived, in every document that waits for remote images.
@@ -478,18 +473,22 @@ fn file_read(document: *Document, file_path: Id) LoadError!f64 {
     return modified;
 }
 
-/// Parses and renders the kept bytes and shows the result. Then scrolls to `scroll`, the
-/// vertical origin of the visible area, unless it is null.
-fn show(document: *Document, scroll: ?f64) void {
+/// Parses and renders the kept bytes and shows the result. The caller scrolls, because the text
+/// view loses its scroll position with the old text.
+fn show(document: *Document) void {
     assert(document.open);
     assert(document.source_length <= markdown.source_size_max);
-    // An empty document hides a scroll bar that takes room, so this comes before the text goes.
+    // An empty document hides a scroll bar that takes room, so the widths come before the text
+    // goes.
     document.column_width = column_width(document);
+    const inset = inset_wanted(document);
     const file_path = cocoa.string(document.path());
     // The old attributed string points into `content`, so it goes away before the rebuild.
     const empty = objc.new("NSAttributedString");
     objc.send(void, document.text_storage, "setAttributedString:", .{empty});
     text_system.tables_remove(document.text_view);
+    // Text that is already there would be laid out again for the new inset.
+    objc.send(void, document.text_view, "setTextContainerInset:", .{inset});
     const parsed = markdown.parse(
         &parse_storage,
         document.source_buffer[0..document.source_length],
@@ -517,9 +516,7 @@ fn show(document: *Document, scroll: ?f64) void {
     }
     objc.send(void, document.outline_view, "reloadData", .{});
     title_update(document);
-    if (scroll) |y| scroll_set(document, y);
     document.heading_clicked = null;
-    outline_follow(document);
 }
 
 /// What the diagrams on the pages point to, because the window still shows its own content.
@@ -562,11 +559,63 @@ fn scroll_get(document: *const Document) f64 {
     return objc.send(cocoa.Rect, clip_view, "bounds", .{}).origin.y;
 }
 
+/// Scrolls to a vertical origin of the visible area. This needs all of the text laid out when
+/// `layout_through` has not covered the place.
 fn scroll_set(document: *Document, y: f64) void {
     const layout_manager = objc.send(Id, document.text_view, "layoutManager", .{});
     const container = objc.send(Id, document.text_view, "textContainer", .{});
-    objc.send(void, layout_manager, "ensureLayoutForTextContainer:", .{container});
+    const origin = objc.send(cocoa.Point, document.text_view, "textContainerOrigin", .{});
+    const laid = objc.send(cocoa.Rect, layout_manager, "usedRectForTextContainer:", .{container});
+    const pane = objc.send(cocoa.Size, document.scroll_view, "contentSize", .{});
+    // The text view ends where the layout ends, and it does not scroll past its end.
+    if (origin.y + laid.size.height < y + pane.height) {
+        objc.send(void, layout_manager, "ensureLayoutForTextContainer:", .{container});
+    }
+    // The layout manager does this after a pass that ends later than this frame.
+    text_system.tables_place(layout_manager);
     objc.send(void, document.text_view, "scrollPoint:", .{cocoa.Point{ .x = 0, .y = y }});
+    outline_follow(document);
+}
+
+/// Lays out the text from the start to a window below a string position, in one pass, so that
+/// the window can scroll there. The rest of the text follows in the background.
+fn layout_through(document: *const Document, location: usize) void {
+    const layout_manager = objc.send(Id, document.text_view, "layoutManager", .{});
+    const pane = objc.send(cocoa.Size, document.scroll_view, "contentSize", .{});
+    // Text takes at least this many square points per character, apart from odd cases.
+    const character_area = 80 * zoom_level * zoom_level;
+    const window: usize = @intFromFloat(@max(0, pane.width * pane.height / character_area));
+    const length = objc.send(usize, document.text_storage, "length", .{});
+    const end = text_system.table_end(document.text_storage, @min(length, location + window));
+    if (end + window >= length) {
+        // A second pass for the last few lines would lay out a table before them once more. The
+        // whole container also drops what AppKit remembers of lines in the old width.
+        const container = objc.send(Id, document.text_view, "textContainer", .{});
+        objc.send(void, layout_manager, "ensureLayoutForTextContainer:", .{container});
+    } else {
+        objc.send(void, layout_manager, "ensureLayoutForCharacterRange:", .{
+            cocoa.Range{ .location = 0, .length = end },
+        });
+    }
+}
+
+fn place_get(document: *Document) history.Place {
+    const heading = heading_top(document);
+    const location = location_top(document);
+    return .{
+        .heading = heading,
+        .distance = location - heading_location(document, heading),
+        .offset = scroll_get(document) - location_y(document, location),
+    };
+}
+
+/// Scrolls so that the place is at the top of the visible area again. The text can be another
+/// one by now: past its end, the place is the end.
+fn place_show(document: *Document, place: history.Place) void {
+    const length = objc.send(usize, document.text_storage, "length", .{});
+    const location = @min(length, heading_location(document, place.heading) + place.distance);
+    layout_through(document, location);
+    scroll_set(document, place.offset + location_y(document, location));
 }
 
 fn title_update(document: *Document) void {
@@ -606,13 +655,18 @@ fn column_width(document: *const Document) f64 {
     return column_width_readable * zoom_level;
 }
 
-/// Centers the text column in the pane. The pane can be wider than a readable line.
-pub fn inset_update(document: *Document) void {
-    assert(document.open);
-    const inset: cocoa.Size = .{
+/// The margins that center the text column in the pane, which can be wider than a readable line.
+fn inset_wanted(document: *const Document) cocoa.Size {
+    return .{
         .width = @floor(@max(inset_min, (pane_width(document) - column_width(document)) / 2)),
         .height = 24,
     };
+}
+
+/// Centers the text column again after the pane got another width.
+pub fn inset_update(document: *Document) void {
+    assert(document.open);
+    const inset = inset_wanted(document);
     const inset_old = objc.send(cocoa.Size, document.text_view, "textContainerInset", .{});
     if (inset_old.width == inset.width and inset_old.height == inset.height) return;
     objc.send(void, document.text_view, "setTextContainerInset:", .{inset});
@@ -628,13 +682,11 @@ pub fn heading_show(document: *Document, heading_index: usize) void {
 /// Scrolls the line at a string position to the top of the visible area.
 fn location_show(document: *Document, location: usize) void {
     assert(document.open);
+    layout_through(document, location);
     const origin = objc.send(cocoa.Point, document.text_view, "textContainerOrigin", .{});
     const insets = objc.send(cocoa.EdgeInsets, document.scroll_view, "contentInsets", .{});
-    const target: cocoa.Point = .{
-        .x = 0,
-        .y = location_y(document, location) + origin.y - insets.top - heading_margin,
-    };
-    objc.send(void, document.text_view, "scrollPoint:", .{target});
+    const top = location_y(document, location) + origin.y;
+    scroll_set(document, top - insets.top - heading_margin);
 }
 
 /// The top of the line at a string position, in the text container.
@@ -689,10 +741,13 @@ fn heading_top(document: *Document) ?u32 {
     return @intCast(count - 1);
 }
 
-/// The string position of a heading, or the start of the string for null.
+/// The string position of a heading. Null gives the start of the string, and a heading that the
+/// text does not have the end.
 fn heading_location(document: *const Document, heading: ?u32) usize {
     const index = heading orelse return 0;
-    return document.content.headings_slice()[index].location;
+    const headings = document.content.headings_slice();
+    if (index < headings.len) return headings[index].location;
+    return objc.send(usize, document.text_storage, "length", .{});
 }
 
 /// The string position at the top of the visible text.

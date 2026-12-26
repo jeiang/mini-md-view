@@ -366,6 +366,22 @@ fn table_row_at(storage: Id, place: TablePlace, cell: *cocoa.Range) ?isize {
     return objc.send(isize, block, "startingRow", .{});
 }
 
+/// The end of the table that a string position is in, or the position itself outside of a table.
+/// TextKit lays out a table as a whole, and again when a layout pass ends inside it. Its own
+/// `rangeOfTextTable:atIndex:` takes longer than the layout, far inside a long table.
+pub fn table_end(storage: Id, location: usize) usize {
+    const length = objc.send(usize, storage, "length", .{});
+    if (location == length) return location;
+    const table = text_table_at(storage, location) orelse return location;
+    var end = location;
+    var cell: cocoa.Range = undefined;
+    while (end < length) {
+        if (table_row_at(storage, .{ .table = table, .location = end }, &cell) == null) break;
+        end = cell.location + cell.length;
+    }
+    return end;
+}
+
 fn range_union(a: cocoa.Range, b: cocoa.Range) cocoa.Range {
     if (a.length == 0) return b;
     if (b.length == 0) return a;
@@ -638,23 +654,28 @@ fn table_scroll_wheel(view: Id, _: objc.Selector, event: Id) callconv(.c) void {
     objc.send_super(void, view, "NSScrollView", "scrollWheel:", .{event});
 }
 
-/// Puts the scroll view of each wide table on its placeholder. Called after every layout pass,
-/// because a placeholder moves when the text above it changes height.
-fn tables_place(manager: Id) void {
+/// Puts the scroll view of each wide table that is laid out on its placeholder. Called after
+/// every layout pass, because a placeholder moves when the text above it changes height.
+pub fn tables_place(manager: Id) void {
     const text_view = objc.send(?Id, manager, "firstTextView", .{}) orelse return;
     const storage = objc.send(?Id, manager, "textStorage", .{}) orelse return;
     const container = objc.send(Id, text_view, "textContainer", .{});
     const padding = objc.send(f64, container, "lineFragmentPadding", .{});
     const origin = objc.send(cocoa.Point, text_view, "textContainerOrigin", .{});
-    const all: cocoa.Range = .{ .location = 0, .length = objc.send(usize, storage, "length", .{}) };
+    // TextKit makes glyphs up to every character that it is asked about.
+    const length = objc.send(usize, manager, "firstUnlaidCharacterIndex", .{});
+    const laid: cocoa.Range = .{
+        .location = 0,
+        .length = @min(length, objc.send(usize, storage, "length", .{})),
+    };
     var index: usize = 0;
-    while (index < all.length) {
+    while (index < laid.length) {
         var run: cocoa.Range = undefined;
         const found = objc.send(
             ?Id,
             storage,
             "attribute:atIndex:longestEffectiveRange:inRange:",
-            .{ table_view_key(), index, &run, all },
+            .{ table_view_key(), index, &run, laid },
         );
         assert(run.length > 0);
         index = run.location + run.length;
