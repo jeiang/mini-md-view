@@ -32,6 +32,7 @@ pub extern const NSForegroundColorAttributeName: Id;
 pub extern const NSParagraphStyleAttributeName: Id;
 pub extern const NSLinkAttributeName: Id;
 pub extern const NSStrikethroughStyleAttributeName: Id;
+pub extern const NSUnderlineStyleAttributeName: Id;
 pub extern const NSToolTipAttributeName: Id;
 pub extern const NSCursorAttributeName: Id;
 pub extern const NSBaselineOffsetAttributeName: Id;

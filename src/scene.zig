@@ -55,7 +55,7 @@ pub const Color = enum(u8) {
     }
 };
 
-pub const Font = enum(u8) { regular, bold, small };
+pub const Font = enum(u8) { regular, bold, small, italic };
 pub const Anchor = enum(u8) { start, middle, end };
 pub const Dash = enum(u8) { solid, dashed, dotted };
 
@@ -126,6 +126,7 @@ pub const Command = union(enum) {
         origin: Point,
         anchor: Anchor = .middle,
         font: Font = .regular,
+        underline: bool = false,
         color: Color = .text,
         bytes: []const u8,
     },

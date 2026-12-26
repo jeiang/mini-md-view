@@ -46,7 +46,18 @@ const Class = struct {
     note: []const u8 = "",
 };
 
-const Member = struct { class: u32, text: []const u8, method: bool };
+const Member = struct {
+    class: u32,
+    text: []const u8,
+    method: bool,
+    classifier: enum { none, static, abstract } = .none,
+
+    fn font(member: Member) scene.Font {
+        return if (member.classifier == .abstract) .italic else .regular;
+    }
+};
+/// A note that belongs to no class.
+const Note = struct { text: []const u8, namespace: u32 };
 const Namespace = struct { parent: u32, name: []const u8 };
 
 const Relation = struct {
@@ -73,6 +84,8 @@ const Parser = struct {
     relation_count: u32 = 0,
     namespaces: []Namespace,
     namespace_count: u32 = 0,
+    notes: []Note,
+    note_count: u32 = 0,
     direction: Direction = .top_bottom,
     scopes: [scope_depth_max]u32 = undefined,
     scope_depth: u32 = 0,
@@ -86,6 +99,7 @@ const Parser = struct {
             .relations = allocator.alloc(Relation, relations_max) catch return error.Overflow,
             .namespaces = allocator.alloc(Namespace, namespaces_max) catch
                 return error.Overflow,
+            .notes = allocator.alloc(Note, notes_max) catch return error.Overflow,
         };
     }
 
@@ -203,12 +217,18 @@ const Parser = struct {
         assert(class < parser.class_count);
     }
 
-    /// `note for A "text"` sits beside its class. Floating notes have no anchor: skipped.
+    /// `note for A "text"` sits beside its class, and `note "text"` stands alone.
     fn note_parse(parser: *Parser, text: []const u8) Error!void {
         const rest = std.mem.trim(u8, text, " \t");
         if (!word_is(rest, "for")) {
-            if (rest.len > 0 and rest[0] == '"') return;
-            return error.Syntax;
+            if (rest.len == 0 or rest[0] != '"') return error.Syntax;
+            if (parser.note_count == notes_max) return error.Overflow;
+            parser.notes[parser.note_count] = .{
+                .text = graph_module.unquote(rest),
+                .namespace = parser.scope(),
+            };
+            parser.note_count += 1;
+            return;
         }
         const after = std.mem.trim(u8, rest["for".len..], " \t");
         const quote = std.mem.indexOfScalar(u8, after, '"') orelse return error.Syntax;
@@ -279,17 +299,19 @@ const Parser = struct {
         assert(class < parser.class_count);
         var member = std.mem.trim(u8, text, " \t");
         if (member.len == 0) return;
-        // Static (`$`) and abstract (`*`) markers need underline and italics, which text
-        // commands lack: they are dropped.
-        if (member[member.len - 1] == '$' or member[member.len - 1] == '*') {
-            member = std.mem.trimEnd(u8, member[0 .. member.len - 1], " \t");
-        }
+        const classifier: @FieldType(Member, "classifier") = switch (member[member.len - 1]) {
+            '$' => .static,
+            '*' => .abstract,
+            else => .none,
+        };
+        if (classifier != .none) member = std.mem.trimEnd(u8, member[0 .. member.len - 1], " \t");
         if (member.len == 0) return;
         if (parser.member_count == members_max) return error.Overflow;
         parser.members[parser.member_count] = .{
             .class = class,
             .text = member,
             .method = std.mem.indexOfScalar(u8, member, '(') != null,
+            .classifier = classifier,
         };
         parser.member_count += 1;
     }
@@ -489,7 +511,7 @@ fn box_measure(parser: *const Parser, class: u32, measurer: scene.Measurer) Erro
     }
     for (parser.members[0..parser.member_count]) |member| {
         if (member.class != class) continue;
-        const size = try display_measure(measurer, member.text, .regular, false);
+        const size = try display_measure(measurer, member.text, member.font(), false);
         box.width = @max(box.width, size.width);
         if (member.method) box.methods += size.height else box.attributes += size.height;
     }
@@ -526,10 +548,12 @@ fn graph_build(
         assert(node == index);
         if (class.note.len == 0) continue;
         labels.notes[node] = try Label.init(class.note, measurer, .regular);
-        graph.nodes[node].attachment = .{
-            .width = labels.notes[node].size.width + 2 * note_padding,
-            .height = labels.notes[node].size.height + 2 * note_padding,
-        };
+        graph.nodes[node].attachment = note_size(&labels.notes[node]);
+    }
+    for (parser.notes[0..parser.note_count]) |note| {
+        const label = try Label.init(note.text, measurer, .regular);
+        const node = try graph.node_add(note_size(&label), .rect, note.namespace);
+        labels.notes[node] = label;
     }
     for (parser.relations[0..parser.relation_count], 0..) |relation, index| {
         var label_size: Size = .{ .width = 0, .height = 0 };
@@ -539,8 +563,15 @@ fn graph_build(
         }
         _ = try graph.edge_add(relation.source, relation.target, label_size, 1);
     }
-    assert(graph.node_count == parser.class_count);
+    assert(graph.node_count == parser.class_count + parser.note_count);
     assert(graph.edge_count == parser.relation_count);
+}
+
+fn note_size(label: *const Label) Size {
+    return .{
+        .width = label.size.width + 2 * note_padding,
+        .height = label.size.height + 2 * note_padding,
+    };
 }
 
 // Drawing.
@@ -609,10 +640,13 @@ fn members_draw(
     var y = top + padding_compartment;
     for (parser.members[0..parser.member_count]) |member| {
         if (member.class != class or member.method != methods) continue;
-        const height = (try display_measure(measurer, member.text, .regular, false)).height;
+        const font = member.font();
+        const height = (try display_measure(measurer, member.text, font, false)).height;
         try out.command_add(.{ .text = .{
             .origin = .{ .x = left + padding_horizontal, .y = y + height / 2 },
             .anchor = .start,
+            .font = font,
+            .underline = member.classifier == .static,
             .bytes = try display_bytes(out, member.text, false),
         } });
         y += height;
@@ -718,16 +752,16 @@ fn draw(
     }
     for (graph.nodes[0..graph.node_count], 0..) |node, index| {
         if (node.shape == .hidden) continue;
+        const note = &labels.notes[index];
+        if (index >= parser.class_count) {
+            try graph_module.note_draw(out, measurer, note, node.center, node.size);
+            continue;
+        }
         const rect = graph_module.node_rect(node);
         try class_draw(parser, @intCast(index), labels.boxes[index], rect, measurer, out);
         if (node.attachment.width == 0) continue;
-        try out.command_add(.{ .rect = .{
-            .rect = graph_module.rect_centered(node.attachment_center, node.attachment),
-            .radius = 2,
-            .fill = .note_fill,
-            .stroke = .note_stroke,
-        } });
-        try labels.notes[index].draw(out, measurer, node.attachment_center, .text);
+        const center = node.attachment_center;
+        try graph_module.note_draw(out, measurer, note, center, node.attachment);
     }
     for (parser.relations[0..parser.relation_count], 0..) |relation, index| {
         if (relation.text.len > 0) {
@@ -784,8 +818,8 @@ const sample =
     \\  }
     \\  class Duck {
     \\    +String beakColor
-    \\    +swim()
-    \\    +quack()
+    \\    +swim()$
+    \\    +quack()*
     \\  }
     \\  class Fish { -int sizeInFeet; -canEat() }
     \\  class Zebra
@@ -805,6 +839,7 @@ const sample =
     \\  Keeper -- Fish
     \\  Keeper .. Zebra
     \\  note for Zoo "Open daily"
+    \\  note "A note<br>of its own"
 ;
 
 test "class: parse classes, members, and relations" {

@@ -462,13 +462,9 @@ fn draw(
             try labels.states[index].draw(out, measurer, node.center, .text);
         }
         if (node.attachment.width == 0) continue;
-        try out.command_add(.{ .rect = .{
-            .rect = graph_module.rect_centered(node.attachment_center, node.attachment),
-            .radius = 2,
-            .fill = .note_fill,
-            .stroke = .note_stroke,
-        } });
-        try labels.notes[index].draw(out, measurer, node.attachment_center, .text);
+        const note = &labels.notes[index];
+        const center = node.attachment_center;
+        try graph_module.note_draw(out, measurer, note, center, node.attachment);
     }
     for (parser.transitions[0..parser.transition_count], 0..) |transition, index| {
         if (transition.text.len == 0) continue;

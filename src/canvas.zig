@@ -28,14 +28,19 @@ var font_attributes: [std.enums.values(scene.Font).len]?Id = @splat(null);
 fn font_create(font: scene.Font) Id {
     const weight_regular: f64 = 0;
     const weight_semibold: f64 = 0.3;
-    return objc.send(Id, objc.class("NSFont"), "systemFontOfSize:weight:", switch (font) {
-        .regular => .{ @as(f64, font_size_regular), weight_regular },
+    const created = objc.send(Id, objc.class("NSFont"), "systemFontOfSize:weight:", switch (font) {
+        .regular, .italic => .{ @as(f64, font_size_regular), weight_regular },
         .bold => .{ @as(f64, font_size_regular), weight_semibold },
         .small => .{ @as(f64, font_size_small), weight_regular },
     });
+    if (font != .italic) return created;
+    const trait_italic: usize = 1;
+    const manager = objc.send(Id, objc.class("NSFontManager"), "sharedFontManager", .{});
+    return objc.send(Id, manager, "convertFont:toHaveTrait:", .{ created, trait_italic });
 }
 
-/// A mutable dictionary with the font. Drawing sets the color in it before each use.
+/// A mutable dictionary with the font. Drawing sets the color and the underline in it before each
+/// use.
 fn attributes_for(font: scene.Font) Id {
     const index = @backingInt(font);
     if (font_attributes[index]) |attributes| return attributes;
@@ -264,6 +269,10 @@ fn text_draw(c: anytype) void {
     objc.send(void, attributes, "setObject:forKey:", .{
         color_resolve(c.color),
         cocoa.NSForegroundColorAttributeName,
+    });
+    objc.send(void, attributes, "setObject:forKey:", .{
+        cocoa.number(@intFromBool(c.underline)),
+        cocoa.NSUnderlineStyleAttributeName,
     });
     objc.send(void, cocoa.string(c.bytes), "drawAtPoint:withAttributes:", .{
         origin,

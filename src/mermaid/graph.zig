@@ -2383,6 +2383,24 @@ pub fn edge_draw(out: *scene.Scene, graph: *const Graph, edge: u32, style: EdgeS
     } });
 }
 
+/// Draws a note: a box with text.
+pub fn note_draw(
+    out: *scene.Scene,
+    measurer: scene.Measurer,
+    label: *const Label,
+    center: Point,
+    size: Size,
+) Error!void {
+    assert(size.width >= label.size.width);
+    try out.command_add(.{ .rect = .{
+        .rect = rect_centered(center, size),
+        .radius = 2,
+        .fill = .note_fill,
+        .stroke = .note_stroke,
+    } });
+    try label.draw(out, measurer, center, .text);
+}
+
 /// Draws every cluster box and its title. Parents come before children, so outer boxes are
 /// drawn first and inner boxes stay visible.
 pub fn clusters_draw(
