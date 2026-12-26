@@ -1,8 +1,8 @@
-# mini-md-view
+# mdv
 
-Minimal Markdown viewer for macOS without webviews. It renders Mermaid diagrams too.
+mdv is a minimal Markdown viewer for macOS without webviews. It renders Mermaid diagrams too.
 
-mini-md-view is written in Zig and follows [TigerStyle](docs/TIGER_STYLE.md). Apart from the Zig
+mdv is written in Zig and follows [TigerStyle](docs/TIGER_STYLE.md). Apart from the Zig
 toolchain and the frameworks that ship with macOS, its only dependency is tree-sitter, which
 highlights code. The build fetches tree-sitter and its grammars as Zig packages; they are not
 part of this repository. There is no web view: text is laid out by TextKit, and diagrams are
@@ -13,11 +13,11 @@ drawn with CoreGraphics.
 The Nix shell provides Zig and the macOS SDK.
 
 ```sh
-nix develop -c zig build                    # zig-out/MiniMdView.app
+nix develop -c zig build                    # zig-out/mdv.app
 nix develop -c zig build run -- README.md   # build, then open a file
 nix develop -c zig build test               # parser, diagram layout and highlighting
 nix develop -c zig build icon               # redraw the icon from tools/icon.zig
-open zig-out/MiniMdView.app --args "$PWD/README.md"
+open zig-out/mdv.app --args "$PWD/README.md"
 ```
 
 The app needs Apple Silicon. Zig targets the macOS version of the build machine, so the binary
@@ -110,5 +110,5 @@ document that does not fit is replaced by a notice.
 
 ## License
 
-mini-md-view is under the [MIT license](LICENSE). `docs/TIGER_STYLE.md` is a copy of TigerBeetle's
-style guide, which is under the [Apache License 2.0](docs/TIGER_STYLE.LICENSE).
+mdv is under the [MIT license](LICENSE). `docs/TIGER_STYLE.md` is a copy of TigerBeetle's style
+guide, which is under the [Apache License 2.0](docs/TIGER_STYLE.LICENSE).

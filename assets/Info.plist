@@ -5,7 +5,7 @@
 	<key>CFBundleDevelopmentRegion</key>
 	<string>en</string>
 	<key>CFBundleExecutable</key>
-	<string>mini-md-view</string>
+	<string>mdv</string>
 	<key>CFBundleIdentifier</key>
 	<string>dev.mini-md-view.MiniMdView</string>
 	<key>CFBundleIconFile</key>
@@ -13,15 +13,17 @@
 	<key>CFBundleInfoDictionaryVersion</key>
 	<string>6.0</string>
 	<key>CFBundleName</key>
-	<string>mini-md-view</string>
+	<string>mdv</string>
 	<key>CFBundleDisplayName</key>
-	<string>mini-md-view</string>
+	<string>mdv</string>
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
 	<string>@VERSION@</string>
 	<key>CFBundleVersion</key>
 	<string>@VERSION@</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>@MACOS@</string>
 	<key>LSApplicationCategoryType</key>
 	<string>public.app-category.productivity</string>
 	<key>NSHighResolutionCapable</key>

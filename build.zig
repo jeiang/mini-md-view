@@ -18,7 +18,7 @@ pub fn build(b: *std.Build) void {
     licenses_install(b);
 
     const exe = b.addExecutable(.{
-        .name = "mini-md-view",
+        .name = "mdv",
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/main.zig"),
             .target = target,
@@ -40,25 +40,26 @@ pub fn build(b: *std.Build) void {
     }
     b.installArtifact(exe);
 
-    // The application bundle: `zig-out/MiniMdView.app`.
+    // The application bundle: `zig-out/mdv.app`.
     const bundle_exe = b.addInstallArtifact(exe, .{
-        .dest_dir = .{ .override = .{ .custom = "MiniMdView.app/Contents/MacOS" } },
+        .dest_dir = .{ .override = .{ .custom = "mdv.app/Contents/MacOS" } },
     });
-    // build.zig.zon holds the one version number.
-    const plist = std.mem.replaceOwned(
-        u8,
-        b.allocator,
-        @embedFile("assets/Info.plist"),
-        "@VERSION@",
-        @import("build.zig.zon").version,
-    ) catch @panic("OOM");
+    // build.zig.zon holds the one version number, and the target the macOS that the app needs.
+    const macos = target.result.os.version_range.semver.min;
+    var plist: []const u8 = @embedFile("assets/Info.plist");
+    for ([_][2][]const u8{
+        .{ "@VERSION@", @import("build.zig.zon").version },
+        .{ "@MACOS@", b.fmt("{d}.{d}.{d}", .{ macos.major, macos.minor, macos.patch }) },
+    }) |value| {
+        plist = std.mem.replaceOwned(u8, b.allocator, plist, value[0], value[1]) catch @panic("OOM");
+    }
     const bundle_plist = b.addInstallFile(
         b.addWriteFiles().add("Info.plist", plist),
-        "MiniMdView.app/Contents/Info.plist",
+        "mdv.app/Contents/Info.plist",
     );
     const bundle_icon = b.addInstallFile(
         b.path("assets/AppIcon.icns"),
-        "MiniMdView.app/Contents/Resources/AppIcon.icns",
+        "mdv.app/Contents/Resources/AppIcon.icns",
     );
     b.getInstallStep().dependOn(&bundle_exe.step);
     b.getInstallStep().dependOn(&bundle_plist.step);
@@ -82,7 +83,7 @@ pub fn build(b: *std.Build) void {
     const run_step = b.step("run", "Run the app");
     const run_cmd = b.addRunFile(.{ .relative = .{
         .base = .install_prefix,
-        .sub_path = "MiniMdView.app/Contents/MacOS/mini-md-view",
+        .sub_path = "mdv.app/Contents/MacOS/mdv",
     } });
     run_step.dependOn(&run_cmd.step);
     run_cmd.step.dependOn(b.getInstallStep());
@@ -193,7 +194,7 @@ fn licenses_install(b: *std.Build) void {
 }
 
 fn license_install(b: *std.Build, package: []const u8) void {
-    const destination = b.fmt("MiniMdView.app/Contents/Resources/licenses/{s}/LICENSE", .{package});
+    const destination = b.fmt("mdv.app/Contents/Resources/licenses/{s}/LICENSE", .{package});
     const install = b.addInstallFile(package_path(b, package, "LICENSE"), destination);
     b.getInstallStep().dependOn(&install.step);
 }

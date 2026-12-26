@@ -1,4 +1,4 @@
-//! mini-md-view: a native macOS viewer for Markdown files.
+//! mdv: a native macOS viewer for Markdown files.
 //!
 //! This file is the application shell: the controller object that AppKit calls back, the menu
 //! bar, and the launch sequence. One controller instance serves as the delegate of the
@@ -26,27 +26,27 @@ const ToolbarButton = struct {
 };
 
 const toolbar_back: ToolbarButton = .{
-    .identifier = "MiniMdViewBack",
+    .identifier = "MdvBack",
     .label = "Back",
     .symbol = "chevron.left",
     .action = "goBack:",
     .navigational = true,
 };
 const toolbar_forward: ToolbarButton = .{
-    .identifier = "MiniMdViewForward",
+    .identifier = "MdvForward",
     .label = "Forward",
     .symbol = "chevron.right",
     .action = "goForward:",
     .navigational = true,
 };
 const toolbar_zoom_out: ToolbarButton = .{
-    .identifier = "MiniMdViewZoomOut",
+    .identifier = "MdvZoomOut",
     .label = "Zoom Out",
     .symbol = "textformat.size.smaller",
     .action = "zoomOut:",
 };
 const toolbar_zoom_in: ToolbarButton = .{
-    .identifier = "MiniMdViewZoomIn",
+    .identifier = "MdvZoomIn",
     .label = "Zoom In",
     .symbol = "textformat.size.larger",
     .action = "zoomIn:",
@@ -84,7 +84,7 @@ pub fn main() void {
 fn controller_class() Id {
     const frame_changed = "viewFrameChanged:";
     const toolbar_item = "toolbar:itemForItemIdentifier:willBeInsertedIntoToolbar:";
-    return objc.class_define("MiniMdViewController", "NSObject", &.{
+    return objc.class_define("MdvController", "NSObject", &.{
         .{
             .name = "applicationDidFinishLaunching:",
             .types = "v@:@",
@@ -806,10 +806,10 @@ fn menu_view_add(bar: Id) void {
 fn menu_bar_create() void {
     const bar = objc.new("NSMenu");
     const command_option = Modifiers.command | Modifiers.option;
-    _ = menu_add(bar, "mini-md-view", &.{
-        .{ .title = "About mini-md-view", .action = "orderFrontStandardAboutPanel:" },
+    _ = menu_add(bar, "mdv", &.{
+        .{ .title = "About mdv", .action = "orderFrontStandardAboutPanel:" },
         separator,
-        .{ .title = "Hide mini-md-view", .action = "hide:", .key = "h" },
+        .{ .title = "Hide mdv", .action = "hide:", .key = "h" },
         .{
             .title = "Hide Others",
             .action = "hideOtherApplications:",
@@ -818,7 +818,7 @@ fn menu_bar_create() void {
         },
         .{ .title = "Show All", .action = "unhideAllApplications:" },
         separator,
-        .{ .title = "Quit mini-md-view", .action = "terminate:", .key = "q" },
+        .{ .title = "Quit mdv", .action = "terminate:", .key = "q" },
     });
     const file_menu = menu_add(bar, "File", &.{
         .{ .title = "Open…", .action = "openDocument:", .key = "o" },

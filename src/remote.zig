@@ -42,7 +42,7 @@ var buffers: Id = undefined;
 var session: ?Id = null;
 
 pub fn init() void {
-    const class = objc.class_define("MiniMdViewRemote", "NSObject", &.{
+    const class = objc.class_define("MdvRemote", "NSObject", &.{
         .{ .name = "remoteAsk:", .types = "v@:@", .implementation = &ask },
         .{ .name = "remoteArrived:", .types = "v@:@", .implementation = &arrived },
         .{

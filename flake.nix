@@ -1,17 +1,12 @@
 {
-  description = "mini-md-view";
+  description = "mdv, a Markdown viewer for macOS";
 
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
 
   outputs =
     { self, nixpkgs }:
     let
-      systems = [
-        "x86_64-linux"
-        "aarch64-linux"
-        "x86_64-darwin"
-        "aarch64-darwin"
-      ];
+      systems = [ "aarch64-darwin" ];
       forAllSystems = f: nixpkgs.lib.genAttrs systems (system: f nixpkgs.legacyPackages.${system});
       # build.zig.zon holds the one version number.
       version = builtins.head (
@@ -23,7 +18,7 @@
       depsFor =
         pkgs:
         pkgs.stdenvNoCC.mkDerivation {
-          name = "mini-md-view-zig-deps";
+          name = "mdv-zig-deps";
           src = self;
           nativeBuildInputs = [ pkgs.zig ];
           dontConfigure = true;
@@ -40,8 +35,8 @@
     in
     {
       packages = forAllSystems (pkgs: rec {
-        mini-md-view = pkgs.stdenv.mkDerivation {
-          pname = "mini-md-view";
+        mdv = pkgs.stdenv.mkDerivation {
+          pname = "mdv";
           inherit version;
           src = self;
           nativeBuildInputs = [ pkgs.zig.hook ];
@@ -56,14 +51,14 @@
           # nix-darwin links applications from $out/Applications.
           postInstall = ''
             mkdir -p $out/Applications
-            mv $out/MiniMdView.app $out/Applications/
+            mv $out/mdv.app $out/Applications/
           '';
           meta = {
             license = nixpkgs.lib.licenses.mit;
-            mainProgram = "mini-md-view";
+            mainProgram = "mdv";
           };
         };
-        default = mini-md-view;
+        default = mdv;
       });
 
       devShells = forAllSystems (pkgs: {

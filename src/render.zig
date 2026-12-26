@@ -659,7 +659,7 @@ fn code_span_key() Id {
     const Cache = struct {
         var key: ?Id = null;
     };
-    if (Cache.key == null) Cache.key = objc.retain(cocoa.string("MiniMdCodeSpan"));
+    if (Cache.key == null) Cache.key = objc.retain(cocoa.string("MdvCodeSpan"));
     return Cache.key.?;
 }
 
@@ -705,7 +705,7 @@ var page_layout_manager_class: ?Id = null;
 /// window does: AppKit then breaks pages inside table rows, and even inside lines.
 pub fn page_view_new(text: Id, width: f64) Id {
     if (page_layout_manager_class == null) {
-        const name = "MiniMdPageLayoutManager";
+        const name = "MdvPageLayoutManager";
         page_layout_manager_class = objc.class_define(name, "NSLayoutManager", &.{
             background_method,
         }, false);
@@ -736,7 +736,7 @@ var layout_manager_class: ?Id = null;
 pub fn layout_manager_new() Id {
     if (layout_manager_class == null) {
         const bounding_types = cocoa.type_range ++ "@:" ++ cocoa.type_rect ++ "@";
-        layout_manager_class = objc.class_define("MiniMdLayoutManager", "NSLayoutManager", &.{
+        layout_manager_class = objc.class_define("MdvLayoutManager", "NSLayoutManager", &.{
             background_method,
             .{
                 .name = bounding_name,
@@ -766,7 +766,7 @@ var container_class: ?Id = null;
 /// An autoreleased text container that has room for every line.
 pub fn container_new(size: cocoa.Size) Id {
     if (container_class == null) {
-        container_class = objc.class_define("MiniMdTextContainer", "NSTextContainer", &.{.{
+        container_class = objc.class_define("MdvTextContainer", "NSTextContainer", &.{.{
             .name = line_rect_name,
             .types = cocoa.type_rect ++ "@:" ++ cocoa.type_rect ++ "Qq^" ++ cocoa.type_rect,
             .implementation = &container_line_rect,
@@ -1110,7 +1110,7 @@ fn container_end(builder: *Builder) void {
 
 fn quote_begin(builder: *Builder, alert: markdown.Alert) void {
     builder.marker_flush();
-    const block = text_block_new(&quote_block_class, "MiniMdViewQuoteBlock", &quote_block_draw);
+    const block = text_block_new(&quote_block_class, "MdvQuoteBlock", &quote_block_draw);
     block_fill_width(block);
     block_edge_set(block, .margin, .y_min, builder.gap());
     block_edge_set(block, .margin, .x_min, builder.indent());
@@ -1288,7 +1288,7 @@ fn code_begin(builder: *Builder, info: []const u8) void {
 }
 
 fn code_block_open(builder: *Builder) void {
-    const block = text_block_new(&code_block_class, "MiniMdViewCodeBlock", &code_block_draw);
+    const block = text_block_new(&code_block_class, "MdvCodeBlock", &code_block_draw);
     block_fill_width(block);
     block_edge_set(block, .margin, .y_min, builder.gap());
     block_edge_set(block, .margin, .x_min, builder.indent());
@@ -1682,7 +1682,7 @@ fn table_end(builder: *Builder) void {
 /// Attribute that holds the scroll view of a table that is wider than the text column. Its
 /// character is a placeholder as tall as the view, and the view lies on top of it.
 fn table_view_key() Id {
-    return cocoa.string("MiniMdTableView");
+    return cocoa.string("MdvTableView");
 }
 
 /// Moves the table out of the string into a text view of its own that scrolls sideways, and
@@ -1777,7 +1777,7 @@ fn table_view_new(table_text: Id, width: f64) Id {
     objc.send(void, text_view, "setFrameSize:", .{cocoa.Size{ .width = width, .height = height }});
 
     if (table_scroll_class == null) {
-        table_scroll_class = objc.class_define("MiniMdTableScrollView", "NSScrollView", &.{.{
+        table_scroll_class = objc.class_define("MdvTableScrollView", "NSScrollView", &.{.{
             .name = "scrollWheel:",
             .types = "v@:@",
             .implementation = &table_scroll_wheel,

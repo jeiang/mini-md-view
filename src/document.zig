@@ -796,7 +796,7 @@ fn window_create(document: *Document, controller: Id) void {
     );
     objc.send(void, window, "setReleasedWhenClosed:", .{false});
     objc.send(void, window, "setDelegate:", .{controller});
-    objc.send(void, window, "setTabbingIdentifier:", .{cocoa.string("MiniMdViewDocument")});
+    objc.send(void, window, "setTabbingIdentifier:", .{cocoa.string("MdvDocument")});
     // The window passes drags to its delegate, which opens the dropped files.
     objc.send(void, window, "registerForDraggedTypes:", .{
         cocoa.array(&.{cocoa.NSPasteboardTypeFileURL}),
@@ -807,7 +807,7 @@ fn window_create(document: *Document, controller: Id) void {
         Id,
         objc.alloc("NSToolbar"),
         "initWithIdentifier:",
-        .{cocoa.string("MiniMdViewDocumentToolbar")},
+        .{cocoa.string("MdvDocumentToolbar")},
     ));
     const display_icon_only: usize = 2;
     const style_unified: isize = 3;
@@ -837,6 +837,7 @@ fn window_create(document: *Document, controller: Id) void {
     objc.send(void, window, "setContentSize:", .{frame.size});
     objc.send(void, window, "setContentMinSize:", .{cocoa.Size{ .width = 520, .height = 320 }});
     objc.send(void, window, "center", .{});
+    // The name that the saved position is under.
     _ = objc.send(bool, window, "setFrameAutosaveName:", .{cocoa.string("MiniMdViewDocumentWindow")});
 
     const center = objc.send(Id, objc.class("NSNotificationCenter"), "defaultCenter", .{});
