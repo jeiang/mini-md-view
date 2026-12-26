@@ -632,7 +632,7 @@ const Parser = struct {
         var cells: CellIterator = .init(row);
         for (table.aligns[0..table.column_count]) |cell_align| {
             parser.event_add(.{ .cell_start = cell_align });
-            if (cells.next()) |cell| parser.inlines_add(cell);
+            if (cells.next()) |cell| parser.inlines_add(pipes_unescape(cell));
             parser.event_add(.cell_end);
         }
         parser.event_add(.row_end);
@@ -983,6 +983,18 @@ const CellIterator = struct {
         return cells.row[offset..][0..cell.len];
     }
 };
+
+/// Drops the backslash of each `\|` in a cell. This also holds in a code span, where all other
+/// backslashes stay.
+fn pipes_unescape(cell: []u8) []u8 {
+    var size: usize = 0;
+    for (cell, 1..) |byte, next| {
+        if (byte == '\\' and next < cell.len and cell[next] == '|') continue;
+        cell[size] = byte;
+        size += 1;
+    }
+    return cell[0..size];
+}
 
 /// Matches a table delimiter row such as `| :--- | ---: |`. Returns the column count.
 fn table_delimiter_match(line: []const u8, aligns: *[table_columns_max]Align) ?u8 {

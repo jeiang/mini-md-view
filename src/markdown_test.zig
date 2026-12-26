@@ -143,9 +143,9 @@ test "markdown: blockquotes and code" {
 
 test "markdown: tables" {
     try expect(
-        "| a | b |\n|:--|--:|\n| 1 | `x\\|y` |\n| only |\n\nafter",
+        "| a | b |\n|:--|--:|\n| 1\\|2 | `x\\|y\\n` |\n| only |\n\nafter",
         "<table 2><tr head><td left>a</td><td right>b</td></tr>" ++
-            "<tr><td left>1</td><td right><code>x\\|y</code></td></tr>" ++
+            "<tr><td left>1|2</td><td right><code>x|y\\n</code></td></tr>" ++
             "<tr><td left>only</td><td right></td></tr></table><p>after</p>",
     );
     try expect(
