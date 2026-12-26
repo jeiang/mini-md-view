@@ -249,7 +249,7 @@ const bounding_name_without_layout = "glyphRangeForBoundingRectWithoutAdditional
 /// TextKit finds no glyphs for a thin rectangle inside a table row when the rectangle meets
 /// only the padding of the cells, for example below the last line of most cells in a tall row.
 /// A text view then draws nothing there, not even the cell borders, and scrolling leaves gaps.
-/// So the range grows to every table that the top or the bottom edge of the rectangle is in.
+/// So the range grows to the table rows around the top and the bottom edge of the rectangle.
 fn layout_glyphs_in_rect(comptime name: [:0]const u8) fn (
     Id,
     objc.Selector,
@@ -270,11 +270,8 @@ fn layout_glyphs_in_rect(comptime name: [:0]const u8) fn (
             const storage = objc.send(?Id, manager, "textStorage", .{}) orelse return result;
             for ([2]f64{ rect.origin.y, rect.origin.y + rect.size.height }) |y| {
                 const place = table_place(manager, storage, container, y) orelse continue;
-                const characters = objc.send(cocoa.Range, storage, "rangeOfTextTable:atIndex:", .{
-                    place.table,
-                    place.location,
-                });
-                result = range_union(result, glyphs_of(manager, characters));
+                const rows = table_rows_near(storage, place) orelse continue;
+                result = range_union(result, glyphs_of(manager, rows.characters));
             }
             return result;
         }
@@ -326,24 +323,32 @@ fn glyphs_of(manager: Id, characters: cocoa.Range) cocoa.Range {
     );
 }
 
-/// The characters of the row at a place in a table, and of the rows above and below it.
-fn table_rows_near(storage: Id, place: TablePlace) ?cocoa.Range {
+const TableRows = struct {
+    characters: cocoa.Range,
+    /// The table begins or ends with these rows.
+    first: bool = false,
+    last: bool = false,
+};
+
+/// The row at a place in a table, and the rows above and below it.
+fn table_rows_near(storage: Id, place: TablePlace) ?TableRows {
     const length = objc.send(usize, storage, "length", .{});
     var cell: cocoa.Range = undefined;
     const row = table_row_at(storage, place, &cell) orelse return null;
     var start = cell.location;
     var end = cell.location + cell.length;
-    while (start > 0) {
+    const first = while (start > 0) : (start = cell.location) {
         const before: TablePlace = .{ .table = place.table, .location = start - 1 };
-        if ((table_row_at(storage, before, &cell) orelse break) < row - 1) break;
-        start = cell.location;
-    }
-    while (end < length) {
+        const other = table_row_at(storage, before, &cell) orelse break true;
+        if (other < row - 1) break false;
+    } else true;
+    const last = while (end < length) : (end = cell.location + cell.length) {
         const after: TablePlace = .{ .table = place.table, .location = end };
-        if ((table_row_at(storage, after, &cell) orelse break) > row + 1) break;
-        end = cell.location + cell.length;
-    }
-    return .{ .location = start, .length = end - start };
+        const other = table_row_at(storage, after, &cell) orelse break true;
+        if (other > row + 1) break false;
+    } else true;
+    const characters: cocoa.Range = .{ .location = start, .length = end - start };
+    return .{ .characters = characters, .first = first, .last = last };
 }
 
 /// The row of the cell at a string position, and the characters of the cell. Null when the
@@ -382,15 +387,17 @@ fn glyphs_visible(manager: Id, glyphs: cocoa.Range, origin: cocoa.Point) cocoa.R
     const top = clip.origin.y - origin.y;
     var start = glyphs.location;
     var end = glyphs.location + glyphs.length;
+    // The nearest row to a height just outside of the table is the first or the last one, and the
+    // text there shows too.
     if (table_place(manager, storage, container, top)) |place| {
         if (table_rows_near(storage, place)) |rows| {
-            start = @max(start, glyphs_of(manager, rows).location);
+            if (!rows.first) start = @max(start, glyphs_of(manager, rows.characters).location);
         }
     }
     if (table_place(manager, storage, container, top + clip.size.height)) |place| {
         if (table_rows_near(storage, place)) |rows| {
-            const last = glyphs_of(manager, rows);
-            end = @min(end, last.location + last.length);
+            const glyphs_near = glyphs_of(manager, rows.characters);
+            if (!rows.last) end = @min(end, glyphs_near.location + glyphs_near.length);
         }
     }
     if (start >= end) return glyphs;
