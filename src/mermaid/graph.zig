@@ -203,7 +203,8 @@ pub const Graph = struct {
         return graph.edge_count - 1;
     }
 
-    /// Parents must be added before their children, which keeps the hierarchy acyclic.
+    /// Parents must be added before their children, which keeps the hierarchy acyclic. A cluster
+    /// with a title of height 0 has no title, and a dashed box.
     pub fn cluster_add(graph: *Graph, parent: u32, title: Size) Error!u32 {
         if (parent != none) assert(parent < graph.cluster_count);
         if (graph.cluster_count == clusters_max) return error.Overflow;
@@ -2412,13 +2413,15 @@ pub fn clusters_draw(
     assert(titles.len >= graph.cluster_count);
     for (graph.clusters[0..graph.cluster_count], 0..) |cluster, index| {
         assert(cluster.parent == none or cluster.parent < index);
+        const titled = cluster.title.height > 0;
         try out.command_add(.{ .rect = .{
             .rect = cluster.rect,
             .radius = 8,
             .fill = .group_fill,
             .stroke = .group_stroke,
+            .dash = if (titled) .solid else .dashed,
         } });
-        try titles[index].draw(out, measurer, cluster.title_center, .text_muted);
+        if (titled) try titles[index].draw(out, measurer, cluster.title_center, .text_muted);
     }
 }
 

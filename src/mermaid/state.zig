@@ -1,5 +1,6 @@
 //! State diagrams (`stateDiagram`, `stateDiagram-v2`), laid out by the layered graph engine.
-//! Composite states become clusters, notes become attachments beside their state.
+//! Composite states and their concurrent regions become clusters, notes become attachments beside
+//! their state.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -48,6 +49,7 @@ const State = struct {
     note: u32 = none,
 };
 
+/// The body of a state, or for the state `none` a concurrent region of the parent.
 const Composite = struct { state: u32, parent: u32 };
 const Description = struct { state: u32, text: []const u8 };
 const Transition = struct { source: u32, target: u32, text: []const u8 };
@@ -97,11 +99,13 @@ const Parser = struct {
         if (!word_is(header, "stateDiagram") and !word_is(header, "stateDiagram-v2")) {
             return error.Syntax;
         }
+        if (divided(statements)) try parser.composite_add(none);
         var count: u32 = 0;
         while (statements.next()) |statement| : (count += 1) {
             assert(count <= source.len);
             try parser.statement_parse(statement, &statements);
         }
+        _ = parser.region_close();
         if (parser.scope_depth != 0) return error.Syntax;
         if (parser.state_count == 0) return error.Syntax;
         assert(parser.state_count <= states_max);
@@ -115,6 +119,7 @@ const Parser = struct {
     fn statement_parse(parser: *Parser, text: []const u8, statements: *Statements) Error!void {
         assert(text.len > 0);
         if (std.mem.eql(u8, text, "}")) {
+            _ = parser.region_close();
             if (parser.scope_depth == 0) return error.Syntax;
             parser.scope_depth -= 1;
             return;
@@ -127,9 +132,14 @@ const Parser = struct {
             return;
         }
         for (ignored_words) |word| if (word_is(text, word)) return;
-        if (std.mem.eql(u8, text, "--")) return;
+        if (std.mem.eql(u8, text, "--")) {
+            if (parser.region_close()) try parser.composite_add(none);
+            return;
+        }
         if (word_is(text, "note")) return parser.note_parse(text["note".len..], statements);
-        if (word_is(text, "state")) return parser.declaration_parse(text["state".len..]);
+        if (word_is(text, "state")) {
+            return parser.declaration_parse(text["state".len..], statements);
+        }
         if (std.mem.indexOf(u8, text, "-->")) |arrow| return parser.transition_parse(text, arrow);
         if (std.mem.indexOfScalar(u8, text, ':')) |colon| {
             if (colon + 2 < text.len and text[colon + 1] == ':' and text[colon + 2] == ':') {
@@ -204,7 +214,11 @@ const Parser = struct {
     }
 
     /// `state "Name" as id`, `state id <<choice>>`, and `state id {` to open a composite.
-    fn declaration_parse(parser: *Parser, text: []const u8) Error!void {
+    fn declaration_parse(
+        parser: *Parser,
+        text: []const u8,
+        statements: *const Statements,
+    ) Error!void {
         var rest = std.mem.trim(u8, text, " \t");
         const opens = rest.len > 0 and rest[rest.len - 1] == '{';
         if (opens) rest = std.mem.trimEnd(u8, rest[0 .. rest.len - 1], " \t");
@@ -221,25 +235,40 @@ const Parser = struct {
         const kind = try stereotype_parse(std.mem.trim(u8, rest[end..], " \t"));
         if (name) |value| parser.states[state].name = value;
         if (kind != .normal) parser.states[state].kind = kind;
-        if (opens) try parser.composite_open(state);
+        if (opens) try parser.composite_open(state, statements);
     }
 
-    fn composite_open(parser: *Parser, state: u32) Error!void {
+    fn composite_open(parser: *Parser, state: u32, statements: *const Statements) Error!void {
         assert(state < parser.state_count);
         if (parser.states[state].kind != .normal) return error.Syntax;
-        if (parser.states[state].composite == none) {
-            if (parser.composite_count == composites_max) return error.Overflow;
-            parser.composites[parser.composite_count] = .{
-                .state = state,
-                .parent = parser.scope(),
-            };
-            parser.states[state].composite = parser.composite_count;
-            parser.composite_count += 1;
-        }
+        const composite = parser.states[state].composite;
+        if (composite != none) return parser.scope_open(composite);
+        parser.states[state].composite = parser.composite_count;
+        try parser.composite_add(state);
+        if (divided(statements.*)) try parser.composite_add(none);
+    }
+
+    /// Adds a composite to the current scope and opens it.
+    fn composite_add(parser: *Parser, state: u32) Error!void {
+        if (parser.composite_count == composites_max) return error.Overflow;
+        parser.composites[parser.composite_count] = .{ .state = state, .parent = parser.scope() };
+        parser.composite_count += 1;
+        try parser.scope_open(parser.composite_count - 1);
+    }
+
+    fn scope_open(parser: *Parser, composite: u32) Error!void {
+        assert(composite < parser.composite_count);
         if (parser.scope_depth == scope_depth_max) return error.Overflow;
-        parser.scopes[parser.scope_depth] = parser.states[state].composite;
+        parser.scopes[parser.scope_depth] = composite;
         parser.scope_depth += 1;
-        assert(parser.scope_depth <= scope_depth_max);
+    }
+
+    /// Leaves the region that the current scope is, if it is one.
+    fn region_close(parser: *Parser) bool {
+        const composite = parser.scope();
+        if (composite == none or parser.composites[composite].state != none) return false;
+        parser.scope_depth -= 1;
+        return true;
     }
 
     /// `note left of id : text`, or a block of lines that ends at `end note`.
@@ -277,6 +306,23 @@ const Parser = struct {
         return &parser.notes[parser.note_count - 1];
     }
 };
+
+/// Whether `--` divides the scope that the next statement is in.
+fn divided(statements: Statements) bool {
+    var rest = statements;
+    var depth: u32 = 0;
+    while (rest.next()) |text| {
+        if (std.mem.eql(u8, text, "}")) {
+            if (depth == 0) return false;
+            depth -= 1;
+        } else if (word_is(text, "state") and text[text.len - 1] == '{') {
+            depth += 1;
+        } else if (depth == 0 and std.mem.eql(u8, text, "--")) {
+            return true;
+        }
+    }
+    return false;
+}
 
 fn note_line_add(note: *Note, text: []const u8) Error!void {
     assert(note.line_count <= note_lines_max);
@@ -374,7 +420,9 @@ fn graph_build(
     node_map: []u32,
 ) Error!void {
     for (parser.composites[0..parser.composite_count], 0..) |composite, index| {
-        labels.titles[index] = try state_label(parser, composite.state, measurer);
+        const region = composite.state == none;
+        labels.titles[index] =
+            if (region) .{} else try state_label(parser, composite.state, measurer);
         _ = try graph.cluster_add(composite.parent, labels.titles[index].size);
     }
     for (parser.states[0..parser.state_count], 0..) |state, index| {
@@ -548,6 +596,12 @@ const sample =
     \\    Waits for
     \\    a command
     \\  end note
+    \\  state Repair {
+    \\    [*] --> Tighten
+    \\    --
+    \\    [*] --> Clean
+    \\    Clean --> [*]
+    \\  }
 ;
 
 test "state: parse states, scopes, and pseudo-states" {
@@ -569,9 +623,16 @@ test "state: parse states, scopes, and pseudo-states" {
         if (state.kind == .start) starts += 1;
         if (state.kind == .end) ends += 1;
     }
-    // One start and one end at the top level, and one of each inside `Moving`.
-    try testing.expectEqual(@as(u32, 2), starts);
-    try testing.expectEqual(@as(u32, 2), ends);
+    // One start and one end at the top level, inside `Moving`, and in the second region of
+    // `Repair`. Its first region has only a start.
+    try testing.expectEqual(@as(u32, 4), starts);
+    try testing.expectEqual(@as(u32, 3), ends);
+    const repair = parser.states[state_index(&parser, "Repair")].composite;
+    const tighten = parser.states[state_index(&parser, "Tighten")].scope;
+    const clean = parser.states[state_index(&parser, "Clean")].scope;
+    try testing.expect(tighten != clean);
+    try testing.expectEqual(repair, parser.composites[tighten].parent);
+    try testing.expectEqual(repair, parser.composites[clean].parent);
     try testing.expectEqual(@as(u32, 2), parser.note_count);
     try testing.expectEqual(@as(u32, 2), parser.notes[1].line_count);
     try testing.expect(parser.notes[1].before);
