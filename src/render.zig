@@ -180,6 +180,8 @@ const Builder = struct {
     paragraph_start: usize = 0,
     marker_pending: bool = false,
     marker_task: markdown.Task = .none,
+    /// The check boxes of open and of done tasks. To make one takes longer than to add its task.
+    task_images: [2]?Id = @splat(null),
     /// The style of the open paragraph or heading.
     text_style: ?Id = null,
     runs_known: [2][2][2]?KnownRun = @splat(@splat(@splat(null))),
@@ -595,39 +597,43 @@ const Builder = struct {
 
     fn task_marker_append(builder: *Builder, marker_attributes: Id) void {
         const checked = builder.marker_task == .checked;
-        const image = cocoa.symbol(if (checked) "checkmark.square.fill" else "square") orelse {
+        const known = &builder.task_images[@intFromBool(checked)];
+        if (known.* == null) known.* = task_image(checked, builder.scaled(size_body));
+        const image = known.* orelse {
             return builder.append(if (checked) "☑" else "☐", marker_attributes);
         };
+        const side = builder.scaled(size_body * 1.05);
+        const bounds = cocoa.Rect.init(0, -side * 0.2, side, side);
+        const attachment = text_system.image_attachment_new(image, bounds);
+        const label = cocoa.string(if (checked) "checked" else "not checked");
+        text_system.image_label_set(attachment, label);
+        builder.attachment_append(attachment, marker_attributes);
+    }
+
+    /// The check box of a task, or null when the system does not have the symbol.
+    fn task_image(checked: bool, size: f64) ?Id {
+        const image = cocoa.symbol(if (checked) "checkmark.square.fill" else "square") orelse {
+            return null;
+        };
+        const configuration_class = objc.class("NSImageSymbolConfiguration");
+        const weight_regular: f64 = 0;
+        const sized = objc.send(Id, configuration_class, "configurationWithPointSize:weight:", .{
+            size,
+            weight_regular,
+        });
         const tint = if (checked)
             cocoa.color("controlAccentColor")
         else
             cocoa.color("tertiaryLabelColor");
-        const configuration_class = objc.class("NSImageSymbolConfiguration");
-        const colored = objc.send(
+        const tinted = objc.send(
             Id,
             configuration_class,
             "configurationWithHierarchicalColor:",
             .{tint},
         );
-        const weight_regular: f64 = 0;
-        const sized = objc.send(Id, configuration_class, "configurationWithPointSize:weight:", .{
-            builder.scaled(size_body),
-            weight_regular,
-        });
-        const configuration =
-            objc.send(Id, colored, "configurationByApplyingConfiguration:", .{sized});
-        const tinted = objc.send(
-            ?Id,
-            image,
-            "imageWithSymbolConfiguration:",
-            .{configuration},
-        ) orelse image;
-        const side = builder.scaled(size_body * 1.05);
-        const bounds = cocoa.Rect.init(0, -side * 0.2, side, side);
-        const attachment = text_system.image_attachment_new(tinted, bounds);
-        const label = cocoa.string(if (checked) "checked" else "not checked");
-        text_system.image_label_set(attachment, label);
-        builder.attachment_append(attachment, marker_attributes);
+        return objc.send(?Id, image, "imageWithSymbolConfiguration:", .{
+            objc.send(Id, tinted, "configurationByApplyingConfiguration:", .{sized}),
+        }) orelse image;
     }
 
     fn attachment_append(builder: *Builder, attachment: Id, run_attributes: Id) void {
