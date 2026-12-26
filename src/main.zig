@@ -221,7 +221,7 @@ fn open_files(_: Id, _: Selector, _: ?Id, file_names: Id) callconv(.c) void {
 }
 
 fn should_terminate(_: Id, _: Selector, _: ?Id) callconv(.c) usize {
-    document.paths_store();
+    document.session_store();
     terminating = true;
     const terminate_now: usize = 1;
     return terminate_now;
@@ -471,7 +471,7 @@ fn window_will_close(_: Id, _: Selector, notification: Id) callconv(.c) void {
     const window = objc.send(?Id, notification, "object", .{});
     const closing = document.find(.window, window) orelse return;
     document.close(closing);
-    if (!terminating) document.paths_store();
+    if (!terminating) document.session_store();
 }
 
 fn view_frame_changed(_: Id, _: Selector, notification: Id) callconv(.c) void {

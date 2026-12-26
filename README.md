@@ -40,7 +40,7 @@ gives the Liquid Glass design only to such binaries. The flake provides that SDK
 - Opens `.md` files from the Open panel, the command line, the Dock, Finder's "Open With", or a
   drop on a window. File > Open Recent lists the documents that you opened last.
 - Shows up to 8 documents, each in its own window. Started without a file, it opens the documents
-  that were open when it quit.
+  that were open when it quit, with the same windows and scroll positions.
 - Reloads a document when its file changes on disk, and keeps the scroll position. When the new
   file cannot be shown, the old content stays and the window subtitle says why.
 - Lists the headings in a sidebar. Select one to go to it. As you scroll, the sidebar selects the

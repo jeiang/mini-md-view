@@ -143,7 +143,7 @@ pub fn current() ?*Document {
 
 /// Opens the file in a new window, or brings its window to the front when it is already open.
 pub fn open(file_path: []const u8, controller: Id) OpenError!void {
-    const document = find_path(file_path) orelse try window_open(file_path, controller);
+    const document = find_path(file_path) orelse try window_open(file_path, "", controller);
     objc.send(void, document.window, "makeKeyAndOrderFront:", .{@as(?Id, null)});
 }
 
@@ -154,8 +154,9 @@ fn find_path(file_path: []const u8) ?*Document {
     return null;
 }
 
-/// Makes a window that shows the file. The caller puts it on the screen.
-fn window_open(file_path: []const u8, controller: Id) OpenError!*Document {
+/// Makes a window that shows the file. An empty `frame` lets the window find its place. The caller
+/// puts it on the screen.
+fn window_open(file_path: []const u8, frame: []const u8, controller: Id) OpenError!*Document {
     assert(file_path.len > 0);
     if (file_path.len > history.path_size_max) return error.PathTooLong;
     const document = for (&documents) |*candidate| {
@@ -172,6 +173,9 @@ fn window_open(file_path: []const u8, controller: Id) OpenError!*Document {
     document.remote_missing = false;
     document.images = objc.retain(objc.new("NSMutableDictionary"));
     window_create(document, controller);
+    if (frame.len > 0) {
+        objc.send(void, document.window, "setFrameFromString:", .{cocoa.string(frame)});
+    }
     document.open = true;
     document.modified = file_read(document, cocoa.string(file_path)) catch |err| {
         objc.send(void, document.window, "close", .{});
@@ -237,7 +241,7 @@ fn path_shown(document: *Document) void {
     show(document);
     watch_start(document);
     recent_note(document);
-    paths_store();
+    session_store();
 }
 
 /// The document whose window has the toolbar.
@@ -260,50 +264,75 @@ fn recent_note(document: *const Document) void {
     objc.send(void, controller, "noteNewRecentDocumentURL:", .{url});
 }
 
-const paths_key = "OpenDocuments";
+const session_key = "OpenDocuments";
 
 /// NSMutableArray of the stored paths that still get a window.
 var reopening: ?Id = null;
 
-/// Saves the paths of the open documents from front to back, which the next launch opens again.
-pub fn paths_store() void {
-    // Until all windows of the last session are there, the stored paths are the right ones.
+/// Saves the open documents from front to back, which the next launch opens again.
+pub fn session_store() void {
+    // Until all windows of the last session are there, the stored ones are the right ones.
     if (reopening != null) return;
-    const paths = objc.new("NSMutableArray");
+    const entries = objc.new("NSMutableArray");
     var buffer: [documents_max]*Document = undefined;
     for (documents_ordered(&buffer)) |document| {
-        objc.send(void, paths, "addObject:", .{cocoa.string(document.path())});
+        objc.send(void, entries, "addObject:", .{session_entry(document)});
     }
-    objc.send(void, defaults(), "setObject:forKey:", .{ paths, cocoa.string(paths_key) });
+    objc.send(void, defaults(), "setObject:forKey:", .{ entries, cocoa.string(session_key) });
+}
+
+/// The place in the text, the frame of the window as AppKit writes it, and the path. Only the path
+/// has slashes, and it starts with one.
+fn session_entry(document: *Document) Id {
+    const place = place_get(document);
+    const frame = objc.send(Id, document.window, "stringWithSavedFrame", .{});
+    var buffer: [history.path_size_max + 512]u8 = undefined;
+    const entry = std.fmt.bufPrint(&buffer, "{?d} {d} {d:.1} {s}{s}", .{
+        place.heading,
+        place.distance,
+        place.offset,
+        cocoa.string_bytes(frame),
+        document.path(),
+    }) catch document.path();
+    return cocoa.string(entry);
 }
 
 /// Opens the documents that were open when the app quit. Files that cannot be opened any more
 /// are skipped without an alert.
 pub fn reopen() void {
-    const key = cocoa.string(paths_key);
+    const key = cocoa.string(session_key);
     const stored = objc.send(?Id, defaults(), "stringArrayForKey:", .{key}) orelse return;
     reopening = objc.send(Id, stored, "mutableCopy", .{});
     work_step();
 }
 
-/// Opens the next stored path that can be opened, behind the other windows.
-fn reopen_next(paths: Id, controller: Id) void {
-    while (objc.send(usize, paths, "count", .{}) > 0) {
-        const first = objc.autorelease(objc.retain(objc.send(Id, paths, "firstObject", .{})));
-        objc.send(void, paths, "removeObjectAtIndex:", .{@as(usize, 0)});
-        const file_path = cocoa.string_bytes(first);
-        if (file_path.len == 0 or find_path(file_path) != null) continue;
+/// Opens the next stored document that can be opened, behind the other windows.
+fn reopen_next(entries: Id, controller: Id) void {
+    while (objc.send(usize, entries, "count", .{}) > 0) {
+        const first = objc.autorelease(objc.retain(objc.send(Id, entries, "firstObject", .{})));
+        objc.send(void, entries, "removeObjectAtIndex:", .{@as(usize, 0)});
+        const entry = cocoa.string_bytes(first);
+        const path_start = std.mem.indexOfScalar(u8, entry, '/') orelse continue;
+        const file_path = entry[path_start..];
+        if (find_path(file_path) != null) continue;
         var buffer: [documents_max]*Document = undefined;
         const opened = documents_ordered(&buffer);
-        const document = window_open(file_path, controller) catch continue;
+        var parts = std.mem.splitScalar(u8, entry[0..path_start], ' ');
+        const place: history.Place = .{
+            .heading = std.fmt.parseInt(u32, parts.first(), 10) catch null,
+            .distance = std.fmt.parseInt(u32, parts.next() orelse "", 10) catch 0,
+            .offset = std.fmt.parseFloat(f64, parts.next() orelse "") catch 0,
+        };
+        const document = window_open(file_path, parts.rest(), controller) catch continue;
+        if (path_start > 0) place_show(document, place);
         if (opened.len == 0) {
             return objc.send(void, document.window, "makeKeyAndOrderFront:", .{@as(?Id, null)});
         }
         return window_show_behind(document.window, opened[opened.len - 1].window);
     }
-    objc.release(paths);
+    objc.release(entries);
     reopening = null;
-    paths_store();
+    session_store();
 }
 
 /// Puts a new window on the screen, behind the window `front`.
@@ -330,8 +359,8 @@ pub fn work_step() void {
     const controller = objc.send(Id, application(), "delegate", .{});
     if (stale_first()) |document| {
         rerender(document);
-    } else if (reopening) |paths| {
-        reopen_next(paths, controller);
+    } else if (reopening) |entries| {
+        reopen_next(entries, controller);
     }
     if (stale_first() == null and reopening == null) return;
     const selector = objc.selector("documentsContinue:");
