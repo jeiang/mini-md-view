@@ -164,6 +164,7 @@ fn controller_class() Id {
         .{ .name = toolbar_item, .types = "@@:@@B", .implementation = &toolbar_item_create },
         .{ .name = frame_changed, .types = "v@:@", .implementation = &view_frame_changed },
         .{ .name = "viewWidthSettled:", .types = "v@:@", .implementation = &view_width_settled },
+        .{ .name = "documentsContinue:", .types = "v@:@", .implementation = &documents_continue },
         .{ .name = "viewBoundsChanged:", .types = "v@:@", .implementation = &view_bounds_changed },
     }, false);
 }
@@ -172,7 +173,7 @@ fn controller_class() Id {
 
 fn did_finish_launching(_: Id, _: Selector, _: ?Id) callconv(.c) void {
     arguments_open();
-    if (!files_requested) document.reopen(controller);
+    if (!files_requested) document.reopen();
     objc.send(void, app(), "activateIgnoringOtherApps:", .{true});
     if (document.open_count() == 0) open_panel_run();
 }
@@ -220,6 +221,7 @@ fn open_files(_: Id, _: Selector, _: ?Id, file_names: Id) callconv(.c) void {
 }
 
 fn should_terminate(_: Id, _: Selector, _: ?Id) callconv(.c) usize {
+    document.paths_store();
     terminating = true;
     const terminate_now: usize = 1;
     return terminate_now;
@@ -495,6 +497,10 @@ fn view_frame_changed(_: Id, _: Selector, notification: Id) callconv(.c) void {
 
 fn view_width_settled(_: Id, _: Selector, view: ?Id) callconv(.c) void {
     if (document.find(.scroll_view, view)) |resized| document.column_update(resized);
+}
+
+fn documents_continue(_: Id, _: Selector, _: ?Id) callconv(.c) void {
+    document.work_step();
 }
 
 fn view_bounds_changed(_: Id, _: Selector, notification: Id) callconv(.c) void {

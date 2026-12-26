@@ -160,10 +160,22 @@ fn measure_together(out: *std.Io.Writer, paths: []const [:0]const u8) !void {
     var open_cost = [_]harness.Cost{open_start.stop()};
     try harness.report(out, "open", &open_cost);
     harness.pump(1);
-    var zoom_cost = [_]harness.Cost{cost_of(shown, zoom_in)};
-    try harness.report(out, "zoom", &zoom_cost);
+    const zoom_start: harness.Cost = .start();
+    document.zoom(.in);
+    harness.flush(shown);
+    var front_cost = [_]harness.Cost{zoom_start.stop()};
+    try harness.report(out, "zoom, front window", &front_cost);
+    while (any_stale()) harness.pump(0.001);
+    var all_cost = [_]harness.Cost{zoom_start.stop()};
+    try harness.report(out, "zoom, all windows", &all_cost);
     harness.pump(1);
     try report_memory(out, "memory");
+}
+
+fn any_stale() bool {
+    return for (&document.documents) |*candidate| {
+        if (candidate.stale) break true;
+    } else false;
 }
 
 fn report_memory(out: *std.Io.Writer, name: []const u8) !void {

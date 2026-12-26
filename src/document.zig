@@ -58,6 +58,8 @@ pub const Document = struct {
     heading_clicked_scroll: f64,
     /// The outline selection changes because of scrolling, not because of the user.
     outline_selecting: bool,
+    /// The last render had another zoom or width of the text column, so another one is due.
+    stale: bool,
     /// The last render left out remote images, which were not fetched or not approved.
     remote_missing: bool,
     /// NSMutableDictionary with the local images that the last render loaded.
@@ -96,11 +98,18 @@ pub var full_width = false;
 const full_width_key = "FullWidth";
 
 pub fn init() void {
-    for (&documents) |*document| document.open = false;
+    for (&documents) |*document| {
+        document.open = false;
+        document.stale = false;
+    }
     const saved = objc.send(f64, defaults(), "doubleForKey:", .{cocoa.string(zoom_key)});
     if (saved >= zoom_min and saved <= zoom_max) zoom_level = saved;
     full_width = objc.send(bool, defaults(), "boolForKey:", .{cocoa.string(full_width_key)});
     remote.init();
+}
+
+fn application() Id {
+    return objc.send(Id, objc.class("NSApplication"), "sharedApplication", .{});
 }
 
 fn defaults() Id {
@@ -134,14 +143,21 @@ pub fn current() ?*Document {
 
 /// Opens the file in a new window, or brings its window to the front when it is already open.
 pub fn open(file_path: []const u8, controller: Id) OpenError!void {
+    const document = find_path(file_path) orelse try window_open(file_path, controller);
+    objc.send(void, document.window, "makeKeyAndOrderFront:", .{@as(?Id, null)});
+}
+
+fn find_path(file_path: []const u8) ?*Document {
+    for (&documents) |*document| {
+        if (document.open and std.mem.eql(u8, document.path(), file_path)) return document;
+    }
+    return null;
+}
+
+/// Makes a window that shows the file. The caller puts it on the screen.
+fn window_open(file_path: []const u8, controller: Id) OpenError!*Document {
     assert(file_path.len > 0);
     if (file_path.len > history.path_size_max) return error.PathTooLong;
-    for (&documents) |*document| {
-        if (document.open and std.mem.eql(u8, document.path(), file_path)) {
-            objc.send(void, document.window, "makeKeyAndOrderFront:", .{@as(?Id, null)});
-            return;
-        }
-    }
     const document = for (&documents) |*candidate| {
         if (!candidate.open) break candidate;
     } else return error.TooManyDocuments;
@@ -164,7 +180,7 @@ pub fn open(file_path: []const u8, controller: Id) OpenError!void {
     };
     path_shown(document);
     outline_follow(document);
-    objc.send(void, document.window, "makeKeyAndOrderFront:", .{@as(?Id, null)});
+    return document;
 }
 
 /// Shows another file in the window and adds it to the history. Then scrolls to the heading that
@@ -246,35 +262,124 @@ fn recent_note(document: *const Document) void {
 
 const paths_key = "OpenDocuments";
 
-/// Saves the paths of the open documents, which the next launch opens again.
+/// NSMutableArray of the stored paths that still get a window.
+var reopening: ?Id = null;
+
+/// Saves the paths of the open documents from front to back, which the next launch opens again.
 pub fn paths_store() void {
+    // Until all windows of the last session are there, the stored paths are the right ones.
+    if (reopening != null) return;
     const paths = objc.new("NSMutableArray");
-    for (&documents) |*document| {
-        if (document.open) objc.send(void, paths, "addObject:", .{cocoa.string(document.path())});
+    var buffer: [documents_max]*Document = undefined;
+    for (documents_ordered(&buffer)) |document| {
+        objc.send(void, paths, "addObject:", .{cocoa.string(document.path())});
     }
     objc.send(void, defaults(), "setObject:forKey:", .{ paths, cocoa.string(paths_key) });
 }
 
 /// Opens the documents that were open when the app quit. Files that cannot be opened any more
 /// are skipped without an alert.
-pub fn reopen(controller: Id) void {
+pub fn reopen() void {
     const key = cocoa.string(paths_key);
     const stored = objc.send(?Id, defaults(), "stringArrayForKey:", .{key}) orelse return;
-    // Each open stores the paths again, which replaces the array in the defaults.
-    const paths = objc.autorelease(objc.retain(stored));
-    const count = objc.send(usize, paths, "count", .{});
-    for (0..@min(count, documents_max)) |index| {
-        const file_path = cocoa.string_bytes(objc.send(Id, paths, "objectAtIndex:", .{index}));
-        if (file_path.len == 0) continue;
-        open(file_path, controller) catch {};
+    reopening = objc.send(Id, stored, "mutableCopy", .{});
+    work_step();
+}
+
+/// Opens the next stored path that can be opened, behind the other windows.
+fn reopen_next(paths: Id, controller: Id) void {
+    while (objc.send(usize, paths, "count", .{}) > 0) {
+        const first = objc.autorelease(objc.retain(objc.send(Id, paths, "firstObject", .{})));
+        objc.send(void, paths, "removeObjectAtIndex:", .{@as(usize, 0)});
+        const file_path = cocoa.string_bytes(first);
+        if (file_path.len == 0 or find_path(file_path) != null) continue;
+        var buffer: [documents_max]*Document = undefined;
+        const opened = documents_ordered(&buffer);
+        const document = window_open(file_path, controller) catch continue;
+        if (opened.len == 0) {
+            return objc.send(void, document.window, "makeKeyAndOrderFront:", .{@as(?Id, null)});
+        }
+        return window_show_behind(document.window, opened[opened.len - 1].window);
     }
+    objc.release(paths);
+    reopening = null;
     paths_store();
+}
+
+/// Puts a new window on the screen, behind the window `front`.
+fn window_show_behind(window: Id, front: Id) void {
+    const ordered_above: isize = 1;
+    const ordered_below: isize = -1;
+    // When the user prefers tabs, AppKit makes one only of a window that opens in front.
+    const preference_always: isize = 1;
+    const preference = objc.send(isize, objc.class("NSWindow"), "userTabbingPreference", .{});
+    if (preference == preference_always) {
+        objc.send(void, front, "addTabbedWindow:ordered:", .{ window, ordered_above });
+    } else {
+        const number = objc.send(isize, front, "windowNumber", .{});
+        objc.send(void, window, "orderWindow:relativeTo:", .{ ordered_below, number });
+    }
+}
+
+/// Does one piece of the work that concerns several windows: renders a stale document again, or
+/// opens one of the last session. The window in front comes first. Before the next piece, the
+/// event loop draws the window and handles what the user does.
+pub fn work_step() void {
+    const pool = objc.Pool.push();
+    defer pool.pop();
+    const controller = objc.send(Id, application(), "delegate", .{});
+    if (stale_first()) |document| {
+        rerender(document);
+    } else if (reopening) |paths| {
+        reopen_next(paths, controller);
+    }
+    if (stale_first() == null and reopening == null) return;
+    const selector = objc.selector("documentsContinue:");
+    const none: ?Id = null;
+    objc.send(
+        void,
+        objc.class("NSObject"),
+        "cancelPreviousPerformRequestsWithTarget:selector:object:",
+        .{ controller, selector, none },
+    );
+    objc.send(void, controller, "performSelector:withObject:afterDelay:", .{
+        selector,
+        none,
+        @as(f64, 0),
+    });
+}
+
+fn stale_first() ?*Document {
+    var buffer: [documents_max]*Document = undefined;
+    for (documents_ordered(&buffer)) |document| {
+        if (document.stale) return document;
+    }
+    return null;
+}
+
+/// The open documents from front to back. Those whose windows are not on the screen come last.
+fn documents_ordered(buffer: *[documents_max]*Document) []*Document {
+    const windows = objc.send(Id, application(), "orderedWindows", .{});
+    var count: usize = 0;
+    for (0..objc.send(usize, windows, "count", .{})) |index| {
+        const window = objc.send(Id, windows, "objectAtIndex:", .{index});
+        buffer[count] = find(.window, window) orelse continue;
+        count += 1;
+    }
+    for (&documents) |*document| {
+        if (!document.open) continue;
+        if (std.mem.indexOfScalar(*Document, buffer[0..count], document) != null) continue;
+        buffer[count] = document;
+        count += 1;
+    }
+    return buffer[0..count];
 }
 
 /// Releases the document's objects. The controller calls this when the window closes.
 pub fn close(document: *Document) void {
     assert(document.open);
     document.open = false;
+    document.stale = false;
     watch_stop(document);
     const center = objc.send(Id, objc.class("NSNotificationCenter"), "defaultCenter", .{});
     const controller = objc.send(?Id, document.window, "delegate", .{});
@@ -414,9 +519,8 @@ pub fn zoom(change: ZoomChange) void {
     if (zoom_new == zoom_level) return;
     zoom_level = zoom_new;
     objc.send(void, defaults(), "setDouble:forKey:", .{ zoom_level, cocoa.string(zoom_key) });
-    for (&documents) |*document| {
-        if (document.open) rerender(document);
-    }
+    for (&documents) |*document| document.stale = document.open;
+    work_step();
 }
 
 /// Switches every window between lines of readable length and the full width of its pane, and
@@ -425,8 +529,10 @@ pub fn full_width_toggle() void {
     full_width = !full_width;
     objc.send(void, defaults(), "setBool:forKey:", .{ full_width, cocoa.string(full_width_key) });
     for (&documents) |*document| {
-        if (document.open) column_update(document);
+        if (!document.open or document.column_width == column_width(document)) continue;
+        document.stale = true;
     }
+    work_step();
 }
 
 /// Renders the document again when its text column has another width than the one that tables
@@ -508,6 +614,7 @@ fn show(document: *Document) void {
     objc.send(void, document.outline_view, "reloadData", .{});
     title_update(document);
     document.heading_clicked = null;
+    document.stale = false;
 }
 
 /// What the diagrams on the pages point to, because the window still shows its own content.
