@@ -860,6 +860,7 @@ const Layout = struct {
         const best = try alloc(allocator, u32, layout.count);
         const tree = try alloc(allocator, u32, layout.count + 1);
         @memcpy(best, layout.ranks.items[0..layout.count]);
+        layout.positions_update();
         var crossings_best = layout.crossings_count(tree);
         var sweep_index: u32 = 0;
         while (sweep_index < sweeps_max and crossings_best > 0) : (sweep_index += 1) {
@@ -1260,11 +1261,32 @@ const Layout = struct {
             layout.borders_tighten();
             solver.project(layout, x);
         }
+        layout.unlinked_compact(x);
         layout.components_pack();
         var minimum: f32 = std.math.inf(f32);
         for (x) |value| minimum = @min(minimum, value);
         for (x) |*value| value.* -= minimum;
         assert(minimum != std.math.inf(f32));
+    }
+
+    /// Nothing pulls on a node without edges, so it stays where its neighbors once pushed it. Moves
+    /// these nodes, and the right borders of the clusters, to the left as far as the constraints
+    /// allow.
+    fn unlinked_compact(layout: *const Layout, x: []f32) void {
+        const variables = layout.count + 2 * layout.cluster_count;
+        for (layout.constraint_order[0..variables]) |variable| {
+            const movable = if (variable < layout.count)
+                layout.up.slice(variable).len + layout.down.slice(variable).len == 0
+            else
+                (variable - layout.count) % 2 == 1;
+            if (!movable) continue;
+            var least: f32 = -std.math.inf(f32);
+            for (layout.constraint_pred.slice(variable)) |index| {
+                const constraint = layout.constraints[index];
+                least = @max(least, x[constraint.from] + constraint.distance);
+            }
+            if (least != -std.math.inf(f32)) x[variable] = @min(x[variable], least);
+        }
     }
 
     /// Components never pull on each other, so they are packed side by side at the end, in
@@ -2331,11 +2353,11 @@ fn route_clip_to_cluster(graph: *Graph, edge: u32, cluster: u32, at_end: bool) v
     const points = graph.points[range.start..][0..range.count];
     assert(points.len >= 2);
     var inside: u32 = 0;
-    while (inside + 1 < points.len) : (inside += 1) {
+    while (inside < points.len) : (inside += 1) {
         const index = if (at_end) points.len - 1 - inside else inside;
         if (!rect_contains(rect, points[index])) break;
     }
-    if (inside == 0 or inside + 1 >= points.len) return;
+    if (inside == 0 or inside == points.len) return;
     const from_index = if (at_end) points.len - inside else inside - 1;
     const to_index = if (at_end) points.len - 1 - inside else inside;
     var low = points[to_index];
