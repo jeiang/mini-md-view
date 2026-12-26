@@ -29,6 +29,8 @@ const code_span_size_max = 1 << 16;
 const entity_size_max = 32;
 const html_tag_size_max = 2048;
 const footnote_label_size_max = 128;
+/// Parentheses that a link destination can nest.
+const destination_depth_max = 32;
 
 /// HTML tags that are dropped, while their content stays.
 const html_wrappers = [_][]const u8{ "p", "div", "span", "center", "picture" };
@@ -122,6 +124,30 @@ const entities = [_]struct { name: []const u8, value: []const u8 }{
 
 const Target = struct { destination: []const u8, end: u32 };
 
+/// Finds the next place of a string, or of any of some bytes, and remembers it. A text of many
+/// openers without a closer would otherwise be searched to its end for every one of them.
+const Search = struct {
+    needle: []const u8,
+    any: bool = false,
+    /// The answer for every start from `start` to `place`.
+    start: u32 = 1,
+    place: u32 = 0,
+
+    /// The first place at or after `start`, or the end of the text.
+    fn from(search: *Search, text: []const u8, start: u32) u32 {
+        assert(start <= text.len);
+        if (start < search.start or start > search.place) {
+            const found = if (search.any)
+                std.mem.indexOfAnyPos(u8, text, start, search.needle)
+            else
+                std.mem.indexOfPos(u8, text, start, search.needle);
+            search.start = start;
+            search.place = @intCast(found orelse text.len);
+        }
+        return search.place;
+    }
+};
+
 const Scanner = struct {
     text: []u8,
     tokens: *[tokens_max]Token,
@@ -134,6 +160,15 @@ const Scanner = struct {
     /// Bracket openers that have not been matched or cancelled.
     opener_count: u32 = 0,
     overflow: bool = false,
+    comment_end: Search = .{ .needle = "-->" },
+    address_end: Search = .{ .needle = "> \t\n", .any = true },
+    address_scheme: Search = .{ .needle = "://" },
+    at_sign: Search = .{ .needle = "@" },
+    angle: Search = .{ .needle = "<" },
+    destination_end: Search = .{ .needle = ">\n", .any = true },
+    quote_double: Search = .{ .needle = "\"" },
+    quote_single: Search = .{ .needle = "'" },
+    parenthesis: Search = .{ .needle = ")" },
 
     fn token_add(scanner: *Scanner, token: Token) void {
         assert(token.start <= token.end);
@@ -386,17 +421,20 @@ const Scanner = struct {
         var cursor = whitespace_skip(text, start);
         var destination: []const u8 = "";
         if (scanner.byte_at(cursor) == '<') {
-            const close = std.mem.indexOfAnyPos(u8, text, cursor + 1, ">\n") orelse return null;
-            if (text[close] != '>') return null;
+            const close = scanner.destination_end.from(text, cursor + 1);
+            if (scanner.byte_at(close) != '>') return null;
             destination = text[cursor + 1 .. close];
-            cursor = @intCast(close + 1);
+            cursor = close + 1;
         } else {
             const destination_start = cursor;
             var depth: u32 = 0;
             while (cursor < text.len) : (cursor += 1) {
                 const byte = text[cursor];
                 if (std.ascii.isWhitespace(byte)) break;
-                if (byte == '(') depth += 1;
+                if (byte == '(') {
+                    if (depth == destination_depth_max) return null;
+                    depth += 1;
+                }
                 if (byte == ')') {
                     if (depth == 0) break;
                     depth -= 1;
@@ -405,13 +443,15 @@ const Scanner = struct {
             destination = text[destination_start..cursor];
         }
         cursor = whitespace_skip(text, cursor);
-        const quote = scanner.byte_at(cursor);
-        if (quote == '"' or quote == '\'' or quote == '(') {
-            const quote_close: u8 = if (quote == '(') ')' else quote;
-            const close = std.mem.indexOfScalarPos(u8, text, cursor + 1, quote_close) orelse {
-                return null;
-            };
-            cursor = whitespace_skip(text, @intCast(close + 1));
+        const title_end: ?u32 = switch (scanner.byte_at(cursor)) {
+            '"' => scanner.quote_double.from(text, cursor + 1),
+            '\'' => scanner.quote_single.from(text, cursor + 1),
+            '(' => scanner.parenthesis.from(text, cursor + 1),
+            else => null,
+        };
+        if (title_end) |close| {
+            if (close == text.len) return null;
+            cursor = whitespace_skip(text, close + 1);
         }
         if (scanner.byte_at(cursor) != ')') return null;
         return .{ .destination = destination, .end = cursor + 1 };
@@ -427,31 +467,33 @@ const Scanner = struct {
     }
 
     fn scan_angle(scanner: *Scanner) void {
-        const rest_bytes = scanner.rest();
-        if (std.mem.startsWith(u8, rest_bytes, "<!--")) {
-            if (std.mem.indexOf(u8, rest_bytes, "-->")) |close| {
-                scanner.run_flush(scanner.position);
-                return scanner.advance_to(scanner.position + @as(u32, @intCast(close + 3)));
+        const start = scanner.position;
+        if (std.mem.startsWith(u8, scanner.rest(), "<!--")) {
+            const close = scanner.comment_end.from(scanner.text, start);
+            if (close < scanner.text.len) {
+                scanner.run_flush(start);
+                return scanner.advance_to(close + 3);
             }
         }
-        if (tag_parse(rest_bytes)) |tag| {
+        if (tag_parse(scanner.rest())) |tag| {
             if (scanner.scan_tag(&tag)) return;
         }
-        const close = std.mem.indexOfAny(u8, rest_bytes, "> \t\n") orelse rest_bytes.len;
-        const closed = close < rest_bytes.len and rest_bytes[close] == '>';
-        const content = rest_bytes[1..@max(close, 1)];
-        const address = std.mem.indexOf(u8, content, "://") != null or
-            std.mem.startsWith(u8, content, "mailto:") or
-            (std.mem.indexOfScalar(u8, content, '@') != null and
-                std.mem.indexOfScalar(u8, content, '<') == null);
-        if (!closed or !address) {
-            scanner.position += 1;
-            return;
+        if (scanner.address_match(start + 1)) |end| {
+            scanner.link_add(start, start + 1, end);
+            return scanner.advance_to(end + 1);
         }
-        const start = scanner.position + 1;
-        const end = scanner.position + @as(u32, @intCast(close));
-        scanner.link_add(scanner.position, start, end);
-        scanner.advance_to(end + 1);
+        scanner.position += 1;
+    }
+
+    /// Returns the place of the `>` after an address in angle brackets, which starts at `start`.
+    fn address_match(scanner: *Scanner, start: u32) ?u32 {
+        const text = scanner.text;
+        const end = scanner.address_end.from(text, start);
+        if (scanner.byte_at(end) != '>') return null;
+        if (scanner.address_scheme.from(text, start) + "://".len <= end) return end;
+        if (std.mem.startsWith(u8, text[start..end], "mailto:")) return end;
+        const mail = scanner.at_sign.from(text, start) < end;
+        return if (mail and scanner.angle.from(text, start) >= end) end else null;
     }
 
     /// Handles a tag of the HTML subset. Returns false for any other tag, which stays text.
@@ -622,10 +664,10 @@ const Scanner = struct {
             std.mem.indexOfAnyPos(u8, scanner.text, scanner.position, " \t\n<") orelse
                 scanner.text.len,
         );
+        const opener = std.mem.indexOfScalarPos(u8, scanner.text[0..end], start, '(') orelse end;
         while (end > scanner.position + 3) {
             const last = scanner.text[end - 1];
-            const unbalanced = last == ')' and
-                std.mem.indexOfScalar(u8, scanner.text[start..end], '(') == null;
+            const unbalanced = last == ')' and opener >= end;
             if (std.mem.indexOfScalar(u8, ".,;:!?*_~'\"", last) == null and !unbalanced) break;
             end -= 1;
         }

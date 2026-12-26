@@ -354,3 +354,19 @@ test "markdown: pathological input stays bounded" {
         try std.testing.expect(balanced(result.events));
     }
 }
+
+test "markdown: many openers without a closer take linear time" {
+    const io = std.testing.io;
+    const buffer = try std.testing.allocator.alloc(u8, 64 * 1024);
+    defer std.testing.allocator.free(buffer);
+    for ([_][]const u8{ "<", "<a:/", "<a@", "[a](", "[a](<", "[a](<!--" }) |pattern| {
+        for (buffer, 0..) |*byte, index| byte.* = pattern[index % pattern.len];
+        buffer[buffer.len - 1] = '>';
+        const start = std.Io.Clock.cpu_thread.now(io);
+        const result = markdown.parse(&storage, buffer);
+        const duration = start.untilNow(io, .cpu_thread);
+        try std.testing.expect(balanced(result.events));
+        // Linear time is under 20 ms in a debug build, and quadratic time is over 2 s.
+        try std.testing.expect(duration.toMilliseconds() < 1000);
+    }
+}
