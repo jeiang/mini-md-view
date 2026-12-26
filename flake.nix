@@ -48,11 +48,6 @@
           '';
           # AppKit enables Liquid Glass only for binaries linked against the macOS 26 SDK or newer.
           buildInputs = [ pkgs.apple-sdk_27 ];
-          # nix-darwin links applications from $out/Applications.
-          postInstall = ''
-            mkdir -p $out/Applications
-            mv $out/mdv.app $out/Applications/
-          '';
           meta = {
             license = nixpkgs.lib.licenses.mit;
             mainProgram = "mdv";

@@ -13,11 +13,11 @@ drawn with CoreGraphics.
 The Nix shell provides Zig and the macOS SDK.
 
 ```sh
-nix develop -c zig build                    # zig-out/mdv.app
+nix develop -c zig build                    # zig-out/Applications/mdv.app and zig-out/bin/mdv
 nix develop -c zig build run -- README.md   # build, then open a file
 nix develop -c zig build test               # parser, diagram layout and highlighting
 nix develop -c zig build icon               # redraw the icon from tools/icon.zig
-open zig-out/mdv.app --args "$PWD/README.md"
+open zig-out/Applications/mdv.app --args "$PWD/README.md"
 ```
 
 Three steps measure a part of the app on Markdown files that you name:
@@ -39,6 +39,8 @@ gives the Liquid Glass design only to such binaries. The flake provides that SDK
 
 - Opens `.md` files from the Open panel, the command line, the Dock, Finder's "Open With", or a
   drop on a window. File > Open Recent lists the documents that you opened last.
+- The command `mdv FILE` opens a file in the app that runs, or else in the installed one, and
+  returns at once. `mdv -` shows what it reads from standard input.
 - Shows up to 8 documents, each in its own window. Started without a file, it opens the documents
   that were open when it quit, with the same windows and scroll positions.
 - Reloads a document when its file changes on disk, and keeps the scroll position and the
@@ -109,6 +111,7 @@ blocks are shown plain. The licenses of tree-sitter and the grammars are in the 
 | `src/document.zig` | The document pool, windows, loading, reloading and printing |
 | `src/history.zig` | The files and scroll positions that a window showed |
 | `src/main.zig` | Application delegate, menus, toolbar |
+| `src/command.zig` | The `mdv` command, which passes files to the app |
 | `src/objc.zig`, `src/cocoa.zig` | Objective-C runtime bindings |
 | `tools/speed_text.zig`, `tools/speed_window.zig`, `tools/pictures.zig` | The measuring steps |
 | `tools/harness.zig`, `src/app.zig` | What those steps share, and what they use of the app |

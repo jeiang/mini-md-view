@@ -10,6 +10,10 @@ const frameworks = [_][]const u8{
     "UniformTypeIdentifiers",
 };
 
+/// The application bundle in the install directory. nix-darwin links applications from there, and
+/// the command `mdv` finds the bundle from `bin`.
+const bundle = "Applications/mdv.app";
+
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
@@ -23,12 +27,11 @@ pub fn build(b: *std.Build) void {
     });
     // The app links only to libraries of macOS, which it finds by their absolute paths.
     exe.each_lib_rpath = false;
-    b.installArtifact(exe);
+    command_install(b, target, optimize);
     measure_steps(b, target, queries);
 
-    // The application bundle: `zig-out/mdv.app`.
     const bundle_exe = b.addInstallArtifact(exe, .{
-        .dest_dir = .{ .override = .{ .custom = "mdv.app/Contents/MacOS" } },
+        .dest_dir = .{ .override = .{ .custom = bundle ++ "/Contents/MacOS" } },
     });
     // build.zig.zon holds the one version number, and the target the macOS that the app needs.
     const macos = target.result.os.version_range.semver.min;
@@ -43,11 +46,11 @@ pub fn build(b: *std.Build) void {
     }
     const bundle_plist = b.addInstallFile(
         b.addWriteFiles().add("Info.plist", plist),
-        "mdv.app/Contents/Info.plist",
+        bundle ++ "/Contents/Info.plist",
     );
     const bundle_icon = b.addInstallFile(
         b.path("assets/AppIcon.icns"),
-        "mdv.app/Contents/Resources/AppIcon.icns",
+        bundle ++ "/Contents/Resources/AppIcon.icns",
     );
     b.getInstallStep().dependOn(&bundle_exe.step);
     b.getInstallStep().dependOn(&bundle_plist.step);
@@ -71,7 +74,7 @@ pub fn build(b: *std.Build) void {
     const run_step = b.step("run", "Run the app");
     const run_cmd = b.addRunFile(.{ .relative = .{
         .base = .install_prefix,
-        .sub_path = "mdv.app/Contents/MacOS/mdv",
+        .sub_path = bundle ++ "/Contents/MacOS/mdv",
     } });
     run_step.dependOn(&run_cmd.step);
     run_cmd.step.dependOn(b.getInstallStep());
@@ -100,10 +103,15 @@ fn app_module(
         .target = target,
         .optimize = optimize,
     });
-    module.linkSystemLibrary("objc", .{});
-    for (frameworks) |framework| module.linkFramework(framework, .{});
+    system_link(b, module, &frameworks);
     module.linkLibrary(tree_sitter);
     module.addImport("highlight_queries", queries);
+    return module;
+}
+
+fn system_link(b: *std.Build, module: *std.Build.Module, names: []const []const u8) void {
+    module.linkSystemLibrary("objc", .{});
+    for (names) |framework| module.linkFramework(framework, .{});
     // Zig does not search the macOS SDK on its own when it runs inside a Nix shell.
     if (b.graph.environ_map.get("SDKROOT")) |sdk| {
         module.addLibraryPath(.{ .cwd_relative = b.pathJoin(&.{ sdk, "usr/lib" }) });
@@ -111,7 +119,26 @@ fn app_module(
             .cwd_relative = b.pathJoin(&.{ sdk, "System/Library/Frameworks" }),
         });
     }
-    return module;
+}
+
+/// The command `mdv`, a small program that hands files to the app.
+fn command_install(
+    b: *std.Build,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+) void {
+    const module = b.createModule(.{
+        .root_source_file = b.path("src/command.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    system_link(b, module, &.{"AppKit"});
+    const options = b.addOptions();
+    options.addOption([]const u8, "version", @import("build.zig.zon").version);
+    module.addOptions("options", options);
+    const exe = b.addExecutable(.{ .name = "mdv", .root_module = module });
+    exe.each_lib_rpath = false;
+    b.installArtifact(exe);
 }
 
 /// Steps that run a part of the app on Markdown files. They use an optimized build whatever the
@@ -237,7 +264,7 @@ fn licenses_install(b: *std.Build) void {
 }
 
 fn license_install(b: *std.Build, package: []const u8) void {
-    const destination = b.fmt("mdv.app/Contents/Resources/licenses/{s}/LICENSE", .{package});
+    const destination = b.fmt(bundle ++ "/Contents/Resources/licenses/{s}/LICENSE", .{package});
     const install = b.addInstallFile(package_path(b, package, "LICENSE"), destination);
     b.getInstallStep().dependOn(&install.step);
 }
