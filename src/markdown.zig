@@ -77,6 +77,15 @@ pub const Event = union(enum) {
     strong_end,
     strike_start,
     strike_end,
+    /// The events between them are shown in the look of code.
+    code_start,
+    code_end,
+    subscript_start,
+    subscript_end,
+    superscript_start,
+    superscript_end,
+    /// A place that links can lead to, also between blocks. Payload is its name.
+    anchor: []const u8,
     /// Payload is the link destination.
     link_start: []const u8,
     link_end,
@@ -590,15 +599,42 @@ const Parser = struct {
                 .{ .item_start = if (text[1] == ' ') .unchecked else .checked };
             text = text[4..];
         }
+        while (html_block_find(text)) |block| {
+            if (parser.events_free() < 2 * events_reserve) {
+                parser.truncated = true;
+                return;
+            }
+            parser.paragraph_add(text[0..block.start]);
+            parser.html_block_add(&block);
+            text = text[block.end..];
+        }
+        parser.paragraph_add(text);
+    }
+
+    fn paragraph_add(parser: *Parser, text_raw: []u8) void {
+        const text = trim(text_raw);
+        if (text.len == 0) return;
         parser.event_add(.paragraph_start);
         const event_count_text = parser.event_count;
         parser.inlines_add(text);
-        // A paragraph that has only hidden HTML in it is not shown.
-        if (parser.event_count == event_count_text) {
-            parser.event_count -= 1;
-            return;
+        // A paragraph that has only hidden HTML in it is not shown. Links can still lead to it.
+        const inlines = parser.storage.events[event_count_text..parser.event_count];
+        for (inlines) |event| {
+            if (event != .anchor) return parser.event_add(.paragraph_end);
         }
-        parser.event_add(.paragraph_end);
+        parser.event_count -= 1;
+        std.mem.copyForwards(Event, parser.storage.events[event_count_text - 1 ..], inlines);
+    }
+
+    fn html_block_add(parser: *Parser, block: *const HtmlBlock) void {
+        const level = block.heading_level;
+        const summary = level == 0;
+        parser.event_add(if (summary) .paragraph_start else .{ .heading_start = level });
+        if (block.anchor) |name| parser.event_add(.{ .anchor = name });
+        if (summary) parser.event_add(.strong_start);
+        parser.inlines_add(block.content);
+        if (summary) parser.event_add(.strong_end);
+        parser.event_add(if (summary) .paragraph_end else .heading_end);
     }
 
     /// Turns a one-line paragraph into a table header when `line` is a matching delimiter row.
@@ -786,6 +822,73 @@ pub fn parse(storage: *Storage, source: []const u8) Result {
         .truncated = parser.truncated,
         .word_count = parser.word_count,
     };
+}
+
+/// A heading in HTML, or the summary of a `<details>` element.
+const HtmlBlock = struct {
+    /// The tags and what is between them, in the paragraph.
+    start: usize,
+    end: usize,
+    content: []u8,
+    /// Zero for a summary.
+    heading_level: u8,
+    anchor: ?[]const u8,
+};
+
+/// Finds the first HTML heading or summary in the text of a paragraph. On its first line, only
+/// tags and white space can stand before it.
+fn html_block_find(text: []u8) ?HtmlBlock {
+    var open: ?HtmlBlock = null;
+    var position: usize = 0;
+    var line_empty = true;
+    var comments = true;
+    while (std.mem.indexOfScalarPos(u8, text, position, '<')) |start| {
+        const between = text[position..start];
+        const line_break = std.mem.lastIndexOfScalar(u8, between, '\n');
+        const line_start = if (line_break) |index| index + 1 else 0;
+        line_empty = (line_empty or line_start > 0) and is_blank(between[line_start..]);
+        if (comments and std.mem.startsWith(u8, text[start..], "<!--")) {
+            if (std.mem.indexOfPos(u8, text, start, "-->")) |close| {
+                position = close + "-->".len;
+                continue;
+            }
+            comments = false;
+        }
+        const tag = inline_parser.tag_parse(text[start..]) orelse {
+            line_empty = false;
+            position = start + 1;
+            continue;
+        };
+        position = start + tag.size;
+        const level = html_block_level(tag.name) orelse continue;
+        if (open) |*block| {
+            if (!tag.closing or level != block.heading_level) continue;
+            block.content = trim(text[block.end..start]);
+            block.end = position;
+            return block.*;
+        }
+        if (tag.closing or !line_empty) continue;
+        open = .{
+            .start = start,
+            .end = position,
+            .content = undefined,
+            .heading_level = level,
+            .anchor = tag.anchor,
+        };
+    }
+    return null;
+}
+
+/// The level of a heading tag, zero for `summary`, or null for any other tag.
+fn html_block_level(name: []const u8) ?u8 {
+    if (std.ascii.eqlIgnoreCase(name, "summary")) return 0;
+    if (name.len != 2 or std.ascii.toLower(name[0]) != 'h') return null;
+    return if (name[1] >= '1' and name[1] <= '6') name[1] - '0' else null;
+}
+
+fn trim(text: []u8) []u8 {
+    const end = std.mem.trimEnd(u8, text, " \t\n").len;
+    return text[end - std.mem.trimStart(u8, text[0..end], " \t\n").len .. end];
 }
 
 fn is_blank(line: []const u8) bool {

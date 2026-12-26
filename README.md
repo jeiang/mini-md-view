@@ -67,10 +67,15 @@ gives the Liquid Glass design only to such binaries. The flake provides that SDK
   non-ASCII characters or spaces, because such an address can hide its real host.
 
 Markdown: CommonMark blocks and inlines, plus GFM tables, task lists, strikethrough, autolinks,
-alerts and footnotes, and YAML front matter. Of raw HTML, comments are hidden, `<br>`,
-`<img>` (with `width` and `height`) and `<a href>` work, and the tags `p`, `div`, `span`,
-`center` and `picture` are dropped but keep their content. Other HTML is shown as text.
-Images load from local files, and from `https` addresses that you approve.
+alerts and footnotes, and YAML front matter. Images load from local files, and from `https`
+addresses that you approve.
+
+Raw HTML: comments are hidden, and `<br>`, `<img>` (with `width` and `height`) and `<a href>`
+work. `<b>`, `<strong>`, `<i>`, `<em>`, `<s>`, `<del>`, `<code>`, `<kbd>`, `<sub>` and `<sup>`
+style their text. `<h1>` to `<h6>` at the start of a line are headings, and `<details>` is always
+open, with its `<summary>` in bold. The tags `p`, `div`, `span`, `center` and `picture` are
+dropped but keep their content. Links lead to `<a name>`, and to the `id` of an `<a>`, a heading or
+a dropped tag. Other HTML is shown as text.
 
 Mermaid: `flowchart`/`graph`, `sequenceDiagram`, `stateDiagram`, `classDiagram`, `erDiagram`,
 `pie` and `gantt`. A diagram that cannot be laid out is shown as its source, with the reason.

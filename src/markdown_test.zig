@@ -67,6 +67,13 @@ fn print(events: []const markdown.Event) []const u8 {
         .strong_end => output.add("</b>", .{}),
         .strike_start => output.add("<s>", .{}),
         .strike_end => output.add("</s>", .{}),
+        .code_start => output.add("<kbd>", .{}),
+        .code_end => output.add("</kbd>", .{}),
+        .subscript_start => output.add("<sub>", .{}),
+        .subscript_end => output.add("</sub>", .{}),
+        .superscript_start => output.add("<sup>", .{}),
+        .superscript_end => output.add("</sup>", .{}),
+        .anchor => |name| output.add("<#{s}>", .{name}),
         .link_start => |destination| output.add("<a {s}>", .{destination}),
         .link_end => output.add("</a>", .{}),
         .image_start => |image| if (image.width > 0 or image.height > 0)
@@ -231,7 +238,7 @@ test "markdown: HTML tags" {
     try expect("<A HREF='#t'>t</A>", "<p><a #t>t</a></p>");
     try expect("<a href=\"x\">open", "<p><a href=\"x\">open</p>");
     try expect("close</a>", "<p>close</a></p>");
-    try expect("<a name=\"x\">t</a>", "<p><a name=\"x\">t</a></p>");
+    try expect("<a>t</a>", "<p><a>t</a></p>");
     try expect("<a href=x>a\n\nb</a>", "<p><a href=x>a</p><p>b</a></p>");
     try expect("*a <a href=x>b* c</a>", "<p>*a <a x>b* c</a></p>");
     try expect("[a <a href=x>b](u) c</a>", "<p><a u>a <a href=x>b</a> c</a></p>");
@@ -245,7 +252,10 @@ test "markdown: HTML tags" {
     try expect("a <span class=x>*b*</span> <center>c</center>", "<p>a <em>b</em> c</p>");
     try expect("a\n<div>\nb", "<p>a<soft>b</p>");
     try expect("<picture><img src=p.png></picture>", "<p><img p.png></img></p>");
-    try expect("<details><summary>s</summary>", "<p><details><summary>s</summary></p>");
+    try expect(
+        "<picture>\n<source srcset=\"a\">\n<img src=b>\n</picture>",
+        "<p><img b></img></p>",
+    );
     try expect("<span", "<p><span</p>");
     try expect("<span x=\"1\"y>a", "<p><span x=\"1\"y>a</p>");
     try expect(
@@ -253,6 +263,48 @@ test "markdown: HTML tags" {
         "<p><code><br><img src=a> <a href=b>c</a></code></p>",
     );
     try expect("```\n<img src=a>\n<p>\n```", "<pre ><img src=a>|<p>|</pre>");
+}
+
+test "markdown: HTML tags that style text" {
+    try expect(
+        "<strong>a</strong> <em>b</em> <del>c</del> <code>*d* &lt;</code> <kbd>e</kbd>",
+        "<p><b>a</b> <em>b</em> <s>c</s> <kbd><em>d</em> <</kbd> <kbd>e</kbd></p>",
+    );
+    try expect("H<SUB>2</SUB>O m<sup>2</sup>", "<p>H<sub>2</sub>O m<sup>2</sup></p>");
+    try expect("<strong>a <em>b</strong> c</em>", "<p><b>a <em>b</b> c</em></p>");
+    try expect("*a <strong>b* c</strong>*", "<p><em>a <b>b* c</b></em></p>");
+    try expect("<strong>a", "<p><strong>a</p>");
+    try expect("<strong>a\n\nb</strong>", "<p><strong>a</p><p>b</strong></p>");
+    try expect("<strong>[a</strong>](u)", "<p><b>[a</b>](u)</p>");
+    try expect("[<strong>a](u)</strong>", "<p><a u><strong>a</a></strong></p>");
+}
+
+test "markdown: HTML anchors" {
+    try expect("a <a name=\"x\">*t*</a> b", "<p>a <#x><em>t</em> b</p>");
+    try expect("<a id=\"x\"></a>\n# T", "<#x><h1>T</h>");
+    try expect("# <a name=\"x\"/>T", "<h1><#x>T</h>");
+    try expect("<a href=\"u\" id=\"x\">t</a></a>", "<p><#x><a u>t</a></a></p>");
+    try expect("<div id=x>\n<a id=y></a>\n<p>t</p>\n</div>", "<p><#x><#y>t</p>");
+}
+
+test "markdown: HTML headings and summaries" {
+    try expect(
+        "<h1 align=\"center\">A <code>b</code></h1>\n<p>c</p>",
+        "<h1>A <kbd>b</kbd></h><p>c</p>",
+    );
+    try expect("a\n<div><H2 id=x>\n  *b*\n</H2></div>", "<p>a</p><h2><#x><em>b</em></h>");
+    try expect("a <h1>b</h1>", "<p>a b</p>");
+    try expect("<h1>a\n\nb</h1>", "<p>a</p><p>b</p>");
+    try expect("`<h1>a</h1>`", "<p><code><h1>a</h1></code></p>");
+    try expect("a\n<!--\n<h1>b</h1>\n-->", "<p>a<soft></p>");
+    try expect(
+        "<details>\n<summary>s</summary>\n\nc\n\n</details>",
+        "<p><b>s</b></p><p>c</p>",
+    );
+    try expect(
+        "- <details><summary>s</summary>\n  c</details>\n- d",
+        "<ul1><li><p><b>s</b></p><p>c</p></li><li><p>d</p></li></list>",
+    );
 }
 
 test "markdown: alerts" {
@@ -305,7 +357,8 @@ test "markdown: every prefix and every single-byte mutation parses" {
 test "markdown: extensions survive every prefix and every single-byte mutation" {
     const sample = "---\na: b\n---\n> [!NOTE]\n> n[^x]\n\n<!--\nc\n-->\n" ++
         "<p align=\"center\"><img src='i.png' width=9 alt=\"q\"></p>\n" ++
-        "<a href=\"u\">*l*</a> t[^y]\n\n[^x]: one\n    two[^y]\n\n- i\n[^y]: three\n";
+        "<a href=\"u\">*l*</a> t[^y]\n\n[^x]: one\n    two[^y]\n\n- i\n[^y]: three\n" ++
+        "\n<h2 id=q>\n<sup>*s*</sup><a id=\"w\"></a></h2>\n<summary>u</summary>";
     for (0..sample.len + 1) |length| {
         const result = markdown.parse(&storage, sample[0..length]);
         try std.testing.expect(!result.truncated);

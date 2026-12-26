@@ -26,6 +26,7 @@ pub const headings_max = 2048;
 pub const diagrams_max = 64;
 const heading_title_size_max = 160;
 const heading_text_size_max = headings_max * 48;
+const anchors_max = 2048;
 const commands_max = 1 << 14;
 const points_max = 1 << 15;
 const diagram_text_size_max = 512 * 1024;
@@ -44,6 +45,8 @@ pub const Heading = struct {
     location: usize,
 };
 
+const Anchor = struct { name_hash: u64, location: usize };
+
 /// What a document keeps after rendering, besides the attributed string. Diagram attachments
 /// point at `diagrams`, so the content must outlive the attributed string and must not be
 /// rebuilt while a text view still shows the old string.
@@ -52,6 +55,9 @@ pub const Content = struct {
     heading_count: u32,
     heading_text: [heading_text_size_max]u8,
     heading_text_count: u32,
+    /// Names that HTML tags give to places in the text.
+    anchors: [anchors_max]Anchor,
+    anchor_count: u32,
     diagrams: [diagrams_max]canvas.Diagram,
     diagram_count: u32,
     commands: [commands_max]scene.Command,
@@ -69,6 +75,7 @@ pub const Content = struct {
     pub fn reset(content: *Content) void {
         content.heading_count = 0;
         content.heading_text_count = 0;
+        content.anchor_count = 0;
         content.diagram_count = 0;
         content.command_count = 0;
         content.point_count = 0;
@@ -80,6 +87,14 @@ pub const Content = struct {
     pub fn headings_slice(content: *const Content) []const Heading {
         assert(content.heading_count <= headings_max);
         return content.headings[0..content.heading_count];
+    }
+
+    pub fn anchor_location(content: *const Content, name: []const u8) ?usize {
+        const name_hash = std.hash.Wyhash.hash(0, name);
+        for (content.anchors[0..content.anchor_count]) |anchor| {
+            if (anchor.name_hash == name_hash) return anchor.location;
+        }
+        return null;
     }
 
     /// The position that a `fn-N` or `fnref-N` link fragment points to.
@@ -128,15 +143,16 @@ const FontStyle = struct {
     mono: bool = false,
     bold: bool = false,
     italic: bool = false,
+    /// Small and lowered, or small and raised.
+    script: enum { none, sub, super } = .none,
     size: u8 = 0,
 };
-const font_sizes_count = 10;
+const font_sizes_count = 9;
 const font_size_code_block = 7;
 const font_size_tiny = 8;
-const font_size_note = 9;
 
-/// Bold, italic, and code or a footnote number.
-const cell_fonts_max = 2 * 2 * 3;
+/// Code, bold, italic and small.
+const cell_fonts_max = 2 * 2 * 2 * 2;
 const AsciiWidths = [127 - ' ']f64;
 
 const CodeMode = enum { none, text, mermaid };
@@ -155,7 +171,7 @@ const Builder = struct {
     storage: Id,
     content: *Content,
     options: Options,
-    fonts: [2][2][2][font_sizes_count]?Id = @splat(@splat(@splat(@splat(null)))),
+    fonts: [2][2][2][2][font_sizes_count]?Id = @splat(@splat(@splat(@splat(@splat(null))))),
 
     frames: [frames_max]Frame = undefined,
     frame_count: u32 = 0,
@@ -173,6 +189,11 @@ const Builder = struct {
     bold_depth: u32 = 0,
     italic_depth: u32 = 0,
     strike_depth: u32 = 0,
+    code_depth: u32 = 0,
+    /// String position where the outermost `<code>` element begins.
+    code_element_start: usize = 0,
+    subscript_depth: u32 = 0,
+    superscript_depth: u32 = 0,
     heading_level: u8 = 0,
     link: ?Id = null,
     /// Nesting depth inside an image that was loaded: its alternative text is not shown.
@@ -229,21 +250,22 @@ const Builder = struct {
             1...6 => sizes_heading[index - 1],
             font_size_code_block => size_code,
             font_size_tiny => 1,
-            font_size_note => size_body * 0.7,
             else => unreachable,
         });
     }
 
     fn font(builder: *Builder, style: FontStyle) Id {
+        const small = style.script != .none;
         const slot = &builder.fonts[@intFromBool(style.mono)][@intFromBool(style.bold)] //
-            [@intFromBool(style.italic)][style.size];
+            [@intFromBool(style.italic)][@intFromBool(small)][style.size];
         if (slot.*) |cached| return cached;
         const weight_regular: f64 = 0;
         const weight_semibold: f64 = 0.3;
         const weight: f64 = if (style.bold) weight_semibold else weight_regular;
         // Inline code is slightly smaller, so that it matches the x-height of the text around it.
         const mono_inline = style.mono and style.size != font_size_code_block;
-        const size = builder.font_size(style.size) * @as(f64, if (mono_inline) 0.9 else 1);
+        const size = builder.font_size(style.size) * @as(f64, if (mono_inline) 0.9 else 1) *
+            @as(f64, if (small) 0.7 else 1);
         const font_class = objc.class("NSFont");
         var created = if (style.mono)
             objc.send(Id, font_class, "monospacedSystemFontOfSize:weight:", .{ size, weight })
@@ -285,6 +307,10 @@ const Builder = struct {
         return .{
             .bold = builder.bold_depth > 0 or heading or builder.table_header,
             .italic = builder.italic_depth > 0,
+            .mono = builder.code_depth > 0,
+            .script = if (builder.superscript_depth > 0)
+                .super
+            else if (builder.subscript_depth > 0) .sub else .none,
             .size = builder.heading_level,
         };
     }
@@ -308,6 +334,11 @@ const Builder = struct {
         if (builder.link) |link| {
             dictionary_set(result, cocoa.NSLinkAttributeName, link);
             dictionary_set(result, cocoa.NSToolTipAttributeName, link);
+        }
+        if (style.script != .none) {
+            const share: f64 = if (style.script == .super) 0.35 else -0.2;
+            const offset: isize = @intFromFloat(@round(builder.font_size(style.size) * share));
+            dictionary_set(result, cocoa.NSBaselineOffsetAttributeName, cocoa.number(offset));
         }
         if (builder.strike_depth > 0) {
             const style_single: isize = 1;
@@ -641,26 +672,27 @@ fn tab_stop(alignment: cocoa.TextAlignment, location: f64) Id {
 fn code_span_append(builder: *Builder, bytes: []const u8) void {
     if (bytes.len == 0) return;
     var style = builder.style_current();
+    if (style.mono) return builder.append_run(bytes, style);
     style.mono = true;
-    // Kerning after the character before the span and after the last character of the span
-    // makes room for the padding, so the background does not cover the text around it.
-    const kern = cocoa.number_float(text_system.code_span_padding);
-    const length = builder.length();
-    if (length > 0) {
-        const string = objc.send(Id, builder.storage, "string", .{});
-        const previous = objc.send(u16, string, "characterAtIndex:", .{length - 1});
-        if (previous != '\n' and previous != 0x2028) {
-            objc.send(void, builder.storage, "addAttribute:value:range:", .{
-                cocoa.NSKernAttributeName,
-                kern,
-                cocoa.Range{ .location = length - 1, .length = 1 },
-            });
-        }
-    }
+    code_span_begin(builder);
     builder.append_run(bytes, style);
+    code_span_end(builder);
+}
+
+/// Kerning after the character before a span and after the last character of the span makes room
+/// for the padding, so the background does not cover the text around it.
+fn code_span_begin(builder: *Builder) void {
+    const length = builder.length();
+    if (length == 0) return;
+    const string = objc.send(Id, builder.storage, "string", .{});
+    const previous = objc.send(u16, string, "characterAtIndex:", .{length - 1});
+    if (previous != '\n' and previous != 0x2028) code_span_end(builder);
+}
+
+fn code_span_end(builder: *Builder) void {
     objc.send(void, builder.storage, "addAttribute:value:range:", .{
         cocoa.NSKernAttributeName,
-        kern,
+        cocoa.number_float(text_system.code_span_padding),
         cocoa.Range{ .location = builder.length() - 1, .length = 1 },
     });
 }
@@ -1440,6 +1472,9 @@ fn table_scroll_wrap(builder: *Builder, width: f64) void {
         if (location.* == location_none or location.* < range.location) continue;
         location.* = range.location;
     }
+    for (builder.content.anchors[0..builder.content.anchor_count]) |*anchor| {
+        anchor.location = @min(anchor.location, range.location);
+    }
     objc.send(void, builder.storage, "deleteCharactersInRange:", .{range});
 
     const view = text_system.table_view_new(table_text, width);
@@ -1477,6 +1512,23 @@ fn inline_apply(builder: *Builder, event: markdown.Event) void {
         .strong_end => builder.bold_depth -= 1,
         .strike_start => builder.strike_depth += 1,
         .strike_end => builder.strike_depth -= 1,
+        .code_start => {
+            if (builder.code_depth == 0) {
+                code_span_begin(builder);
+                builder.code_element_start = builder.length();
+            }
+            builder.code_depth += 1;
+        },
+        .code_end => {
+            builder.code_depth -= 1;
+            const shown = builder.length() > builder.code_element_start;
+            if (builder.code_depth == 0 and shown) code_span_end(builder);
+        },
+        .subscript_start => builder.subscript_depth += 1,
+        .subscript_end => builder.subscript_depth -= 1,
+        .superscript_start => builder.superscript_depth += 1,
+        .superscript_end => builder.superscript_depth -= 1,
+        .anchor => |name| anchor_record(builder.content, name, builder.length()),
         .link_start => |destination| builder.link = cocoa.string(destination),
         .link_end => builder.link = null,
         .image_start => |image| image_begin(builder, image),
@@ -1486,6 +1538,15 @@ fn inline_apply(builder: *Builder, event: markdown.Event) void {
         },
         else => unreachable,
     }
+}
+
+fn anchor_record(content: *Content, name: []const u8, location: usize) void {
+    if (content.anchor_count == anchors_max) return;
+    content.anchors[content.anchor_count] = .{
+        .name_hash = std.hash.Wyhash.hash(0, name),
+        .location = location,
+    };
+    content.anchor_count += 1;
 }
 
 /// Adds a raised footnote number that links to the footnote.
@@ -1499,11 +1560,9 @@ fn footnote_reference_add(builder: *Builder, number: u32) void {
         unreachable;
     });
     var style = builder.style_current();
-    style.size = font_size_note;
+    style.script = .super;
     const reference_attributes = builder.attributes(style);
     builder.link = link;
-    const offset: isize = @intFromFloat(@round(builder.scaled(size_body * 0.35)));
-    dictionary_set(reference_attributes, cocoa.NSBaselineOffsetAttributeName, cocoa.number(offset));
     const text = std.fmt.bufPrint(&buffer, "{d}", .{number}) catch unreachable;
     builder.append(text, reference_attributes);
 }

@@ -9,8 +9,9 @@
 //! shorter than its UTF-8 encoding.
 //!
 //! HTML is interpreted only for a small subset: comments are hidden, `<br>` is a line break,
-//! `<img>` is an image, `<a href>` is a link, and the wrapper tags `p`, `div`, `span`, `center`
-//! and `picture` are dropped. Any other tag is text.
+//! `<img>` is an image, `<a href>` is a link, the tags of `html_styles` style their content, and
+//! the tags of `html_wrappers` are dropped. A link can lead to the `id` of these tags, and to
+//! `<a name>`. Any other tag is text.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -32,8 +33,24 @@ const footnote_label_size_max = 128;
 /// Parentheses that a link destination can nest.
 const destination_depth_max = 32;
 
-/// HTML tags that are dropped, while their content stays.
-const html_wrappers = [_][]const u8{ "p", "div", "span", "center", "picture" };
+/// HTML tags that are dropped, while their content stays. The block parser makes headings and
+/// summaries of the ones that start a line.
+const html_wrappers = [_][]const u8{
+    "p",       "div",     "span", "center", "picture", "source",
+    "details", "summary", "h1",   "h2",     "h3",      "h4",
+    "h5",      "h6",
+};
+
+/// HTML tags that style the text up to their closing tag. Without one, the tag is text.
+const html_styles = [_]struct { name: []const u8, style: Style }{
+    .{ .name = "b", .style = .strong },      .{ .name = "strong", .style = .strong },
+    .{ .name = "i", .style = .emphasis },    .{ .name = "em", .style = .emphasis },
+    .{ .name = "s", .style = .strike },      .{ .name = "del", .style = .strike },
+    .{ .name = "code", .style = .code },     .{ .name = "kbd", .style = .code },
+    .{ .name = "sub", .style = .subscript }, .{ .name = "sup", .style = .superscript },
+};
+
+const Style = enum(u8) { emphasis, strong, strike, code, subscript, superscript };
 
 const Mark = enum(u8) { emphasis, strong, strike };
 
@@ -48,6 +65,12 @@ const Kind = enum(u8) {
     image_open,
     /// `<a href>` that has not found its `</a>` yet.
     anchor_open,
+    /// A tag of `html_styles` that has not found its closing tag yet.
+    style_open,
+    style_start,
+    style_end,
+    /// A name that links can lead to. While it is active, it waits for its `</a>`.
+    anchor,
     link_start,
     link_end,
     image_start,
@@ -63,7 +86,10 @@ pub const Token = struct {
     /// Byte range in the text.
     start: u32,
     end: u32,
+    /// Links, images and anchors: the address, or the name of the anchor.
     destination: []const u8 = "",
+    /// Style tags only.
+    style: Style = undefined,
     /// Images only: the display size in pixels, or zero when the source does not give it.
     width: u32 = 0,
     height: u32 = 0,
@@ -163,6 +189,10 @@ const Scanner = struct {
     opener_last: ?u32 = null,
     /// `[` openers before this token are outside of a link, and cannot open another one.
     link_open_first: u32 = 0,
+    /// Nothing of the current line is shown so far.
+    line_empty: bool = true,
+    /// The soft break before the current line.
+    line_break: ?u32 = null,
     overflow: bool = false,
     comment_end: Search = .{ .needle = "-->" },
     address_end: Search = .{ .needle = "> \t\n", .any = true },
@@ -180,6 +210,14 @@ const Scanner = struct {
         if (scanner.token_count == tokens_max) {
             scanner.overflow = true;
             return;
+        }
+        switch (token.kind) {
+            .soft_break => {
+                scanner.line_empty = true;
+                scanner.line_break = scanner.token_count;
+            },
+            .anchor => {},
+            else => scanner.line_empty = false,
         }
         scanner.tokens[scanner.token_count] = token;
         scanner.token_count += 1;
@@ -519,72 +557,112 @@ const Scanner = struct {
             scanner.token_add(.{ .kind = .image_end, .start = end, .end = end });
         } else if (std.ascii.eqlIgnoreCase(tag.name, "a")) {
             if (tag.closing) return scanner.anchor_close(end);
-            const href = tag.href orelse return false;
+            if (tag.href) |href| {
+                if (tag.anchor) |name| scanner.anchor_add(name, false);
+                scanner.run_flush(start);
+                scanner.token_add(.{
+                    .kind = .anchor_open,
+                    .start = start,
+                    .end = end,
+                    .destination = href,
+                });
+            } else {
+                const name = tag.anchor orelse return false;
+                scanner.anchor_add(name, scanner.text[end - 2] != '/');
+                return scanner.wrapper_drop(end);
+            }
+        } else if (style_find(tag.name)) |style| {
+            if (tag.closing) return scanner.style_close(style, end);
             scanner.run_flush(start);
-            scanner.token_add(.{
-                .kind = .anchor_open,
-                .start = start,
-                .end = end,
-                .destination = href,
-            });
+            scanner.token_add(.{ .kind = .style_open, .start = start, .end = end, .style = style });
         } else {
             for (html_wrappers) |name| {
                 if (std.ascii.eqlIgnoreCase(tag.name, name)) break;
             } else return false;
+            if (tag.anchor) |name| scanner.anchor_add(name, false);
             return scanner.wrapper_drop(end);
         }
         scanner.advance_to(end);
         return true;
     }
 
+    fn anchor_add(scanner: *Scanner, name: []const u8, open: bool) void {
+        const start = scanner.position;
+        scanner.run_flush(start);
+        scanner.token_add(.{
+            .kind = .anchor,
+            .start = start,
+            .end = start,
+            .destination = name,
+            .active = open,
+        });
+    }
+
     /// Drops a wrapper tag. A tag on a line of its own takes one line break with it, so that
     /// it leaves no space behind.
     fn wrapper_drop(scanner: *Scanner, end: u32) bool {
-        const start = scanner.position;
-        const previous: ?*Token = if (scanner.token_count > 0)
-            &scanner.tokens[scanner.token_count - 1]
-        else
-            null;
-        const break_before = previous != null and previous.?.kind == .soft_break;
-        const line_start = scanner.run_start == start and (start == 0 or break_before);
-        scanner.run_flush(start);
-        if (line_start and scanner.byte_at(end) == '\n') {
+        scanner.run_flush(scanner.position);
+        if (scanner.line_empty and scanner.byte_at(end) == '\n') {
             var next = end + 1;
             while (scanner.byte_at(next) == ' ' or scanner.byte_at(next) == '\t') next += 1;
             scanner.advance_to(next);
             return true;
         }
-        if (line_start and end == scanner.text.len and break_before) previous.?.kind = .skip;
+        if (scanner.line_empty and end == scanner.text.len) {
+            if (scanner.line_break) |index| scanner.tokens[index].kind = .skip;
+        }
         scanner.advance_to(end);
         return true;
     }
 
-    /// Pairs `</a>` with the nearest open `<a href>`, as a closing bracket pairs with its opener.
+    /// Pairs `</a>` with the nearest open `<a>`, as a closing bracket pairs with its opener.
     fn anchor_close(scanner: *Scanner, end: u32) bool {
-        const opener_index = scanner.anchor_opener_find() orelse return false;
-        scanner.run_flush(scanner.position);
-        const inner = scanner.tokens[opener_index + 1 .. scanner.token_count];
-        emphasis_process(inner);
-        for (inner) |*token| {
-            token.active = false;
+        const opener = for (0..@min(scanner.token_count, opener_distance_max)) |distance| {
+            const token = &scanner.tokens[scanner.token_count - 1 - distance];
+            if (!token.active) continue;
+            if (token.kind == .anchor_open or token.kind == .anchor) break token;
+        } else return false;
+        if (opener.kind == .anchor) {
+            opener.active = false;
+            return scanner.wrapper_drop(end);
+        }
+        for (scanner.tag_content_close(opener)) |*token| {
             if (token.kind == .link_start or token.kind == .link_end) token.kind = .skip;
         }
-        scanner.tokens[opener_index].kind = .link_start;
+        opener.kind = .link_start;
         const position = scanner.position;
         scanner.token_add(.{ .kind = .link_end, .start = position, .end = position });
         scanner.advance_to(end);
         return true;
     }
 
-    fn anchor_opener_find(scanner: *const Scanner) ?u32 {
-        const index_min = scanner.token_count -| opener_distance_max;
-        var index = scanner.token_count;
-        while (index > index_min) {
-            index -= 1;
-            const token = &scanner.tokens[index];
-            if (token.kind == .anchor_open and token.active) return index;
-        }
-        return null;
+    /// Pairs the closing tag of a style with the nearest open one.
+    fn style_close(scanner: *Scanner, style: Style, end: u32) bool {
+        const opener = for (0..@min(scanner.token_count, opener_distance_max)) |distance| {
+            const token = &scanner.tokens[scanner.token_count - 1 - distance];
+            if (token.kind == .style_open and token.active and token.style == style) break token;
+        } else return false;
+        _ = scanner.tag_content_close(opener);
+        opener.kind = .style_start;
+        scanner.token_add(.{
+            .kind = .style_end,
+            .start = scanner.position,
+            .end = scanner.position,
+            .style = style,
+        });
+        scanner.advance_to(end);
+        return true;
+    }
+
+    /// Matches the emphasis inside of a pair of tags. None of the tokens can match outside of it
+    /// any more, which keeps the spans well nested. Returns the tokens.
+    fn tag_content_close(scanner: *Scanner, opener: *const Token) []Token {
+        scanner.run_flush(scanner.position);
+        const first = (@intFromPtr(opener) - @intFromPtr(scanner.tokens)) / @sizeOf(Token) + 1;
+        const inner = scanner.tokens[first..scanner.token_count];
+        emphasis_process(inner);
+        for (inner) |*token| token.active = false;
+        return inner;
     }
 
     /// Adds a link whose text is its own destination.
@@ -671,6 +749,13 @@ const Scanner = struct {
     }
 };
 
+fn style_find(name: []const u8) ?Style {
+    for (html_styles) |known| {
+        if (std.ascii.eqlIgnoreCase(name, known.name)) return known.style;
+    }
+    return null;
+}
+
 fn run_length(bytes: []const u8, byte: u8) u32 {
     var length: u32 = 0;
     while (length < bytes.len and bytes[length] == byte) length += 1;
@@ -712,13 +797,14 @@ const Tag = struct {
     source: ?[]const u8 = null,
     alternative: []const u8 = "",
     href: ?[]const u8 = null,
+    anchor: ?[]const u8 = null,
     width: u32 = 0,
     height: u32 = 0,
 };
 
 /// Parses a well-formed HTML tag at the start of the bytes. Attribute values are not decoded,
 /// as link destinations are not.
-fn tag_parse(bytes: []const u8) ?Tag {
+pub fn tag_parse(bytes: []const u8) ?Tag {
     const window = bytes[0..@min(bytes.len, html_tag_size_max)];
     if (window.len < 3 or window[0] != '<') return null;
     var cursor: u32 = 1;
@@ -778,6 +864,8 @@ fn tag_parse(bytes: []const u8) ?Tag {
         if (std.ascii.eqlIgnoreCase(name, "src")) tag.source = value;
         if (std.ascii.eqlIgnoreCase(name, "alt")) tag.alternative = value;
         if (std.ascii.eqlIgnoreCase(name, "href")) tag.href = value;
+        if (std.ascii.eqlIgnoreCase(name, "id")) tag.anchor = value;
+        if (std.ascii.eqlIgnoreCase(name, "name")) tag.anchor = value;
         if (std.ascii.eqlIgnoreCase(name, "width")) tag.width = pixels_parse(value);
         if (std.ascii.eqlIgnoreCase(name, "height")) tag.height = pixels_parse(value);
     }
@@ -876,7 +964,24 @@ const Emitter = struct {
     fn token_emit(emitter: *Emitter, token: *const Token) void {
         const bytes = emitter.text[token.start..token.end];
         switch (token.kind) {
-            .text, .link_open, .image_open, .anchor_open => emitter.text_add(bytes),
+            .text, .link_open, .image_open, .anchor_open, .style_open => emitter.text_add(bytes),
+            .style_start => emitter.add(switch (token.style) {
+                .emphasis => .emphasis_start,
+                .strong => .strong_start,
+                .strike => .strike_start,
+                .code => .code_start,
+                .subscript => .subscript_start,
+                .superscript => .superscript_start,
+            }),
+            .style_end => emitter.add(switch (token.style) {
+                .emphasis => .emphasis_end,
+                .strong => .strong_end,
+                .strike => .strike_end,
+                .code => .code_end,
+                .subscript => .subscript_end,
+                .superscript => .superscript_end,
+            }),
+            .anchor => emitter.add(.{ .anchor = token.destination }),
             .code => emitter.add(.{ .code = bytes }),
             .soft_break => emitter.add(.soft_break),
             .hard_break => emitter.add(.hard_break),

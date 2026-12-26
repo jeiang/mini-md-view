@@ -889,10 +889,12 @@ fn outline_select(document: *Document, row: ?u32) void {
     }
 }
 
-/// Scrolls to the heading or footnote that a `#fragment` link names. Returns whether one matched.
+/// Scrolls to the heading, footnote or HTML anchor that a `#fragment` link names. Returns whether
+/// one matched.
 pub fn anchor_show(document: *Document, fragment: []const u8) bool {
     assert(document.open);
-    if (document.content.footnote_location(fragment)) |location| {
+    const content = &document.content;
+    if (content.footnote_location(fragment) orelse content.anchor_location(fragment)) |location| {
         location_show(document, location);
         return true;
     }
