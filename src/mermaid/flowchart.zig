@@ -551,33 +551,15 @@ fn endpoint_resolve(
     first: bool,
 ) Error!u32 {
     if (node_map[node] != none) return node_map[node];
-    const subgraph = parser.subgraph_alias(node);
-    assert(subgraph != none);
-    const chosen = graph.cluster_member(subgraph, first);
-    if (chosen != none) return chosen;
-    const title = graph.clusters[subgraph].title;
-    return graph.node_add(.{ .width = @max(title.width, 40), .height = 16 }, .hidden, subgraph);
+    return graph.cluster_member(parser.subgraph_alias(node), first);
 }
 
 fn aliases_clip(parser: *const Parser, graph: *Graph) void {
     for (parser.edges[0..parser.edge_count], 0..) |edge, index| {
         const source = parser.subgraph_alias(edge.source);
         const target = parser.subgraph_alias(edge.target);
-        const edge_index: u32 = @intCast(index);
-        const graph_edge = graph.edges[edge_index];
-        if (graph_edge.source == graph_edge.target) continue;
-        if (source != none and !node_within(graph, graph_edge.target, source)) {
-            graph_module.route_clip_to_cluster(graph, edge_index, source, false);
-        }
-        if (target != none and !node_within(graph, graph_edge.source, target)) {
-            graph_module.route_clip_to_cluster(graph, edge_index, target, true);
-        }
+        graph.edge_clip(@intCast(index), source, target);
     }
-}
-
-fn node_within(graph: *const Graph, node: u32, cluster: u32) bool {
-    const value = graph.nodes[node].cluster;
-    return value != none and graph.cluster_within(value, cluster);
 }
 
 fn edge_style(edge: FlowEdge) graph_module.EdgeStyle {

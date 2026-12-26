@@ -422,8 +422,6 @@ fn note_attach(
     assert(graph.nodes[node].attachment.width > 0);
 }
 
-/// A transition that names a composite attaches to its first member as a target and its last
-/// member as a source; the route is clipped to the composite box after layout.
 fn endpoint_resolve(
     parser: *const Parser,
     graph: *Graph,
@@ -432,34 +430,15 @@ fn endpoint_resolve(
     first: bool,
 ) Error!u32 {
     if (node_map[state] != none) return node_map[state];
-    const composite = parser.states[state].composite;
-    assert(composite != none);
-    const member = graph.cluster_member(composite, first);
-    if (member != none) return member;
-    const title = graph.clusters[composite].title;
-    return graph.node_add(.{ .width = @max(title.width, 40), .height = 16 }, .hidden, composite);
+    return graph.cluster_member(parser.states[state].composite, first);
 }
 
 fn composites_clip(parser: *const Parser, graph: *Graph) void {
     for (parser.transitions[0..parser.transition_count], 0..) |transition, index| {
-        const edge: u32 = @intCast(index);
         const source = parser.states[transition.source].composite;
         const target = parser.states[transition.target].composite;
-        const routed = graph.edges[edge];
-        if (routed.source == routed.target) continue;
-        if (source != none and !node_within(graph, routed.target, source)) {
-            graph_module.route_clip_to_cluster(graph, edge, source, false);
-        }
-        if (target != none and !node_within(graph, routed.source, target)) {
-            graph_module.route_clip_to_cluster(graph, edge, target, true);
-        }
+        graph.edge_clip(@intCast(index), source, target);
     }
-}
-
-fn node_within(graph: *const Graph, node: u32, cluster: u32) bool {
-    assert(node < graph.node_count);
-    const value = graph.nodes[node].cluster;
-    return value != none and graph.cluster_within(value, cluster);
 }
 
 // Drawing.

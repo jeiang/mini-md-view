@@ -230,17 +230,44 @@ pub const Graph = struct {
         return false;
     }
 
-    /// The first or last node inside `cluster`, at any depth, or `none`. Edges that name a
-    /// cluster attach to such a member and are then clipped to the cluster box.
-    pub fn cluster_member(graph: *const Graph, cluster: u32, first: bool) u32 {
+    /// The first or last node inside `cluster`, at any depth, which is a new placeholder when the
+    /// cluster is empty. An edge that names a cluster attaches to its first member as a target
+    /// and to its last member as a source; `edge_clip` then ends the route at the cluster box.
+    pub fn cluster_member(graph: *Graph, cluster: u32, first: bool) Error!u32 {
         assert(cluster < graph.cluster_count);
         var chosen: u32 = none;
         for (graph.nodes[0..graph.node_count], 0..) |value, index| {
             if (value.cluster == none or !graph.cluster_within(value.cluster, cluster)) continue;
             if (chosen == none or !first) chosen = @intCast(index);
         }
-        assert(chosen == none or chosen < graph.node_count);
+        if (chosen == none) return graph.placeholder_add(cluster);
+        assert(chosen < graph.node_count);
         return chosen;
+    }
+
+    /// Adds a hidden node that gives an empty cluster room for its title.
+    fn placeholder_add(graph: *Graph, cluster: u32) Error!u32 {
+        const width = @max(graph.clusters[cluster].title.width, 40);
+        return graph.node_add(.{ .width = width, .height = 16 }, .hidden, cluster);
+    }
+
+    /// Ends the route of `edge` at the boxes of the clusters that the edge names as its source
+    /// and target, each `none` for a plain node. A route that stays inside a cluster is kept.
+    pub fn edge_clip(graph: *Graph, edge: u32, source: u32, target: u32) void {
+        const routed = graph.edges[edge];
+        if (routed.source == routed.target) return;
+        if (source != none and !graph.node_within(routed.target, source)) {
+            route_clip_to_cluster(graph, edge, source, false);
+        }
+        if (target != none and !graph.node_within(routed.source, target)) {
+            route_clip_to_cluster(graph, edge, target, true);
+        }
+    }
+
+    fn node_within(graph: *const Graph, node: u32, cluster: u32) bool {
+        assert(node < graph.node_count);
+        const value = graph.nodes[node].cluster;
+        return value != none and graph.cluster_within(value, cluster);
     }
 
     pub fn edge_points(graph: *const Graph, edge: u32) []const Point {
@@ -284,9 +311,7 @@ fn clusters_fill_empty(graph: *Graph) Error!void {
     var cluster: u32 = 0;
     while (cluster < graph.cluster_count) : (cluster += 1) {
         if (used[cluster]) continue;
-        const title = graph.clusters[cluster].title;
-        const size: Size = .{ .width = @max(title.width, 40), .height = 16 };
-        _ = try graph.node_add(size, .hidden, cluster);
+        _ = try graph.placeholder_add(cluster);
         var ancestor = cluster;
         var depth: u32 = 0;
         while (ancestor != none and depth < cluster_depth_max) : (depth += 1) {
@@ -2299,7 +2324,7 @@ fn quad(
 }
 
 /// Shortens a route whose end attaches to a subgraph, so that it stops at the subgraph box.
-pub fn route_clip_to_cluster(graph: *Graph, edge: u32, cluster: u32, at_end: bool) void {
+fn route_clip_to_cluster(graph: *Graph, edge: u32, cluster: u32, at_end: bool) void {
     const rect = graph.clusters[cluster].rect;
     var range = graph.edges[edge].points;
     const points = graph.points[range.start..][0..range.count];
