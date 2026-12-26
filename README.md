@@ -54,9 +54,10 @@ gives the Liquid Glass design only to such binaries. The flake provides that SDK
   It applies to every window, and the viewer remembers it.
 - A table too wide for the text column scrolls sideways on its own. Find and selection in the
   document do not reach into such a table. On paper, its columns get narrower instead.
-- Links to headings scroll, links to other Markdown files show them in the same window, and web
-  and mail links go to the default application. A link to any other local file shows the file in
-  Finder and does not open it, so a document cannot run a script with one click.
+- Links to headings, by the names that GitHub gives them, scroll there. Links to other Markdown
+  files show them in the same window, and web and mail links go to the default application. A
+  link to any other local file shows the file in Finder and does not open it, so a document
+  cannot run a script with one click.
 - Back and Forward (Go menu, Command-[ and Command-], or the toolbar) return to the files and
   scroll positions that a window showed. Each window keeps its last 32 steps.
 - Loads an image from the network only after you approve it. A document with `https` images

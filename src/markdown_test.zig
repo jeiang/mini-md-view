@@ -120,6 +120,26 @@ test "markdown: links and images" {
     try expect("&amp; &#65; &#x1F600; &nope;", "<p>& A \u{1F600} &nope;</p>");
 }
 
+test "markdown: entities and escapes in addresses" {
+    try expect(
+        "[a](b\\_c\\)?d&amp;e \"t\") [f](<g\\*&#x1F600; h>) [i](j\\k\\\\)",
+        "<p><a b_c)?d&e>a</a> <a g*\u{1F600} h>f</a> <a j\\k\\>i</a></p>",
+    );
+    try expect(
+        "[a] ![b][c]\n\n[a]: d\\_e?f&amp;g\n[c]: <&#228;.png>",
+        "<p><a d_e?f&g>a</a> <img \u{E4}.png>b</img></p>",
+    );
+    try expect(
+        "<a href=\"b\\_c?d&amp;e\" id=\"&lt;\">f</a> <img src=\"g&amp;h\" alt=\"&quot;i\\_\">",
+        "<p><#<><a b\\_c?d&e>f</a> <img g&h>\"i\\_</img></p>",
+    );
+    try expect(
+        "https://a.b/c\\_d?e&amp;f",
+        "<p><a https://a.b/c_d?e&f>https://a.b/c_d?e&f</a></p>",
+    );
+    try expect("<https://a.b/?c&amp;d>", "<p><a https://a.b/?c&d>https://a.b/?c&d</a></p>");
+}
+
 test "markdown: lists" {
     try expect("- a\n- b\n", "<ul1><li><p>a</p></li><li><p>b</p></li></list>");
     try expect("- a\n\n- b\n", "<ul loose 1><li><p>a</p></li><li><p>b</p></li></list>");

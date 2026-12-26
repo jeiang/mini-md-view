@@ -5,8 +5,8 @@
 //! 2. Match emphasis delimiters, which records on each delimiter run the spans it opens and closes.
 //! 3. Emit events in token order.
 //!
-//! The text is mutable: entities are decoded in place, which works because an entity is never
-//! shorter than its UTF-8 encoding.
+//! The text is mutable: entities and the escapes in addresses are decoded in place, which works
+//! because an entity is never shorter than its UTF-8 encoding.
 //!
 //! HTML is interpreted only for a small subset: comments are hidden, `<br>` is a line break,
 //! `<img>` is an image, `<a href>` is a link, the tags of `html_styles` style their content, and
@@ -448,7 +448,7 @@ const Scanner = struct {
     fn target_inline_parse(scanner: *Scanner, start: u32) ?Target {
         const text = scanner.text;
         var cursor = whitespace_skip(text, start);
-        var destination: []const u8 = "";
+        var destination: []u8 = undefined;
         if (scanner.byte_at(cursor) == '<') {
             const close = scanner.destination_end.from(text, cursor + 1);
             if (scanner.byte_at(close) != '>') return null;
@@ -460,6 +460,10 @@ const Scanner = struct {
             while (cursor < text.len) : (cursor += 1) {
                 const byte = text[cursor];
                 if (std.ascii.isWhitespace(byte)) break;
+                if (byte == '\\' and std.ascii.isPunctuation(scanner.byte_at(cursor + 1))) {
+                    cursor += 1;
+                    continue;
+                }
                 if (byte == '(') {
                     if (depth == destination_depth_max) return null;
                     depth += 1;
@@ -483,7 +487,7 @@ const Scanner = struct {
             cursor = whitespace_skip(text, close + 1);
         }
         if (scanner.byte_at(cursor) != ')') return null;
-        return .{ .destination = destination, .end = cursor + 1 };
+        return .{ .destination = decode(destination, .markdown), .end = cursor + 1 };
     }
 
     fn definition_find(scanner: *const Scanner, label_raw: []const u8) ?[]const u8 {
@@ -504,11 +508,11 @@ const Scanner = struct {
                 return scanner.advance_to(close + 3);
             }
         }
-        if (tag_parse(scanner.rest())) |tag| {
+        if (tag_parse(scanner.text[start..])) |tag| {
             if (scanner.scan_tag(&tag)) return;
         }
         if (scanner.address_match(start + 1)) |end| {
-            scanner.link_add(start, start + 1, end);
+            scanner.link_add(start, start + 1, end, .html);
             return scanner.advance_to(end + 1);
         }
         scanner.position += 1;
@@ -543,15 +547,16 @@ const Scanner = struct {
                 .kind = .image_start,
                 .start = start,
                 .end = start,
-                .destination = source,
+                .destination = decode(source, .html),
                 .width = tag.width,
                 .height = tag.height,
             });
-            if (tag.alternative.len > 0) {
+            const alternative = decode(tag.alternative, .html);
+            if (alternative.len > 0) {
                 const offset: u32 = @intCast(
-                    @intFromPtr(tag.alternative.ptr) - @intFromPtr(scanner.text.ptr),
+                    @intFromPtr(alternative.ptr) - @intFromPtr(scanner.text.ptr),
                 );
-                const alternative_end = offset + @as(u32, @intCast(tag.alternative.len));
+                const alternative_end = offset + @as(u32, @intCast(alternative.len));
                 scanner.token_add(.{ .kind = .text, .start = offset, .end = alternative_end });
             }
             scanner.token_add(.{ .kind = .image_end, .start = end, .end = end });
@@ -564,7 +569,7 @@ const Scanner = struct {
                     .kind = .anchor_open,
                     .start = start,
                     .end = end,
-                    .destination = href,
+                    .destination = decode(href, .html),
                 });
             } else {
                 const name = tag.anchor orelse return false;
@@ -586,14 +591,14 @@ const Scanner = struct {
         return true;
     }
 
-    fn anchor_add(scanner: *Scanner, name: []const u8, open: bool) void {
+    fn anchor_add(scanner: *Scanner, name: []u8, open: bool) void {
         const start = scanner.position;
         scanner.run_flush(start);
         scanner.token_add(.{
             .kind = .anchor,
             .start = start,
             .end = start,
-            .destination = name,
+            .destination = decode(name, .html),
             .active = open,
         });
     }
@@ -666,34 +671,32 @@ const Scanner = struct {
     }
 
     /// Adds a link whose text is its own destination.
-    fn link_add(scanner: *Scanner, flush_end: u32, start: u32, end: u32) void {
+    fn link_add(scanner: *Scanner, flush_end: u32, start: u32, end: u32, syntax: Syntax) void {
         assert(start < end);
         scanner.run_flush(flush_end);
+        const address = decode(scanner.text[start..end], syntax);
         scanner.token_add(.{
             .kind = .link_start,
             .start = start,
             .end = start,
-            .destination = scanner.text[start..end],
+            .destination = address,
         });
-        scanner.token_add(.{ .kind = .text, .start = start, .end = end });
+        const address_end = start + @as(u32, @intCast(address.len));
+        scanner.token_add(.{ .kind = .text, .start = start, .end = address_end });
         scanner.token_add(.{ .kind = .link_end, .start = end, .end = end });
     }
 
     fn scan_entity(scanner: *Scanner) void {
-        const rest_bytes = scanner.rest();
-        const window = rest_bytes[0..@min(rest_bytes.len, entity_size_max)];
-        const close = std.mem.indexOfScalar(u8, window, ';') orelse 0;
         var buffer: [4]u8 = undefined;
-        const value = entity_decode(window[1..@max(close, 1)], &buffer) orelse {
+        const entity = entity_match(scanner.rest(), &buffer) orelse {
             scanner.position += 1;
             return;
         };
-        assert(value.len <= close + 1);
         scanner.run_flush(scanner.position);
-        @memcpy(scanner.text[scanner.position..][0..value.len], value);
-        const end = scanner.position + @as(u32, @intCast(value.len));
+        @memcpy(scanner.text[scanner.position..][0..entity.value.len], entity.value);
+        const end = scanner.position + @as(u32, @intCast(entity.value.len));
         scanner.token_add(.{ .kind = .text, .start = scanner.position, .end = end });
-        scanner.advance_to(scanner.position + @as(u32, @intCast(close + 1)));
+        scanner.advance_to(scanner.position + entity.size);
     }
 
     fn scan_break(scanner: *Scanner) void {
@@ -744,7 +747,7 @@ const Scanner = struct {
             scanner.position += 1;
             return;
         }
-        scanner.link_add(start, start, end);
+        scanner.link_add(start, start, end, .markdown);
         scanner.advance_to(end);
     }
 };
@@ -766,6 +769,47 @@ fn whitespace_skip(text: []const u8, start: u32) u32 {
     var cursor = start;
     while (cursor < text.len and std.ascii.isWhitespace(text[cursor])) cursor += 1;
     return cursor;
+}
+
+/// Markdown has entities and escapes. HTML has only entities.
+const Syntax = enum { markdown, html };
+
+/// Decodes an address or a name in place.
+pub fn decode(bytes: []u8, syntax: Syntax) []u8 {
+    var read: usize = 0;
+    var write: usize = 0;
+    while (read < bytes.len) : (write += 1) {
+        var buffer: [4]u8 = undefined;
+        if (entity_match(bytes[read..], &buffer)) |entity| {
+            @memcpy(bytes[write..][0..entity.value.len], entity.value);
+            write += entity.value.len - 1;
+            read += entity.size;
+            continue;
+        }
+        const escape = syntax == .markdown and bytes[read] == '\\' and read + 1 < bytes.len and
+            std.ascii.isPunctuation(bytes[read + 1]);
+        read += @intFromBool(escape);
+        bytes[write] = bytes[read];
+        read += 1;
+    }
+    // A block that is too complex is shown as plain text, which must still be UTF-8.
+    @memset(bytes[write..], ' ');
+    return bytes[0..write];
+}
+
+const Entity = struct {
+    value: []const u8,
+    /// Bytes from `&` to `;`.
+    size: u32,
+};
+
+fn entity_match(bytes: []const u8, buffer: *[4]u8) ?Entity {
+    if (bytes[0] != '&') return null;
+    const window = bytes[0..@min(bytes.len, entity_size_max)];
+    const close: u32 = @intCast(std.mem.indexOfScalar(u8, window, ';') orelse return null);
+    const value = entity_decode(window[1..close], buffer) orelse return null;
+    assert(value.len <= close + 1);
+    return .{ .value = value, .size = close + 1 };
 }
 
 /// Decodes the name of an entity, without the `&` and `;`, into UTF-8.
@@ -794,17 +838,16 @@ const Tag = struct {
     /// Bytes from `<` to `>`.
     size: u32 = 0,
     attribute_count: u32 = 0,
-    source: ?[]const u8 = null,
-    alternative: []const u8 = "",
-    href: ?[]const u8 = null,
-    anchor: ?[]const u8 = null,
+    source: ?[]u8 = null,
+    alternative: []u8 = "",
+    href: ?[]u8 = null,
+    anchor: ?[]u8 = null,
     width: u32 = 0,
     height: u32 = 0,
 };
 
-/// Parses a well-formed HTML tag at the start of the bytes. Attribute values are not decoded,
-/// as link destinations are not.
-pub fn tag_parse(bytes: []const u8) ?Tag {
+/// Parses a well-formed HTML tag at the start of the bytes. The attribute values are not decoded.
+pub fn tag_parse(bytes: []u8) ?Tag {
     const window = bytes[0..@min(bytes.len, html_tag_size_max)];
     if (window.len < 3 or window[0] != '<') return null;
     var cursor: u32 = 1;
@@ -839,7 +882,7 @@ pub fn tag_parse(bytes: []const u8) ?Tag {
             if (!name_byte) break;
         }
         const name = window[attribute_start..cursor];
-        var value: []const u8 = "";
+        var value: []u8 = "";
         const equals = whitespace_skip(window, cursor);
         if (equals < window.len and window[equals] == '=') {
             cursor = whitespace_skip(window, equals + 1);

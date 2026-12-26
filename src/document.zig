@@ -893,49 +893,75 @@ fn outline_select(document: *Document, row: ?u32) void {
 /// one matched.
 pub fn anchor_show(document: *Document, fragment: []const u8) bool {
     assert(document.open);
+    const encoded = cocoa.string(fragment);
+    const name = objc.send(?Id, encoded, "stringByRemovingPercentEncoding", .{}) orelse encoded;
+    const bytes = cocoa.string_bytes(name);
     const content = &document.content;
-    if (content.footnote_location(fragment) orelse content.anchor_location(fragment)) |location| {
-        location_show(document, location);
-        return true;
-    }
-    var slug_buffer: [256]u8 = undefined;
-    var fragment_buffer: [256]u8 = undefined;
-    if (fragment.len > fragment_buffer.len) return false;
-    const wanted = std.ascii.lowerString(&fragment_buffer, fragment);
-    for (document.content.headings_slice(), 0..) |heading, index| {
-        if (std.mem.eql(u8, slug(heading.title, &slug_buffer), wanted)) {
-            heading_show(document, index);
-            return true;
-        }
-    }
-    return false;
+    const location = content.footnote_location(bytes) orelse content.anchor_location(bytes) orelse
+        heading_find(content.headings_slice(), name) orelse return false;
+    location_show(document, location);
+    return true;
 }
 
-/// The anchor name of a heading, as GitHub derives it: lowercase, spaces become hyphens, and
-/// other punctuation is dropped.
-fn slug(title: []const u8, buffer: []u8) []const u8 {
-    var count: usize = 0;
-    for (title) |byte| {
-        if (count == buffer.len) break;
-        const kept: ?u8 = if (std.ascii.isAlphanumeric(byte) or byte == '-' or byte == '_' or
-            byte >= 0x80)
-            std.ascii.toLower(byte)
-        else if (byte == ' ')
-            '-'
-        else
-            null;
-        if (kept) |value| {
-            buffer[count] = value;
-            count += 1;
+/// The location of the heading that has the anchor name on GitHub: of titles that repeat, the
+/// second one gets `-1`.
+fn heading_find(headings: []const render.Heading, name: Id) ?usize {
+    const removed = objc.send(
+        Id,
+        objc.class("NSMutableCharacterSet"),
+        "alphanumericCharacterSet",
+        .{},
+    );
+    objc.send(void, removed, "addCharactersInString:", .{cocoa.string("-_ ")});
+    objc.send(void, removed, "invert", .{});
+    const wanted = heading_name(name, removed);
+    const names = objc.new("NSCountedSet");
+    for (headings) |heading| {
+        const title = heading_name(cocoa.string(heading.title), removed);
+        var unique = title;
+        while (objc.send(bool, names, "containsObject:", .{unique})) {
+            var buffer: [16]u8 = undefined;
+            const repeat = objc.send(usize, names, "countForObject:", .{title});
+            const suffix = std.fmt.bufPrint(&buffer, "-{d}", .{repeat}) catch unreachable;
+            unique = objc.send(Id, title, "stringByAppendingString:", .{cocoa.string(suffix)});
+            objc.send(void, names, "addObject:", .{title});
         }
+        objc.send(void, names, "addObject:", .{unique});
+        if (objc.send(bool, unique, "isEqualToString:", .{wanted})) return heading.location;
     }
-    return buffer[0..count];
+    return null;
 }
 
-test "slug" {
-    var buffer: [64]u8 = undefined;
-    try std.testing.expectEqualStrings("getting-started", slug("Getting Started!", &buffer));
-    try std.testing.expectEqualStrings("a_b-c-1", slug("A_b-c (1)", &buffer));
+/// The title in lowercase, without punctuation, and with hyphens for spaces.
+fn heading_name(title: Id, removed: Id) Id {
+    const parts = objc.send(Id, title, "componentsSeparatedByCharactersInSet:", .{removed});
+    const kept = objc.send(Id, parts, "componentsJoinedByString:", .{cocoa.string("")});
+    const lowercase = objc.send(Id, kept, "lowercaseString", .{});
+    return objc.send(Id, lowercase, "stringByReplacingOccurrencesOfString:withString:", .{
+        cocoa.string(" "),
+        cocoa.string("-"),
+    });
+}
+
+test "heading names" {
+    const pool = objc.Pool.push();
+    defer pool.pop();
+    const titles = [_][]const u8{
+        "Getting Started!", "A_b-c (1)", "\u{1F680} Ziele \u{2014} \u{DC}ber uns", "Setup",
+        "Setup",            "Setup 1",   "Setup",
+    };
+    const names = [_][]const u8{
+        "getting-started", "a_b-c-1",   "-ziele--\u{FC}ber-uns", "setup",
+        "setup-1",         "setup-1-1", "setup-2",
+    };
+    var headings: [titles.len]render.Heading = undefined;
+    for (&headings, titles, 0..) |*heading, title, location| {
+        heading.* = .{ .level = 1, .title = title, .location = location };
+    }
+    for (names, 0..) |name, location| {
+        try std.testing.expectEqual(location, heading_find(&headings, cocoa.string(name)));
+    }
+    try std.testing.expectEqual(null, heading_find(&headings, cocoa.string("setup-3")));
 }
 
 // Window construction.

@@ -24,8 +24,8 @@ const Id = objc.Id;
 
 pub const headings_max = 2048;
 pub const diagrams_max = 64;
-const heading_title_size_max = 160;
-const heading_text_size_max = headings_max * 48;
+const heading_title_size_max = 512;
+const heading_text_size_max = headings_max * 160;
 const anchors_max = 2048;
 const commands_max = 1 << 14;
 const points_max = 1 << 15;

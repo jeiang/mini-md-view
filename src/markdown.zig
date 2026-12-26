@@ -110,9 +110,9 @@ pub const Footnote = struct {
 
 pub const Storage = struct {
     events: [events_max]Event,
-    /// Paragraph text, copied from the source with container prefixes removed. Inline events
-    /// point into this buffer. It never needs more bytes than the source has.
-    text: [source_size_max]u8,
+    /// The addresses of the link definitions, and then paragraph text with container prefixes
+    /// removed. Inline events point into this buffer. Each part is never larger than the source.
+    text: [2 * source_size_max]u8,
     tokens: [tokens_max]inline_parser.Token,
     definitions: [definitions_max]Definition,
     footnotes: [footnotes_max]Footnote,
@@ -203,7 +203,7 @@ const Parser = struct {
 
     /// Copies bytes into the text buffer, and returns the mutable copy.
     fn text_add(parser: *Parser, bytes: []const u8) []u8 {
-        assert(bytes.len <= source_size_max - parser.text_count);
+        assert(bytes.len <= parser.storage.text.len - parser.text_count);
         const target = parser.storage.text[parser.text_count..][0..bytes.len];
         @memcpy(target, bytes);
         parser.text_count += @intCast(bytes.len);
@@ -630,7 +630,9 @@ const Parser = struct {
         const level = block.heading_level;
         const summary = level == 0;
         parser.event_add(if (summary) .paragraph_start else .{ .heading_start = level });
-        if (block.anchor) |name| parser.event_add(.{ .anchor = name });
+        if (block.anchor) |name| {
+            parser.event_add(.{ .anchor = inline_parser.decode(name, .html) });
+        }
         if (summary) parser.event_add(.strong_start);
         parser.inlines_add(block.content);
         if (summary) parser.event_add(.strong_end);
@@ -711,7 +713,11 @@ const Parser = struct {
                 parser.footnote_definition_count += 1;
             } else if (definition_match(content)) |definition| {
                 if (parser.definition_count == definitions_max) continue;
-                parser.storage.definitions[parser.definition_count] = definition;
+                const destination = parser.text_add(definition.destination);
+                parser.storage.definitions[parser.definition_count] = .{
+                    .label = definition.label,
+                    .destination = inline_parser.decode(destination, .markdown),
+                };
                 parser.definition_count += 1;
             }
         }
@@ -832,7 +838,7 @@ const HtmlBlock = struct {
     content: []u8,
     /// Zero for a summary.
     heading_level: u8,
-    anchor: ?[]const u8,
+    anchor: ?[]u8,
 };
 
 /// Finds the first HTML heading or summary in the text of a paragraph. On its first line, only
