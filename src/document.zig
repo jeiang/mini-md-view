@@ -145,6 +145,7 @@ pub fn current() ?*Document {
 pub fn open(file_path: []const u8, controller: Id) OpenError!void {
     const document = find_path(file_path) orelse try window_open(file_path, "", controller);
     objc.send(void, document.window, "makeKeyAndOrderFront:", .{@as(?Id, null)});
+    session_store();
 }
 
 fn find_path(file_path: []const u8) ?*Document {
@@ -202,6 +203,7 @@ pub fn navigate(document: *Document, file_path: []const u8, fragment: []const u8
     layout_through(document, 0);
     scroll_set(document, -insets.top);
     if (fragment.len > 0) _ = anchor_show(document, fragment);
+    session_store();
 }
 
 /// Goes one step back or forward in the history, to the place in the text that the window left.
@@ -216,6 +218,7 @@ pub fn history_go(document: *Document, direction: history.Direction) LoadError!v
     document.history.move(direction);
     if (!same_file) path_shown(document);
     place_show(document, target.place);
+    session_store();
 }
 
 /// The path of the history entry one step in the direction, or null when there is none.
@@ -235,13 +238,13 @@ pub fn fragment_follow(document: *Document, fragment: []const u8) void {
     document.history.push(document.path());
 }
 
-/// Shows the file of the current history entry from the kept bytes, and makes the watcher, the
-/// recent documents and the stored set follow it. The caller scrolls.
+/// Shows the file of the current history entry from the kept bytes, and makes the watcher and the
+/// recent documents follow it. The caller scrolls, and stores the session once the window is on the
+/// screen: that lays out text, which would leave a new window scrolled below the top.
 fn path_shown(document: *Document) void {
     show(document);
     watch_start(document);
     recent_note(document);
-    session_store();
 }
 
 /// The document whose window has the toolbar.
