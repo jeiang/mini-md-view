@@ -99,6 +99,7 @@ pub const Path = *opaque {};
 
 pub extern "c" fn CGContextSaveGState(context: Context) void;
 pub extern "c" fn CGContextRestoreGState(context: Context) void;
+pub extern "c" fn CGContextGetClipBoundingBox(context: Context) Rect;
 pub extern "c" fn CGContextTranslateCTM(context: Context, x: f64, y: f64) void;
 pub extern "c" fn CGContextScaleCTM(context: Context, x: f64, y: f64) void;
 pub extern "c" fn CGContextBeginPath(context: Context) void;

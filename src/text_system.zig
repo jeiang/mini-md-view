@@ -120,11 +120,7 @@ pub fn code_span_key() Id {
 
 // Layout.
 
-const background_method: objc.Method = .{
-    .name = "drawBackgroundForGlyphRange:atPoint:",
-    .types = "v@:" ++ cocoa.type_range ++ cocoa.type_point,
-    .implementation = &layout_draw_background,
-};
+const draw_types = "v@:" ++ cocoa.type_range ++ cocoa.type_point;
 
 var page_layout_manager_class: ?Id = null;
 
@@ -134,9 +130,11 @@ var page_layout_manager_class: ?Id = null;
 pub fn page_view_new(text: Id, width: f64) Id {
     if (page_layout_manager_class == null) {
         const name = "MdvPageLayoutManager";
-        page_layout_manager_class = objc.class_define(name, "NSLayoutManager", &.{
-            background_method,
-        }, false);
+        page_layout_manager_class = objc.class_define(name, "NSLayoutManager", &.{.{
+            .name = "drawBackgroundForGlyphRange:atPoint:",
+            .types = draw_types,
+            .implementation = &layout_draw_background,
+        }}, false);
     }
     const manager_allocated = objc.send(Id, page_layout_manager_class.?, "alloc", .{});
     const manager = objc.autorelease(objc.send(Id, manager_allocated, "init", .{}));
@@ -159,13 +157,23 @@ pub fn page_view_new(text: Id, width: f64) Id {
 
 var layout_manager_class: ?Id = null;
 
-/// An autoreleased layout manager that draws inline code backgrounds, finds the glyphs of
-/// tall table rows, and places the views of wide tables. It is its own delegate.
+/// An autoreleased layout manager that draws inline code backgrounds, finds the glyphs of tall
+/// table rows, draws only the visible rows, and places the views of wide tables. It is its own
+/// delegate.
 pub fn layout_manager_new() Id {
     if (layout_manager_class == null) {
         const bounding_types = cocoa.type_range ++ "@:" ++ cocoa.type_rect ++ "@";
         layout_manager_class = objc.class_define("MdvLayoutManager", "NSLayoutManager", &.{
-            background_method,
+            .{
+                .name = "drawBackgroundForGlyphRange:atPoint:",
+                .types = draw_types,
+                .implementation = &layout_draw_background_visible,
+            },
+            .{
+                .name = "drawGlyphsForGlyphRange:atPoint:",
+                .types = draw_types,
+                .implementation = &layout_draw_glyphs_visible,
+            },
             .{
                 .name = bounding_name,
                 .types = bounding_types,
@@ -260,29 +268,13 @@ fn layout_glyphs_in_rect(comptime name: [:0]const u8) fn (
                 container,
             });
             const storage = objc.send(?Id, manager, "textStorage", .{}) orelse return result;
-            const length = objc.send(usize, storage, "length", .{});
             for ([2]f64{ rect.origin.y, rect.origin.y + rect.size.height }) |y| {
-                const glyph = objc.send(
-                    usize,
-                    manager,
-                    "glyphIndexForPoint:inTextContainer:fractionOfDistanceThroughGlyph:",
-                    .{ cocoa.Point{ .x = rect.origin.x, .y = y }, container, @as(?*f64, null) },
-                );
-                const character = objc.send(usize, manager, "characterIndexForGlyphAtIndex:", .{
-                    glyph,
-                });
-                if (character >= length) continue;
-                const table = text_table_at(storage, character) orelse continue;
+                const place = table_place(manager, storage, container, y) orelse continue;
                 const characters = objc.send(cocoa.Range, storage, "rangeOfTextTable:atIndex:", .{
-                    table,
-                    character,
+                    place.table,
+                    place.location,
                 });
-                result = range_union(result, objc.send(
-                    cocoa.Range,
-                    manager,
-                    "glyphRangeForCharacterRange:actualCharacterRange:",
-                    .{ characters, @as(?*cocoa.Range, null) },
-                ));
+                result = range_union(result, glyphs_of(manager, characters));
             }
             return result;
         }
@@ -308,12 +300,122 @@ fn text_table_at(storage: Id, location: usize) ?Id {
     return null;
 }
 
+/// A table, and a string position in it.
+const TablePlace = struct { table: Id, location: usize };
+
+/// The table at a height in the text container, if any.
+fn table_place(manager: Id, storage: Id, container: Id, y: f64) ?TablePlace {
+    const glyph = objc.send(
+        usize,
+        manager,
+        "glyphIndexForPoint:inTextContainer:fractionOfDistanceThroughGlyph:",
+        .{ cocoa.Point{ .x = 0, .y = y }, container, @as(?*f64, null) },
+    );
+    const location = objc.send(usize, manager, "characterIndexForGlyphAtIndex:", .{glyph});
+    if (location >= objc.send(usize, storage, "length", .{})) return null;
+    const table = text_table_at(storage, location) orelse return null;
+    return .{ .table = table, .location = location };
+}
+
+fn glyphs_of(manager: Id, characters: cocoa.Range) cocoa.Range {
+    return objc.send(
+        cocoa.Range,
+        manager,
+        "glyphRangeForCharacterRange:actualCharacterRange:",
+        .{ characters, @as(?*cocoa.Range, null) },
+    );
+}
+
+/// The characters of the row at a place in a table, and of the rows above and below it.
+fn table_rows_near(storage: Id, place: TablePlace) ?cocoa.Range {
+    const length = objc.send(usize, storage, "length", .{});
+    var cell: cocoa.Range = undefined;
+    const row = table_row_at(storage, place, &cell) orelse return null;
+    var start = cell.location;
+    var end = cell.location + cell.length;
+    while (start > 0) {
+        const before: TablePlace = .{ .table = place.table, .location = start - 1 };
+        if ((table_row_at(storage, before, &cell) orelse break) < row - 1) break;
+        start = cell.location;
+    }
+    while (end < length) {
+        const after: TablePlace = .{ .table = place.table, .location = end };
+        if ((table_row_at(storage, after, &cell) orelse break) > row + 1) break;
+        end = cell.location + cell.length;
+    }
+    return .{ .location = start, .length = end - start };
+}
+
+/// The row of the cell at a string position, and the characters of the cell. Null when the
+/// position is outside of the table.
+fn table_row_at(storage: Id, place: TablePlace, cell: *cocoa.Range) ?isize {
+    const style = objc.send(?Id, storage, "attribute:atIndex:effectiveRange:", .{
+        cocoa.NSParagraphStyleAttributeName,
+        place.location,
+        cell,
+    }) orelse return null;
+    const blocks = objc.send(Id, style, "textBlocks", .{});
+    const block = objc.send(?Id, blocks, "lastObject", .{}) orelse return null;
+    if (!objc.send(bool, block, "isKindOfClass:", .{objc.class("NSTextTableBlock")})) return null;
+    if (objc.send(Id, block, "table", .{}) != place.table) return null;
+    return objc.send(isize, block, "startingRow", .{});
+}
+
 fn range_union(a: cocoa.Range, b: cocoa.Range) cocoa.Range {
     if (a.length == 0) return b;
     if (b.length == 0) return a;
     const start = @min(a.location, b.location);
     const end = @max(a.location + a.length, b.location + b.length);
     return .{ .location = start, .length = end - start };
+}
+
+/// The glyphs to draw into the current clip area. AppKit asks for all rows of a table that is
+/// visible, and drawing them takes most of a scroll step in a long table.
+fn glyphs_visible(manager: Id, glyphs: cocoa.Range, origin: cocoa.Point) cocoa.Range {
+    if (glyphs.length == 0) return glyphs;
+    const storage = objc.send(?Id, manager, "textStorage", .{}) orelse return glyphs;
+    const container = objc.send(?Id, manager, "textContainerForGlyphAtIndex:effectiveRange:", .{
+        glyphs.location,
+        @as(?*cocoa.Range, null),
+    }) orelse return glyphs;
+    const clip = cocoa.CGContextGetClipBoundingBox(cocoa.context_current());
+    const top = clip.origin.y - origin.y;
+    var start = glyphs.location;
+    var end = glyphs.location + glyphs.length;
+    if (table_place(manager, storage, container, top)) |place| {
+        if (table_rows_near(storage, place)) |rows| {
+            start = @max(start, glyphs_of(manager, rows).location);
+        }
+    }
+    if (table_place(manager, storage, container, top + clip.size.height)) |place| {
+        if (table_rows_near(storage, place)) |rows| {
+            const last = glyphs_of(manager, rows);
+            end = @min(end, last.location + last.length);
+        }
+    }
+    if (start >= end) return glyphs;
+    return .{ .location = start, .length = end - start };
+}
+
+fn layout_draw_glyphs_visible(
+    manager: Id,
+    _: objc.Selector,
+    glyphs: cocoa.Range,
+    origin: cocoa.Point,
+) callconv(.c) void {
+    objc.send_super(void, manager, "NSLayoutManager", "drawGlyphsForGlyphRange:atPoint:", .{
+        glyphs_visible(manager, glyphs, origin),
+        origin,
+    });
+}
+
+fn layout_draw_background_visible(
+    manager: Id,
+    selector: objc.Selector,
+    glyphs: cocoa.Range,
+    origin: cocoa.Point,
+) callconv(.c) void {
+    layout_draw_background(manager, selector, glyphs_visible(manager, glyphs, origin), origin);
 }
 
 fn layout_draw_background(
