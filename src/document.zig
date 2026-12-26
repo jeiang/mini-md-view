@@ -60,6 +60,8 @@ pub const Document = struct {
     outline_selecting: bool,
     /// The last render left out remote images, which were not fetched or not approved.
     remote_missing: bool,
+    /// NSMutableDictionary with the local images that the last render loaded.
+    images: Id,
     /// Width of the text column that the last render fitted tables and images to.
     column_width: f64,
     content: render.Content,
@@ -152,6 +154,7 @@ pub fn open(file_path: []const u8, controller: Id) OpenError!void {
     document.outline_selecting = false;
     document.heading_clicked = null;
     document.remote_missing = false;
+    document.images = objc.retain(objc.new("NSMutableDictionary"));
     window_create(document, controller);
     document.open = true;
     document.modified = file_read(document, cocoa.string(file_path)) catch |err| {
@@ -298,23 +301,8 @@ pub fn close(document: *Document) void {
     objc.release(document.text_view);
     objc.release(document.scroll_view);
     objc.release(document.text_storage);
+    objc.release(document.images);
     _ = objc.autorelease(document.window);
-}
-
-/// The modification time of the file, or of the file that a symbolic link leads to.
-fn file_modified(file_path: Id) ?f64 {
-    const manager = objc.send(Id, objc.class("NSFileManager"), "defaultManager", .{});
-    const attributes = objc.send(
-        ?Id,
-        manager,
-        "attributesOfItemAtPath:error:",
-        .{
-            objc.send(Id, file_path, "stringByResolvingSymlinksInPath", .{}),
-            @as(?*?Id, null),
-        },
-    ) orelse return null;
-    const date = objc.send(?Id, attributes, "fileModificationDate", .{}) orelse return null;
-    return objc.send(f64, date, "timeIntervalSinceReferenceDate", .{});
 }
 
 /// Reloads the document when its file changed on disk. When the new file cannot be shown, the
@@ -322,7 +310,7 @@ fn file_modified(file_path: Id) ?f64 {
 /// change in the directory, so that it goes away once an editor's save completes.
 fn refresh(document: *Document) void {
     assert(document.open);
-    const modified = file_modified(cocoa.string(document.path()));
+    const modified = cocoa.file_modified(cocoa.string(document.path()));
     if (modified == document.modified and document.notice == null) return;
     reload(document) catch |err| {
         document.notice = err;
@@ -452,7 +440,7 @@ pub fn column_update(document: *Document) void {
 /// error, the kept bytes are unchanged.
 fn file_read(document: *Document, file_path: Id) LoadError!f64 {
     assert(document.open);
-    const modified = file_modified(file_path) orelse return error.Unreadable;
+    const modified = cocoa.file_modified(file_path) orelse return error.Unreadable;
     const data = objc.send(
         ?Id,
         objc.class("NSData"),
@@ -494,6 +482,7 @@ fn show(document: *Document) void {
         document.source_buffer[0..document.source_length],
     );
     const remote_missing = objc.new("NSMutableArray");
+    const images = objc.new("NSMutableDictionary");
     const attributed = render.build(parsed.events, &document.content, .{
         .zoom = zoom_level,
         .column_width = document.column_width,
@@ -502,7 +491,9 @@ fn show(document: *Document) void {
         .scratch = &scratch,
         .truncated = parsed.truncated,
         .remote_missing = remote_missing,
+        .images = .{ .last = document.images, .used = images },
     });
+    objc.send(void, document.images, "setDictionary:", .{images});
     // The outline can ask for a row while the text view takes the new text.
     document.heading_level_min = 6;
     for (document.content.headings_slice()) |heading| {
@@ -539,6 +530,7 @@ pub fn print(document: *Document) void {
         .scratch = &scratch,
         .truncated = parsed.truncated,
         .remote_missing = objc.new("NSMutableArray"),
+        .images = .{ .last = document.images, .used = objc.new("NSMutableDictionary") },
     });
     const text_view = text_system.page_view_new(attributed, column_width_readable);
 

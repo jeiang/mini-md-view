@@ -237,3 +237,19 @@ pub fn symbol(name: []const u8) ?Id {
         .{ string(name), @as(?Id, null) },
     );
 }
+
+/// The modification time of the file, or of the file that a symbolic link leads to.
+pub fn file_modified(file_path: Id) ?f64 {
+    const manager = objc.send(Id, objc.class("NSFileManager"), "defaultManager", .{});
+    const attributes = objc.send(
+        ?Id,
+        manager,
+        "attributesOfItemAtPath:error:",
+        .{
+            objc.send(Id, file_path, "stringByResolvingSymlinksInPath", .{}),
+            @as(?*?Id, null),
+        },
+    ) orelse return null;
+    const date = objc.send(?Id, attributes, "fileModificationDate", .{}) orelse return null;
+    return objc.send(f64, date, "timeIntervalSinceReferenceDate", .{});
+}

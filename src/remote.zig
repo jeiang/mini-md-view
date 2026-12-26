@@ -14,6 +14,7 @@ const objc = @import("objc.zig");
 const cocoa = @import("cocoa.zig");
 const address = @import("address.zig");
 const document = @import("document.zig");
+const image_file = @import("image_file.zig");
 const Id = objc.Id;
 const Selector = objc.Selector;
 
@@ -23,8 +24,6 @@ const sources_max = 64;
 const states_max = 512;
 const redirects_max = 5;
 const image_size_max = 16 * 1024 * 1024;
-/// A small file can declare a huge picture, which would take gigabytes to draw.
-const image_pixels_max = 64 * 1024 * 1024;
 const request_timeout_seconds = 30.0;
 const resource_timeout_seconds = 120.0;
 /// Images often arrive close together: one render shows all that came in this time.
@@ -354,19 +353,7 @@ fn image_decode(data: Id) ?Id {
     const allocated = objc.alloc("NSImage");
     const loaded = objc.send(?Id, allocated, "initWithData:", .{data}) orelse return null;
     const decoded = objc.autorelease(loaded);
-    const size = objc.send(cocoa.Size, decoded, "size", .{});
-    if (!(size.width >= 1 and size.height >= 1)) return null;
-    const representations = objc.send(Id, decoded, "representations", .{});
-    for (0..objc.send(usize, representations, "count", .{})) |index| {
-        const representation = objc.send(Id, representations, "objectAtIndex:", .{index});
-        // A vector representation has no pixels, and gives zero here.
-        const wide = objc.send(isize, representation, "pixelsWide", .{});
-        const high = objc.send(isize, representation, "pixelsHigh", .{});
-        if (wide < 0 or high < 0) return null;
-        if (wide > image_pixels_max or high > image_pixels_max) return null;
-        if (wide * high > image_pixels_max) return null;
-    }
-    return decoded;
+    return if (image_file.size_allowed(decoded)) decoded else null;
 }
 
 fn arrived(_: Id, _: Selector, _: ?Id) callconv(.c) void {

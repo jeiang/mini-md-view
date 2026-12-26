@@ -16,6 +16,7 @@ const canvas = @import("canvas.zig");
 const markdown = @import("markdown.zig");
 const mermaid = @import("mermaid.zig");
 const highlight = @import("highlight.zig");
+const image_file = @import("image_file.zig");
 const remote = @import("remote.zig");
 const scene = @import("scene.zig");
 const text_system = @import("text_system.zig");
@@ -113,6 +114,7 @@ pub const Options = struct {
     truncated: bool,
     /// NSMutableArray that receives the URL of every remote image that is not fetched yet.
     remote_missing: Id,
+    images: image_file.Kept,
 };
 
 const Frame = union(enum) {
@@ -1567,11 +1569,7 @@ fn image_load(builder: *Builder, source: []const u8) ?Id {
     if (!objc.send(bool, path, "isAbsolutePath", .{})) {
         path = objc.send(Id, builder.options.directory, "stringByAppendingPathComponent:", .{path});
     }
-    const loaded = objc.send(?Id, objc.alloc("NSImage"), "initWithContentsOfFile:", .{path});
-    const image = objc.autorelease(loaded orelse return null);
-    const size = objc.send(cocoa.Size, image, "size", .{});
-    if (!(size.width >= 1 and size.height >= 1)) return null;
-    return image;
+    return image_file.load(path, builder.options.images);
 }
 
 fn notice_add(builder: *Builder) void {

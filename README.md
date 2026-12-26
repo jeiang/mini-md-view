@@ -92,6 +92,7 @@ tree-sitter and the grammars are in the app bundle, in `Contents/Resources/licen
 | `src/render.zig` | Events to an attributed string for TextKit |
 | `src/text_system.zig` | The TextKit classes that lay out and draw that string |
 | `src/canvas.zig` | Display list to CoreGraphics, as a text attachment |
+| `src/image_file.zig` | Local images, and the size limit of every image |
 | `src/remote.zig`, `src/address.zig` | Remote images: which addresses, approval and fetching |
 | `src/document.zig` | The document pool, windows, loading, reloading and printing |
 | `src/history.zig` | The files and scroll positions that a window showed |
@@ -113,14 +114,15 @@ allocates with malloc, so highlighting has limits of size and time instead.
 | Headings in the sidebar | 2048 |
 | Footnotes | 256 |
 | Back and Forward steps per window | 32 |
-| Remote image | 16 MB, 64 million pixels |
+| Image | 64 million pixels |
+| Remote image | 16 MB |
 | Highlighted code block | 32 KB |
 | Colored spans per code block | 16384 |
 | Highlighting time | 0.1 s per block, 1 s per document |
 
 A file over 4 MB does not open. Past the other limits the viewer degrades: deeper nesting is
-shown as plain text, a code block is shown without colors, and a diagram or the tail of a
-document that does not fit is replaced by a notice.
+shown as plain text, a code block is shown without colors, an image is shown as its alternative
+text, and a diagram or the tail of a document that does not fit is replaced by a notice.
 
 ## License
 

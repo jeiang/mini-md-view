@@ -33,6 +33,7 @@ pub fn main(init: std.process.Init) !void {
 
 fn measure(out: *std.Io.Writer, path: []const u8, source: []const u8) !void {
     const directory = cocoa.string(std.fs.path.dirname(path) orelse ".");
+    const images = objc.new("NSMutableDictionary");
     var parse_costs: [runs]harness.Cost = undefined;
     var build_costs: [runs]harness.Cost = undefined;
     var layout_costs: [runs]harness.Cost = undefined;
@@ -52,6 +53,7 @@ fn measure(out: *std.Io.Writer, path: []const u8, source: []const u8) !void {
             .scratch = &scratch,
             .truncated = parsed.truncated,
             .remote_missing = objc.new("NSMutableArray"),
+            .images = .{ .last = images, .used = images },
         });
         build_cost.* = build_start.stop();
 
