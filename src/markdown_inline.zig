@@ -771,16 +771,20 @@ fn whitespace_skip(text: []const u8, start: u32) u32 {
     return cursor;
 }
 
-/// Markdown has entities and escapes. HTML has only entities.
-const Syntax = enum { markdown, html };
+/// Markdown has entities and escapes. HTML has only entities. Mermaid also writes `#quot;` for
+/// `&quot;` and `#35;` for `&#35;`.
+const Syntax = enum { markdown, html, mermaid };
 
-/// Decodes an address or a name in place.
+/// Decodes an address, a name, or a label in place.
 pub fn decode(bytes: []u8, syntax: Syntax) []u8 {
     var read: usize = 0;
     var write: usize = 0;
     while (read < bytes.len) : (write += 1) {
         var buffer: [4]u8 = undefined;
-        if (entity_match(bytes[read..], &buffer)) |entity| {
+        const rest = bytes[read..];
+        const match = entity_match(rest, &buffer) orelse
+            if (syntax == .mermaid) entity_match_mermaid(rest, &buffer) else null;
+        if (match) |entity| {
             @memcpy(bytes[write..][0..entity.value.len], entity.value);
             write += entity.value.len - 1;
             read += entity.size;
@@ -799,15 +803,25 @@ pub fn decode(bytes: []u8, syntax: Syntax) []u8 {
 
 const Entity = struct {
     value: []const u8,
-    /// Bytes from `&` to `;`.
+    /// Bytes from the first one to `;`.
     size: u32,
 };
 
 fn entity_match(bytes: []const u8, buffer: *[4]u8) ?Entity {
     if (bytes[0] != '&') return null;
+    return entity_match_name(bytes, 1, buffer);
+}
+
+fn entity_match_mermaid(bytes: []const u8, buffer: *[4]u8) ?Entity {
+    if (bytes[0] != '#') return null;
+    const number = bytes.len > 1 and std.ascii.isDigit(bytes[1]);
+    return entity_match_name(bytes, if (number) 0 else 1, buffer);
+}
+
+fn entity_match_name(bytes: []const u8, name_start: u32, buffer: *[4]u8) ?Entity {
     const window = bytes[0..@min(bytes.len, entity_size_max)];
     const close: u32 = @intCast(std.mem.indexOfScalar(u8, window, ';') orelse return null);
-    const value = entity_decode(window[1..close], buffer) orelse return null;
+    const value = entity_decode(window[name_start..close], buffer) orelse return null;
     assert(value.len <= close + 1);
     return .{ .value = value, .size = close + 1 };
 }
