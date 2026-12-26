@@ -198,6 +198,9 @@ const Builder = struct {
     link: ?Id = null,
     /// Nesting depth inside an image that was loaded: its alternative text is not shown.
     image_hidden_depth: u32 = 0,
+    /// The last image that was loaded, and its alternative text.
+    image_attachment: Id = undefined,
+    image_text: Id = undefined,
     /// The alternative text of an image that was not loaded links to the image source.
     image_link: bool = false,
     /// The string length after the last paragraph, which a footnote back link can join.
@@ -599,12 +602,20 @@ const Builder = struct {
             cocoa.color("controlAccentColor")
         else
             cocoa.color("tertiaryLabelColor");
-        const configuration = objc.send(
+        const configuration_class = objc.class("NSImageSymbolConfiguration");
+        const colored = objc.send(
             Id,
-            objc.class("NSImageSymbolConfiguration"),
+            configuration_class,
             "configurationWithHierarchicalColor:",
             .{tint},
         );
+        const weight_regular: f64 = 0;
+        const sized = objc.send(Id, configuration_class, "configurationWithPointSize:weight:", .{
+            builder.scaled(size_body),
+            weight_regular,
+        });
+        const configuration =
+            objc.send(Id, colored, "configurationByApplyingConfiguration:", .{sized});
         const tinted = objc.send(
             ?Id,
             image,
@@ -612,9 +623,10 @@ const Builder = struct {
             .{configuration},
         ) orelse image;
         const side = builder.scaled(size_body * 1.05);
-        const attachment = objc.new("NSTextAttachment");
-        objc.send(void, attachment, "setImage:", .{tinted});
-        objc.send(void, attachment, "setBounds:", .{cocoa.Rect.init(0, -side * 0.2, side, side)});
+        const bounds = cocoa.Rect.init(0, -side * 0.2, side, side);
+        const attachment = text_system.image_attachment_new(tinted, bounds);
+        const label = cocoa.string(if (checked) "checked" else "not checked");
+        text_system.image_label_set(attachment, label);
         builder.attachment_append(attachment, marker_attributes);
     }
 
@@ -1482,9 +1494,14 @@ fn table_scroll_wrap(builder: *Builder, width: f64) void {
     const image = objc.autorelease(objc.send(Id, objc.alloc("NSImage"), "initWithSize:", .{
         cocoa.Size{ .width = 1, .height = height },
     }));
-    const attachment = objc.new("NSTextAttachment");
-    objc.send(void, attachment, "setImage:", .{image});
-    objc.send(void, attachment, "setBounds:", .{cocoa.Rect.init(0, 0, 1, height)});
+    const bounds = cocoa.Rect.init(0, 0, 1, height);
+    const attachment = text_system.image_attachment_new(image, bounds);
+    text_system.image_label_set(
+        attachment,
+        objc.send(Id, cocoa.string("Table: "), "stringByAppendingString:", .{
+            objc.send(Id, table_text, "string", .{}),
+        }),
+    );
     const style = objc.new("NSMutableParagraphStyle");
     objc.send(void, style, "setFirstLineHeadIndent:", .{builder.indent()});
     objc.send(void, style, "setHeadIndent:", .{builder.indent()});
@@ -1593,13 +1610,34 @@ fn image_begin(builder: *Builder, image_event: markdown.Image) void {
     // At a high zoom, the margin of 80 can exceed the width of a narrow pane.
     const width_max = @max(64, builder.options.column_width - builder.scaled(80));
     const scale = @min(1, width_max / size.width);
-    const attachment = objc.new("NSTextAttachment");
-    objc.send(void, attachment, "setImage:", .{image});
-    objc.send(void, attachment, "setBounds:", .{
-        cocoa.Rect.init(0, 0, @floor(size.width * scale), @floor(size.height * scale)),
-    });
-    builder.attachment_append(attachment, builder.attributes(builder.style_current()));
+    const bounds = cocoa.Rect.init(0, 0, @floor(size.width * scale), @floor(size.height * scale));
+    builder.image_attachment = text_system.image_attachment_new(image, bounds);
+    builder.image_text = objc.new("NSMutableString");
+    builder.attachment_append(
+        builder.image_attachment,
+        builder.attributes(builder.style_current()),
+    );
     builder.image_hidden_depth = 1;
+}
+
+/// Collects the alternative text of a loaded image, including images nested in it, for VoiceOver.
+fn image_text_collect(builder: *Builder, event: markdown.Event) void {
+    assert(builder.image_hidden_depth > 0);
+    const text = switch (event) {
+        .text, .code => |bytes| cocoa.string(bytes),
+        .soft_break, .hard_break => cocoa.string(" "),
+        .image_start => {
+            builder.image_hidden_depth += 1;
+            return;
+        },
+        .image_end => {
+            builder.image_hidden_depth -= 1;
+            if (builder.image_hidden_depth > 0) return;
+            return text_system.image_label_set(builder.image_attachment, builder.image_text);
+        },
+        else => return,
+    };
+    objc.send(void, builder.image_text, "appendString:", .{text});
 }
 
 /// Loads an image from a local file, or takes a remote image that was fetched before. The
@@ -1661,12 +1699,10 @@ pub fn build(events: []const markdown.Event, content: *Content, options: Options
     objc.send(void, builder.storage, "beginEditing", .{});
     for (events) |event| {
         if (builder.image_hidden_depth > 0) {
-            // Skip the alternative text of a loaded image, including images nested in it.
-            if (event == .image_start) builder.image_hidden_depth += 1;
-            if (event == .image_end) builder.image_hidden_depth -= 1;
-            continue;
+            image_text_collect(&builder, event);
+        } else {
+            event_apply(&builder, event);
         }
-        event_apply(&builder, event);
     }
     assert(builder.frame_count == 0);
     assert(builder.code_mode == .none);

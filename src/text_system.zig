@@ -570,6 +570,62 @@ fn code_span_space(string: Id, index: usize) bool {
     return character == ' ' or character == '\t' or character == 0xA0;
 }
 
+// Images. VoiceOver finds the cell of an attachment, but not the image of one without a cell.
+
+var image_cell_class: ?Id = null;
+
+/// An autoreleased attachment that shows the image. The bounds are relative to the baseline.
+pub fn image_attachment_new(image: Id, bounds: cocoa.Rect) Id {
+    if (image_cell_class == null) {
+        image_cell_class = objc.class_define("MdvImageCell", "NSTextAttachmentCell", &.{
+            .{
+                .name = "cellFrameForTextContainer:proposedLineFragment:glyphPosition:" ++
+                    "characterIndex:",
+                .types = cocoa.type_rect ++ "@:@" ++ cocoa.type_rect ++ cocoa.type_point ++ "Q",
+                .implementation = &image_cell_frame,
+            },
+            .{
+                .name = "drawWithFrame:inView:",
+                .types = "v@:" ++ cocoa.type_rect ++ "@",
+                .implementation = &image_cell_draw,
+            },
+            .{ .name = "wantsToTrackMouse", .types = "B@:", .implementation = &image_cell_tracks },
+        }, false);
+    }
+    const allocated = objc.send(Id, image_cell_class.?, "alloc", .{});
+    const cell = objc.autorelease(objc.send(Id, allocated, "initImageCell:", .{image}));
+    const attachment = objc.new("NSTextAttachment");
+    objc.send(void, attachment, "setAttachmentCell:", .{cell});
+    objc.send(void, attachment, "setBounds:", .{bounds});
+    return attachment;
+}
+
+/// Sets what VoiceOver reads for an image.
+pub fn image_label_set(attachment: Id, label: Id) void {
+    const cell = objc.send(Id, attachment, "attachmentCell", .{});
+    objc.send(void, cell, "setAccessibilityLabel:", .{label});
+}
+
+fn image_cell_frame(
+    cell: Id,
+    _: objc.Selector,
+    _: ?Id,
+    _: cocoa.Rect,
+    _: cocoa.Point,
+    _: usize,
+) callconv(.c) cocoa.Rect {
+    return objc.send(cocoa.Rect, objc.send(Id, cell, "attachment", .{}), "bounds", .{});
+}
+
+fn image_cell_draw(cell: Id, _: objc.Selector, frame: cocoa.Rect, _: ?Id) callconv(.c) void {
+    objc.send(void, objc.send(Id, cell, "image", .{}), "drawInRect:", .{frame});
+}
+
+/// A click on an image follows its link.
+fn image_cell_tracks(_: Id, _: objc.Selector) callconv(.c) bool {
+    return false;
+}
+
 // Text views.
 
 var text_view_class: ?Id = null;
@@ -606,6 +662,7 @@ fn selection_write(view: Id, _: objc.Selector, pasteboard: Id, types: Id) callco
             }),
         });
         tables_insert(text, start);
+        images_insert(text, start);
         const end = objc.send(usize, text, "length", .{});
         objc.send(void, ranges, "addObject:", .{
             objc.send(Id, objc.class("NSValue"), "valueWithRange:", .{
@@ -642,6 +699,33 @@ fn tables_insert(text: Id, start: usize) void {
         objc.send(void, text, "replaceCharactersInRange:withAttributedString:", .{
             run,
             objc.send(Id, table_text_view, "textStorage", .{}),
+        });
+    }
+}
+
+/// Gives the attachments from a string position on their images back. A copy leaves out what a cell
+/// draws.
+fn images_insert(text: Id, start: usize) void {
+    const class = image_cell_class orelse return;
+    const end = objc.send(usize, text, "length", .{});
+    var index = start;
+    while (index < end) {
+        var run: cocoa.Range = undefined;
+        const found = objc.send(?Id, text, "attribute:atIndex:effectiveRange:", .{
+            cocoa.NSAttachmentAttributeName,
+            index,
+            &run,
+        });
+        index = run.location + run.length;
+        const cell = objc.send(?Id, found orelse continue, "attachmentCell", .{}) orelse continue;
+        if (!objc.send(bool, cell, "isKindOfClass:", .{class})) continue;
+        const attachment = objc.new("NSTextAttachment");
+        objc.send(void, attachment, "setImage:", .{objc.send(Id, cell, "image", .{})});
+        objc.send(void, attachment, "setBounds:", .{objc.send(cocoa.Rect, found.?, "bounds", .{})});
+        objc.send(void, text, "addAttribute:value:range:", .{
+            cocoa.NSAttachmentAttributeName,
+            attachment,
+            run,
         });
     }
 }

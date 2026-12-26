@@ -63,6 +63,8 @@ gives the Liquid Glass design only to such binaries. The flake provides that SDK
   files show them in the same window, and web and mail links go to the default application. A
   link to any other local file shows the file in Finder and does not open it, so a document
   cannot run a script with one click.
+- VoiceOver reads the alternative text of an image, the texts in a diagram, the state of a check box
+  in a task list, and the text of a table that scrolls sideways.
 - Back and Forward (Go menu, Command-[ and Command-], or the toolbar) return to the files and
   scroll positions that a window showed. Each window keeps its last 32 steps.
 - Loads an image from the network only after you approve it. A document with `https` images

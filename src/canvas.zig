@@ -479,6 +479,17 @@ fn cell_tracks_mouse(_: Id, _: objc.Selector) callconv(.c) bool {
     return false;
 }
 
+/// What VoiceOver reads for a diagram: its texts, in the order in which they are drawn.
+fn cell_label(cell: Id, _: objc.Selector) callconv(.c) Id {
+    const texts = objc.new("NSMutableArray");
+    for (cell_diagram(cell).scene.commands_slice()) |command| {
+        if (command != .text) continue;
+        objc.send(void, texts, "addObject:", .{cocoa.string(command.text.bytes)});
+    }
+    const joined = objc.send(Id, texts, "componentsJoinedByString:", .{cocoa.string(", ")});
+    return objc.send(Id, cocoa.string("Diagram: "), "stringByAppendingString:", .{joined});
+}
+
 var cell_class: ?Id = null;
 
 fn cell_class_get() Id {
@@ -498,6 +509,7 @@ fn cell_class_get() Id {
             .implementation = &cell_draw,
         },
         .{ .name = "wantsToTrackMouse", .types = "B@:", .implementation = &cell_tracks_mouse },
+        .{ .name = "accessibilityLabel", .types = "@@:", .implementation = &cell_label },
     }, true);
     return cell_class.?;
 }
@@ -510,6 +522,7 @@ pub fn attachment_string(diagram: *const Diagram) Id {
     const cell_allocated = objc.send(Id, cell_class_get(), "alloc", .{});
     const cell = objc.autorelease(objc.send(Id, cell_allocated, "init", .{}));
     objc.payload_set(cell, @constCast(diagram));
+    objc.send(void, cell, "setAccessibilityRole:", .{cocoa.NSAccessibilityImageRole});
     const attachment = objc.new("NSTextAttachment");
     objc.send(void, attachment, "setAttachmentCell:", .{cell});
     return objc.send(
