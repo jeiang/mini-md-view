@@ -56,8 +56,9 @@ gives the Liquid Glass design only to such binaries. The flake provides that SDK
   not change the pages.
 - View > Full Width makes the text column as wide as the window, so that there is less to scroll.
   It applies to every window, and the viewer remembers it.
-- A table too wide for the text column scrolls sideways on its own. Find and selection in the
-  document do not reach into such a table. On paper, its columns get narrower instead.
+- A table too wide for the text column scrolls sideways on its own. Copying the text around such a
+  table copies the table too, but Find does not reach into it. On paper, its columns get narrower
+  instead.
 - Links to headings, by the names that GitHub gives them, scroll there. Links to other Markdown
   files show them in the same window, and web and mail links go to the default application. A
   link to any other local file shows the file in Finder and does not open it, so a document

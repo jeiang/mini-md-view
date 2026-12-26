@@ -1,7 +1,7 @@
 //! The text system of a window: the TextKit classes that lay out and draw the attributed string
 //! of `render.zig`. They are a text container with room for every line, a layout manager that
 //! draws inline code and finds the glyphs of tall table rows, text blocks that draw their own
-//! background, and the scroll views of wide tables.
+//! background, the scroll views of wide tables, and a text view that copies those tables too.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -568,6 +568,82 @@ fn code_span_draw(manager: Id, storage: Id, run: cocoa.Range, fill: Id, origin: 
 fn code_span_space(string: Id, index: usize) bool {
     const character = objc.send(u16, string, "characterAtIndex:", .{index});
     return character == ' ' or character == '\t' or character == 0xA0;
+}
+
+// Text views.
+
+var text_view_class: ?Id = null;
+
+/// A text view that copies the wide tables in its selection too. The caller owns it.
+pub fn text_view_new(frame: cocoa.Rect, container: Id) Id {
+    if (text_view_class == null) {
+        text_view_class = objc.class_define("MdvTextView", "NSTextView", &.{.{
+            .name = selection_write_name,
+            .types = "B@:@@",
+            .implementation = &selection_write,
+        }}, false);
+    }
+    const allocated = objc.send(Id, text_view_class.?, "alloc", .{});
+    return objc.send(Id, allocated, "initWithFrame:textContainer:", .{ frame, container });
+}
+
+const selection_write_name = "writeSelectionToPasteboard:types:";
+
+/// Copies the selection, with the text of a wide table in place of its placeholder. Another text
+/// view gets that text, because it knows how to write each type.
+fn selection_write(view: Id, _: objc.Selector, pasteboard: Id, types: Id) callconv(.c) bool {
+    const storage = objc.send(Id, view, "textStorage", .{});
+    const selected = objc.send(Id, view, "selectedRanges", .{});
+    const writer = objc.new("NSTextView");
+    const text = objc.send(Id, writer, "textStorage", .{});
+    const ranges = objc.new("NSMutableArray");
+    for (0..objc.send(usize, selected, "count", .{})) |index| {
+        const value = objc.send(Id, selected, "objectAtIndex:", .{index});
+        const start = objc.send(usize, text, "length", .{});
+        objc.send(void, text, "appendAttributedString:", .{
+            objc.send(Id, storage, "attributedSubstringFromRange:", .{
+                objc.send(cocoa.Range, value, "rangeValue", .{}),
+            }),
+        });
+        tables_insert(text, start);
+        const end = objc.send(usize, text, "length", .{});
+        objc.send(void, ranges, "addObject:", .{
+            objc.send(Id, objc.class("NSValue"), "valueWithRange:", .{
+                cocoa.Range{ .location = start, .length = end - start },
+            }),
+        });
+        // Ranges that touch would become one.
+        const newline = objc.autorelease(objc.send(
+            Id,
+            objc.alloc("NSAttributedString"),
+            "initWithString:",
+            .{cocoa.string("\n")},
+        ));
+        objc.send(void, text, "appendAttributedString:", .{newline});
+    }
+    objc.send(void, writer, "setSelectedRanges:", .{ranges});
+    return objc.send(bool, writer, selection_write_name, .{ pasteboard, types });
+}
+
+/// Replaces the placeholders of wide tables from a string position on, the last one first, so
+/// that the positions of the others stay.
+fn tables_insert(text: Id, start: usize) void {
+    var end = objc.send(usize, text, "length", .{});
+    while (end > start) {
+        var run: cocoa.Range = undefined;
+        const found = objc.send(?Id, text, "attribute:atIndex:longestEffectiveRange:inRange:", .{
+            table_view_key(),
+            end - 1,
+            &run,
+            cocoa.Range{ .location = start, .length = end - start },
+        });
+        end = run.location;
+        const table_text_view = objc.send(Id, found orelse continue, "documentView", .{});
+        objc.send(void, text, "replaceCharactersInRange:withAttributedString:", .{
+            run,
+            objc.send(Id, table_text_view, "textStorage", .{}),
+        });
+    }
 }
 
 // Wide tables.

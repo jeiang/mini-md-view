@@ -1186,12 +1186,7 @@ fn content_create(document: *Document, controller: Id) Id {
     objc.send(void, container, "setWidthTracksTextView:", .{true});
     objc.send(void, layout_manager, "addTextContainer:", .{container});
 
-    const text_view = objc.send(
-        Id,
-        objc.alloc("NSTextView"),
-        "initWithFrame:textContainer:",
-        .{ frame, container },
-    );
+    const text_view = text_system.text_view_new(frame, container);
     const autoresizing_width: usize = 2;
     objc.send(void, text_view, "setEditable:", .{false});
     objc.send(void, text_view, "setSelectable:", .{true});
