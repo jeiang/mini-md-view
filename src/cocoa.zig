@@ -145,6 +145,21 @@ pub extern "c" fn CGPathCreateWithRoundedRect(
 ) Path;
 pub extern "c" fn CGPathRelease(path: Path) void;
 
+pub extern "c" fn CTFontGetGlyphsForCharacters(
+    font: Id,
+    characters: [*]const u16,
+    glyphs: [*]u16,
+    count: isize,
+) bool;
+/// Returns the sum of the advances.
+pub extern "c" fn CTFontGetAdvancesForGlyphs(
+    font: Id,
+    orientation: u32,
+    glyphs: [*]const u16,
+    advances: ?[*]Size,
+    count: isize,
+) f64;
+
 /// The CoreGraphics context that AppKit is currently drawing into.
 pub fn context_current() Context {
     const graphics = objc.send(?Id, objc.class("NSGraphicsContext"), "currentContext", .{});

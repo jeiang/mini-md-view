@@ -133,6 +133,10 @@ const font_size_code_block = 7;
 const font_size_tiny = 8;
 const font_size_note = 9;
 
+/// Bold, italic, and code or a footnote number.
+const cell_fonts_max = 2 * 2 * 3;
+const AsciiWidths = [127 - ' ']f64;
+
 const CodeMode = enum { none, text, mermaid };
 
 const Builder = struct {
@@ -189,6 +193,10 @@ const Builder = struct {
     table_start: usize = 0,
     table_cells: [table_cells_max]Id = undefined,
     table_cell_count: u32 = 0,
+    /// The fonts of the cells, for estimates of text widths.
+    cell_fonts: [cell_fonts_max]Id = undefined,
+    cell_font_widths: [cell_fonts_max]AsciiWidths = undefined,
+    cell_font_count: u32 = 0,
 
     fn scaled(builder: *const Builder, value: f64) f64 {
         assert(builder.options.zoom > 0);
@@ -554,6 +562,10 @@ const Builder = struct {
 
 fn dictionary_set(dictionary: Id, key: Id, value: Id) void {
     objc.send(void, dictionary, "setObject:forKey:", .{ value, key });
+}
+
+fn dictionary_get(dictionary: Id, key: Id) ?Id {
+    return objc.send(?Id, dictionary, "objectForKey:", .{key});
 }
 
 fn tab_stop(alignment: cocoa.TextAlignment, location: f64) Id {
@@ -1111,14 +1123,7 @@ fn cell_end(builder: *Builder, cell_align: markdown.Align) void {
         .location = builder.paragraph_start,
         .length = builder.length() - builder.paragraph_start,
     };
-    if (text_range.length > 0) {
-        const text = objc.send(Id, builder.storage, "attributedSubstringFromRange:", .{text_range});
-        const width = objc.send(cocoa.Size, text, "size", .{}).width;
-        const slot = &builder.table_widths[builder.table_column];
-        slot.* = @max(slot.*, width);
-        const word_slot = &builder.table_word_widths[builder.table_column];
-        word_slot.* = @max(word_slot.*, word_width_max(text));
-    }
+    if (text_range.length > 0) cell_measure(builder, text_range);
     builder.paragraph_end(.{
         .alignment = switch (cell_align) {
             .default => .natural,
@@ -1130,6 +1135,86 @@ fn cell_end(builder: *Builder, cell_align: markdown.Align) void {
     });
     _ = builder.frame_pop();
     builder.table_column += 1;
+}
+
+/// Makes the column as wide as the cell's text. Measuring is slow, so it is left out for a text
+/// that is surely narrower than one above it.
+fn cell_measure(builder: *Builder, range: cocoa.Range) void {
+    const text = objc.send(Id, builder.storage, "attributedSubstringFromRange:", .{range});
+    const estimate = text_estimate(builder, text);
+    // Kerning can make a text wider than its characters.
+    const margin = builder.scaled(4);
+    const width = &builder.table_widths[builder.table_column];
+    if (estimate.text * 1.05 + margin >= width.*) {
+        width.* = @max(width.*, objc.send(cocoa.Size, text, "size", .{}).width);
+    }
+    const word_width = &builder.table_word_widths[builder.table_column];
+    if (estimate.word * 1.05 + margin >= word_width.*) {
+        word_width.* = @max(word_width.*, word_width_max(text));
+    }
+}
+
+/// The widths of a text and of its widest word.
+const Estimate = struct { text: f64 = 0, word: f64 = 0 };
+
+/// Adds up the widths of the characters. A text with other characters than ASCII has no
+/// estimate, because they can come from another font.
+fn text_estimate(builder: *Builder, text: Id) Estimate {
+    const unknown: Estimate = .{ .text = std.math.inf(f64), .word = std.math.inf(f64) };
+    var characters: [1024]u16 = undefined;
+    const length = objc.send(usize, text, "length", .{});
+    if (length > characters.len) return unknown;
+    objc.send(void, objc.send(Id, text, "string", .{}), "getCharacters:range:", .{
+        @as([*]u16, &characters), cocoa.Range{ .location = 0, .length = length },
+    });
+    var widest: Estimate = .{};
+    var line: Estimate = .{};
+    var run: cocoa.Range = .{ .location = 0, .length = 0 };
+    while (run.location + run.length < length) {
+        const start = run.location + run.length;
+        const styles = objc.send(Id, text, "attributesAtIndex:effectiveRange:", .{ start, &run });
+        const widths = ascii_widths(builder, dictionary_get(styles, cocoa.NSFontAttributeName).?);
+        const kerned = dictionary_get(styles, cocoa.NSKernAttributeName) != null;
+        const kern: f64 = if (kerned) text_system.code_span_padding else 0;
+        for (characters[start .. run.location + run.length]) |character| switch (character) {
+            ' '...'~' => {
+                const width = widths[character - ' '] + kern;
+                line.text += width;
+                line.word = if (character == ' ') 0 else line.word + width;
+                widest.text = @max(widest.text, line.text);
+                widest.word = @max(widest.word, line.word);
+                if (character == '-' or character == '/') line.word = 0;
+            },
+            0x2028 => line = .{},
+            else => return unknown,
+        };
+    }
+    return widest;
+}
+
+/// The widths of the printable ASCII characters in a font that a cell uses.
+fn ascii_widths(builder: *Builder, font: Id) *const AsciiWidths {
+    for (builder.cell_fonts[0..builder.cell_font_count], 0..) |known, index| {
+        if (known == font) return &builder.cell_font_widths[index];
+    }
+    const index = builder.cell_font_count;
+    assert(index < cell_fonts_max);
+    builder.cell_font_count += 1;
+    builder.cell_fonts[index] = font;
+    const widths = &builder.cell_font_widths[index];
+    for (widths, ' '..) |*width, character| {
+        var glyph: u16 = 0;
+        _ = cocoa.CTFontGetGlyphsForCharacters(font, &.{@intCast(character)}, @ptrCast(&glyph), 1);
+        const orientation_default: u32 = 0;
+        width.* = cocoa.CTFontGetAdvancesForGlyphs(
+            font,
+            orientation_default,
+            @ptrCast(&glyph),
+            null,
+            1,
+        );
+    }
+    return widths;
 }
 
 /// The width of the widest word in the text, which a column cannot be narrower than without
