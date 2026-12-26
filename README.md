@@ -41,8 +41,9 @@ gives the Liquid Glass design only to such binaries. The flake provides that SDK
   drop on a window. File > Open Recent lists the documents that you opened last.
 - Shows up to 8 documents, each in its own window. Started without a file, it opens the documents
   that were open when it quit, with the same windows and scroll positions.
-- Reloads a document when its file changes on disk, and keeps the scroll position. When the new
-  file cannot be shown, the old content stays and the window subtitle says why.
+- Reloads a document when its file changes on disk, and keeps the scroll position and the
+  selection. When the new file cannot be shown, the old content stays and the window subtitle says
+  why.
 - Lists the headings in a sidebar. Select one to go to it. As you scroll, the sidebar selects the
   heading of the section at the top of the window.
 - Follows the system appearance and accent color.

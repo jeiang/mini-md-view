@@ -508,7 +508,7 @@ pub fn reload(document: *Document) LoadError!void {
     document.modified = try file_read(document, cocoa.string(document.path()));
     const scroll = scroll_get(document);
     const location = location_top(document);
-    show(document);
+    show_again(document);
     layout_through(document, location);
     scroll_set(document, scroll);
 }
@@ -518,8 +518,46 @@ pub fn reload(document: *Document) LoadError!void {
 pub fn rerender(document: *Document) void {
     assert(document.open);
     const place = place_get(document);
-    show(document);
+    show_again(document);
     place_show(document, place);
+}
+
+/// Shows the kept bytes of the same file. The selected text stays selected when it is still there.
+fn show_again(document: *Document) void {
+    const selected = objc.send(cocoa.Range, document.text_view, "selectedRange", .{});
+    if (selected.length == 0) return show(document);
+    const string = objc.send(Id, document.text_storage, "string", .{});
+    const text = objc.send(Id, string, "substringWithRange:", .{selected});
+    const heading = heading_above(document, selected.location);
+    const distance = selected.location - heading_location(document, heading);
+    show(document);
+    const length = objc.send(usize, document.text_storage, "length", .{});
+    const location = @min(length, heading_location(document, heading) + distance);
+    const range = text_near(document, text, location) orelse return;
+    objc.send(void, document.text_view, "setSelectedRange:", .{range});
+}
+
+/// The occurrence of the text that starts closest to a string position.
+fn text_near(document: *const Document, text: Id, location: usize) ?cocoa.Range {
+    const search_literal: usize = 2;
+    const search_backwards: usize = 4;
+    const string = objc.send(Id, document.text_storage, "string", .{});
+    const length = objc.send(usize, string, "length", .{});
+    const size = objc.send(usize, text, "length", .{});
+    const after = objc.send(cocoa.Range, string, "rangeOfString:options:range:", .{
+        text,
+        search_literal,
+        cocoa.Range{ .location = location, .length = length - location },
+    });
+    if (after.length > 0 and after.location == location) return after;
+    const before = objc.send(cocoa.Range, string, "rangeOfString:options:range:", .{
+        text,
+        search_literal | search_backwards,
+        cocoa.Range{ .location = 0, .length = @min(length, location + size) },
+    });
+    if (before.length == 0) return if (after.length == 0) null else after;
+    if (after.length == 0) return before;
+    return if (after.location - location < location - before.location) after else before;
 }
 
 /// Shows the images that arrived, in every document that waits for remote images.
@@ -861,9 +899,13 @@ pub fn outline_follow(document: *Document) void {
 
 /// The last heading at or above the top of the visible text, or null when there is none.
 fn heading_top(document: *Document) ?u32 {
+    if (document.content.heading_count == 0) return null;
+    return heading_above(document, location_top(document));
+}
+
+/// The last heading at or before a string position, or null when there is none.
+fn heading_above(document: *const Document, location: usize) ?u32 {
     const headings = document.content.headings_slice();
-    if (headings.len == 0) return null;
-    const location = location_top(document);
     const count = std.sort.partitionPoint(render.Heading, headings, location, heading_before);
     if (count == 0) return null;
     return @intCast(count - 1);
