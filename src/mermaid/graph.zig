@@ -2124,6 +2124,8 @@ pub fn unquote(text: []const u8) []const u8 {
 pub const Statements = struct {
     source: []const u8,
     index: usize = 0,
+    /// Whether brackets and bars enclose text too, as in flowcharts.
+    bracketed: bool = false,
 
     pub fn next(statements: *Statements) ?[]const u8 {
         var steps: u32 = 0;
@@ -2132,9 +2134,18 @@ pub const Statements = struct {
             const rest = statements.source[statements.index..];
             var end: usize = 0;
             var quoted = false;
+            var barred = false;
+            var depth: u32 = 0;
             while (end < rest.len and rest[end] != '\n') : (end += 1) {
                 if (rest[end] == '"') quoted = !quoted;
-                if (rest[end] == ';' and !quoted) break;
+                if (quoted) continue;
+                if (statements.bracketed) switch (rest[end]) {
+                    '[', '(', '{' => depth += 1,
+                    ']', ')', '}' => depth -|= 1,
+                    '|' => barred = !barred,
+                    else => {},
+                };
+                if (rest[end] == ';' and depth == 0 and !barred) break;
             }
             statements.index += @min(end + 1, rest.len);
             const statement = std.mem.trim(u8, rest[0..end], " \t\r");

@@ -95,7 +95,7 @@ const Parser = struct {
     }
 
     fn parse(parser: *Parser, source: []const u8) Error!void {
-        var statements: graph_module.Statements = .{ .source = source };
+        var statements: graph_module.Statements = .{ .source = source, .bracketed = true };
         const header = statements.next() orelse return error.Syntax;
         try parser.header_parse(header);
         var count: u32 = 0;
@@ -378,8 +378,8 @@ fn link_parse(cursor: *Cursor) Error!Link {
     const opener = std.mem.eql(u8, body, "--") or std.mem.eql(u8, body, "==") or
         std.mem.eql(u8, body, "-.");
     const head_end = head_end_parse(cursor);
-    if (opener and head_end == .none and (cursor.peek() == ' ' or cursor.peek() == '\t')) {
-        return link_text_parse(cursor, body, link.head_start);
+    if (opener and head_end == .none) {
+        if (try link_text_parse(cursor, body, link.head_start)) |labeled| return labeled;
     }
     link.head_end = head_end;
     try link_classify(&link, body);
@@ -434,13 +434,13 @@ fn link_classify(link: *Link, body: []const u8) Error!void {
     link.length = @max(1, @min(link.length, graph_module.edge_length_max));
 }
 
-/// Parses the rest of `-- text -->`: the text runs until the closing link token.
-fn link_text_parse(cursor: *Cursor, opener: []const u8, head_start: scene.Head) Error!Link {
+/// Parses the rest of `-- text -->`: the text runs until the closing link token. Without that
+/// token, the opener is a link of its own.
+fn link_text_parse(cursor: *Cursor, opener: []const u8, head_start: scene.Head) Error!?Link {
     const close_token: []const u8 =
         if (opener[0] == '=') "==" else if (opener[1] == '.') ".-" else "--";
     const text_start = cursor.index;
-    const close = std.mem.findPos(u8, cursor.text, text_start, close_token) orelse
-        return error.Syntax;
+    const close = std.mem.findPos(u8, cursor.text, text_start, close_token) orelse return null;
     var link: Link = .{ .head_start = head_start };
     link.text = graph_module.unquote(cursor.text[text_start..close]);
     cursor.index = close;
@@ -649,18 +649,21 @@ test "flowchart: shapes and quoted labels" {
         \\  a[rect] --> b(round) --> c([stadium]) --> d[[sub]] --> e[(db)]
         \\  f((circle)) --- g{diamond} --- h{{hex}} --- i[/para/] --- j[\alt\]
         \\  k[/trap\] --> l[\inv/] --> m>flag] --> n(((double))) --> o["a [quoted] (label)"]
+        \\  a --> p[one; two]; p --> b
     , &parser);
     defer parser_free(&parser);
     const expected = [_]Shape{
         .rect,      .rect_round,    .stadium, .subroutine,    .cylinder,
         .circle,    .diamond,       .hexagon, .parallelogram, .parallelogram_alt,
         .trapezoid, .trapezoid_alt, .flag,    .circle_double, .rect,
+        .rect,
     };
     try testing.expectEqual(@as(u32, expected.len), parser.node_count);
     for (expected, parser.nodes[0..expected.len]) |shape, node| {
         try testing.expectEqual(shape, node.shape);
     }
     try testing.expectEqualStrings("a [quoted] (label)", parser.nodes[14].text);
+    try testing.expectEqualStrings("one; two", parser.nodes[15].text);
     try testing.expectEqual(Direction.left_right, parser.direction);
 }
 
@@ -679,10 +682,12 @@ test "flowchart: links" {
         \\  A-.->J
         \\  A & B --> K & L
         \\  A ~~~ M
+        \\  A -.on hold.-> N --no--> O
+        \\  A -->|first; second| P; P --> Q
     , &parser);
     defer parser_free(&parser);
     const edges = parser.edges[0..parser.edge_count];
-    try testing.expectEqual(@as(u32, 14), parser.edge_count);
+    try testing.expectEqual(@as(u32, 18), parser.edge_count);
     try testing.expectEqualStrings("yes", edges[0].text);
     try testing.expectEqualStrings("no", edges[1].text);
     try testing.expectEqual(scene.Head.arrow, edges[1].head_end);
@@ -695,6 +700,10 @@ test "flowchart: links" {
     try testing.expectEqual(@as(u32, 3), edges[7].length);
     try testing.expectEqual(LineKind.dotted, edges[8].line);
     try testing.expectEqual(LineKind.invisible, edges[13].line);
+    try testing.expectEqual(LineKind.dotted, edges[14].line);
+    try testing.expectEqualStrings("on hold", edges[14].text);
+    try testing.expectEqualStrings("no", edges[15].text);
+    try testing.expectEqualStrings("first; second", edges[16].text);
 }
 
 test "flowchart: subgraphs and ignored statements" {
