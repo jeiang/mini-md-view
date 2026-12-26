@@ -117,6 +117,7 @@ allocates with malloc, so highlighting has limits of size and time instead.
 |:------|------:|
 | File size | 4 MB |
 | Open documents | 8 |
+| Parser events per document | 262144 |
 | Block nesting depth | 16 |
 | Diagrams per document | 64 |
 | Headings in the sidebar | 2048 |
@@ -130,7 +131,9 @@ allocates with malloc, so highlighting has limits of size and time instead.
 
 A file over 4 MB does not open. Past the other limits the viewer degrades: deeper nesting is
 shown as plain text, a code block is shown without colors, an image is shown as its alternative
-text, and a diagram or the tail of a document that does not fit is replaced by a notice.
+text, and a diagram or the tail of a document that does not fit is replaced by a notice. A row
+of a table with 6 columns takes 20 parser events, so such a table ends after 13,000 rows. To lay
+out that many takes the viewer about 6 seconds, which a higher limit would only make longer.
 
 ## License
 
