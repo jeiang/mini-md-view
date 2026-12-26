@@ -21,25 +21,76 @@ pub fn now() u64 {
     return clock_gettime_nsec_np(clock_uptime_raw);
 }
 
-pub fn milliseconds(time_ns: u64) f64 {
+fn milliseconds(time_ns: u64) f64 {
     return @as(f64, @floatFromInt(time_ns)) / std.time.ns_per_ms;
 }
 
+/// What a piece of work took. The instructions stay the same while the machine is busy with
+/// something else; the time does not.
+pub const Cost = struct {
+    time_ns: u64,
+    instructions: u64,
+
+    /// Starts to measure. `stop` gives the cost since then.
+    pub fn start() Cost {
+        const instructions = usage().instructions;
+        return .{ .time_ns = now(), .instructions = instructions };
+    }
+
+    pub fn stop(started: Cost) Cost {
+        const time_ns = now() - started.time_ns;
+        return .{ .time_ns = time_ns, .instructions = usage().instructions - started.instructions };
+    }
+
+    fn faster(_: void, a: Cost, b: Cost) bool {
+        return a.time_ns < b.time_ns;
+    }
+
+    fn shorter(_: void, a: Cost, b: Cost) bool {
+        return a.instructions < b.instructions;
+    }
+};
+
 /// Prints what the lines of `report` that follow are about, and names their columns.
 pub fn heading(out: *std.Io.Writer, name: []const u8) !void {
-    try out.print("{s}\n  {s:<22}{s:>9}{s:>9}\n", .{ name, "", "median", "worst" });
+    try out.print("{s}\n  {s:<22}{s:>10}{s:>10}{s:>14}\n", .{
+        name, "", "median ms", "worst ms", "instructions",
+    });
 }
 
-/// Prints the median and the worst of the times, which it sorts.
-pub fn report(out: *std.Io.Writer, name: []const u8, times: []u64) !void {
-    assert(times.len > 0);
-    std.mem.sort(u64, times, {}, std.sort.asc(u64));
-    try out.print("  {s:<22}{d:>9.2}{d:>9.2}\n", .{
+/// Prints the median and the worst time of the costs, and their median instructions in millions.
+pub fn report(out: *std.Io.Writer, name: []const u8, costs: []Cost) !void {
+    assert(costs.len > 0);
+    std.mem.sort(Cost, costs, {}, Cost.shorter);
+    const instructions = costs[costs.len / 2].instructions;
+    std.mem.sort(Cost, costs, {}, Cost.faster);
+    try out.print("  {s:<22}{d:>10.2}{d:>10.2}{d:>12.1} M\n", .{
         name,
-        milliseconds(times[times.len / 2]),
-        milliseconds(times[times.len - 1]),
+        milliseconds(costs[costs.len / 2].time_ns),
+        milliseconds(costs[costs.len - 1].time_ns),
+        @as(f64, @floatFromInt(instructions)) / 1e6,
     });
     try out.flush();
+}
+
+extern "c" fn getpid() c_int;
+extern "c" fn proc_pid_rusage(pid: c_int, flavor: c_int, info: *Usage) c_int;
+
+/// `rusage_info_v4`, with names for the fields that the tools read.
+const Usage = extern struct {
+    before_footprint: [9]u64,
+    /// The memory that Activity Monitor shows.
+    footprint: u64,
+    before_instructions: [21]u64,
+    instructions: u64,
+    after_instructions: [5]u64,
+};
+
+pub fn usage() Usage {
+    const flavor_v4 = 4;
+    var info: Usage = undefined;
+    assert(proc_pid_rusage(getpid(), flavor_v4, &info) == 0);
+    return info;
 }
 
 fn application() Id {

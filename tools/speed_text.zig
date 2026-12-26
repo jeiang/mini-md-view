@@ -1,7 +1,6 @@
 //! `zig build speed-text -- FILE...`: how long the app takes to parse a file, to build its text,
 //! and to lay the text out, without a window. The first build also colors the code blocks, whose
-//! colors later builds, such as those of a zoom step, reuse. The numbers are the median and the
-//! worst time in milliseconds.
+//! colors later builds, such as those of a zoom step, reuse.
 
 const std = @import("std");
 const app = @import("app");
@@ -34,17 +33,17 @@ pub fn main(init: std.process.Init) !void {
 
 fn measure(out: *std.Io.Writer, path: []const u8, source: []const u8) !void {
     const directory = cocoa.string(std.fs.path.dirname(path) orelse ".");
-    var parse_times: [runs]u64 = undefined;
-    var build_times: [runs]u64 = undefined;
-    var layout_times: [runs]u64 = undefined;
-    for (&parse_times, &build_times, &layout_times) |*parse_time, *build_time, *layout_time| {
+    var parse_costs: [runs]harness.Cost = undefined;
+    var build_costs: [runs]harness.Cost = undefined;
+    var layout_costs: [runs]harness.Cost = undefined;
+    for (&parse_costs, &build_costs, &layout_costs) |*parse_cost, *build_cost, *layout_cost| {
         const pool = objc.Pool.push();
         defer pool.pop();
-        const start = harness.now();
+        const parse_start: harness.Cost = .start();
         const parsed = app.markdown.parse(&storage, source);
-        parse_time.* = harness.now() - start;
+        parse_cost.* = parse_start.stop();
 
-        const build_start = harness.now();
+        const build_start: harness.Cost = .start();
         const attributed = app.render.build(parsed.events, &content, .{
             .zoom = 1,
             .column_width = column_width,
@@ -54,20 +53,20 @@ fn measure(out: *std.Io.Writer, path: []const u8, source: []const u8) !void {
             .truncated = parsed.truncated,
             .remote_missing = objc.new("NSMutableArray"),
         });
-        build_time.* = harness.now() - build_start;
+        build_cost.* = build_start.stop();
 
         const text_storage = objc.new("NSTextStorage");
         const layout_manager = app.text_system.layout_manager_new();
         objc.send(void, text_storage, "addLayoutManager:", .{layout_manager});
         const container = app.text_system.container_new(.{ .width = column_width, .height = 1e7 });
         objc.send(void, layout_manager, "addTextContainer:", .{container});
-        const layout_start = harness.now();
+        const layout_start: harness.Cost = .start();
         objc.send(void, text_storage, "setAttributedString:", .{attributed});
         objc.send(void, layout_manager, "ensureLayoutForTextContainer:", .{container});
-        layout_time.* = harness.now() - layout_start;
+        layout_cost.* = layout_start.stop();
     }
-    try harness.report(out, "parse", &parse_times);
-    try harness.report(out, "first build", build_times[0..1]);
-    try harness.report(out, "later builds", build_times[1..]);
-    try harness.report(out, "layout", &layout_times);
+    try harness.report(out, "parse", &parse_costs);
+    try harness.report(out, "first build", build_costs[0..1]);
+    try harness.report(out, "later builds", build_costs[1..]);
+    try harness.report(out, "layout", &layout_costs);
 }

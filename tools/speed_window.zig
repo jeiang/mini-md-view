@@ -1,7 +1,7 @@
 //! `zig build speed-window -- FILE...`: how long a window takes to answer the user. Every action is
-//! timed until the window has drawn its result. The numbers are the median and the worst time in
-//! milliseconds. Several files are also opened and zoomed together, each in its window. The
-//! memory is that of the process, so only the first file shows what one window takes.
+//! measured until the window has drawn its result. Several files are also opened and zoomed
+//! together, each in its window. The memory is that of the process, so only the first file shows
+//! what one window takes.
 
 const std = @import("std");
 const app = @import("app");
@@ -29,12 +29,12 @@ pub fn main(init: std.process.Init) !void {
 }
 
 fn measure(out: *std.Io.Writer, path: []const u8) !void {
-    var open_times: [repeats]u64 = undefined;
-    for (&open_times, 0..) |*time, index| {
-        const start = harness.now();
+    var open_costs: [repeats]harness.Cost = undefined;
+    for (&open_costs, 0..) |*cost, index| {
+        const start: harness.Cost = .start();
         const opened = try harness.open(path);
         harness.flush(opened);
-        time.* = harness.now() - start;
+        cost.* = start.stop();
         if (index == 0) {
             harness.settle(opened);
             harness.pump(3); // The launch takes memory that goes back a moment later.
@@ -42,15 +42,15 @@ fn measure(out: *std.Io.Writer, path: []const u8) !void {
         }
         harness.close(opened);
     }
-    try harness.report(out, "open", &open_times);
+    try harness.report(out, "open", &open_costs);
 
     const shown = try harness.open(path);
     defer harness.close(shown);
     harness.flush(shown);
     // The user can pick a heading before the text down to it is laid out.
     if (shown.content.heading_count > 0) {
-        var time = [_]u64{timed(shown, heading_last)};
-        try harness.report(out, "go to last heading", &time);
+        var cost = [_]harness.Cost{cost_of(shown, heading_last)};
+        try harness.report(out, "go to last heading", &cost);
     }
     harness.settle(shown);
     try measure_renders(out, shown, 0, "at the top");
@@ -76,14 +76,14 @@ fn reload(shown: *document.Document) void {
     document.reload(shown) catch unreachable; // The file was just open.
 }
 
-/// The time of an action until the window shows its result.
-fn timed(shown: *document.Document, comptime action: fn (*document.Document) void) u64 {
+/// The cost of an action until the window shows its result.
+fn cost_of(shown: *document.Document, comptime action: fn (*document.Document) void) harness.Cost {
     const pool = objc.Pool.push();
     defer pool.pop();
-    const start = harness.now();
+    const start: harness.Cost = .start();
     action(shown);
     harness.flush(shown);
-    return harness.now() - start;
+    return start.stop();
 }
 
 fn measure_renders(
@@ -94,24 +94,24 @@ fn measure_renders(
 ) !void {
     harness.scroll(shown, harness.scroll_range(shown) * depth);
     harness.flush(shown);
-    var zoom_times: [repeats]u64 = undefined;
-    for (&zoom_times, 0..) |*time, index| {
-        time.* = if (index % 2 == 0) timed(shown, zoom_in) else timed(shown, zoom_out);
+    var zoom_costs: [repeats]harness.Cost = undefined;
+    for (&zoom_costs, 0..) |*cost, index| {
+        cost.* = if (index % 2 == 0) cost_of(shown, zoom_in) else cost_of(shown, zoom_out);
         harness.pump(0.1);
     }
-    try harness.report(out, "zoom " ++ place, &zoom_times);
-    var reload_times: [repeats]u64 = undefined;
-    for (&reload_times) |*time| {
-        time.* = timed(shown, reload);
+    try harness.report(out, "zoom " ++ place, &zoom_costs);
+    var reload_costs: [repeats]harness.Cost = undefined;
+    for (&reload_costs) |*cost| {
+        cost.* = cost_of(shown, reload);
         harness.pump(0.1);
     }
-    try harness.report(out, "reload " ++ place, &reload_times);
+    try harness.report(out, "reload " ++ place, &reload_costs);
     harness.settle(shown);
 }
 
 /// Steps of a trackpad scroll, at a few places in the document.
 fn measure_scroll(out: *std.Io.Writer, shown: *document.Document) !void {
-    var times: [scroll_places * scroll_steps]u64 = undefined;
+    var costs: [scroll_places * scroll_steps]harness.Cost = undefined;
     const range = harness.scroll_range(shown);
     const distance = @min(range, scroll_steps * scroll_step);
     for (0..scroll_places) |place| {
@@ -119,33 +119,33 @@ fn measure_scroll(out: *std.Io.Writer, shown: *document.Document) !void {
         for (0..scroll_steps + 1) |step| {
             const pool = objc.Pool.push();
             defer pool.pop();
-            const start = harness.now();
+            const start: harness.Cost = .start();
             harness.scroll(shown, base + distance * @as(f64, @floatFromInt(step)) / scroll_steps);
             harness.flush(shown);
             // The jump to the place is not a scroll step.
-            if (step > 0) times[place * scroll_steps + step - 1] = harness.now() - start;
+            if (step > 0) costs[place * scroll_steps + step - 1] = start.stop();
             harness.pump(0.004);
         }
     }
-    try harness.report(out, "scroll step", &times);
+    try harness.report(out, "scroll step", &costs);
 }
 
 /// Steps of a drag of the window edge.
 fn measure_resize(out: *std.Io.Writer, shown: *document.Document) !void {
-    var times: [resize_steps]u64 = undefined;
-    for (&times, 1..) |*time, step| {
+    var costs: [resize_steps]harness.Cost = undefined;
+    for (&costs, 1..) |*cost, step| {
         const pool = objc.Pool.push();
         defer pool.pop();
-        const start = harness.now();
+        const start: harness.Cost = .start();
         harness.resize(shown, .{
             .width = window_size.width + @as(f64, @floatFromInt(2 * step)),
             .height = window_size.height,
         });
         harness.flush(shown);
-        time.* = harness.now() - start;
+        cost.* = start.stop();
         harness.pump(0.004);
     }
-    try harness.report(out, "resize step", &times);
+    try harness.report(out, "resize step", &costs);
     harness.resize(shown, window_size);
     harness.settle(shown);
 }
@@ -153,40 +153,21 @@ fn measure_resize(out: *std.Io.Writer, shown: *document.Document) !void {
 fn measure_together(out: *std.Io.Writer, paths: []const [:0]const u8) !void {
     const count = @min(paths.len, document.documents_max);
     try harness.heading(out, "all files together");
-    const open_start = harness.now();
+    const open_start: harness.Cost = .start();
     var shown: *document.Document = undefined;
     for (paths[0..count]) |path| shown = try harness.open(path);
     harness.flush(shown);
-    var open_time = [_]u64{harness.now() - open_start};
-    try harness.report(out, "open", &open_time);
+    var open_cost = [_]harness.Cost{open_start.stop()};
+    try harness.report(out, "open", &open_cost);
     harness.pump(1);
-    var zoom_time = [_]u64{timed(shown, zoom_in)};
-    try harness.report(out, "zoom", &zoom_time);
+    var zoom_cost = [_]harness.Cost{cost_of(shown, zoom_in)};
+    try harness.report(out, "zoom", &zoom_cost);
     harness.pump(1);
     try report_memory(out, "memory");
 }
 
-extern "c" fn getpid() c_int;
-extern "c" fn proc_pid_rusage(pid: c_int, flavor: c_int, info: *anyopaque) c_int;
-
-/// Prints the memory that Activity Monitor shows for the process.
 fn report_memory(out: *std.Io.Writer, name: []const u8) !void {
-    const flavor_v0 = 0;
-    // The fields of `rusage_info_v0` after its 16 byte UUID.
-    var info: extern struct {
-        uuid: [16]u8,
-        user_time: u64,
-        system_time: u64,
-        idle_wakeups: u64,
-        interrupt_wakeups: u64,
-        pageins: u64,
-        wired_size: u64,
-        resident_size: u64,
-        physical_footprint: u64,
-        start_time: u64,
-        exit_time: u64,
-    } = undefined;
-    std.debug.assert(proc_pid_rusage(getpid(), flavor_v0, &info) == 0);
-    try out.print("  {s:<22}{d:>9} MB\n", .{ name, info.physical_footprint / (1024 * 1024) });
+    const megabytes = harness.usage().footprint / (1024 * 1024);
+    try out.print("  {s:<22}{d:>10} MB\n", .{ name, megabytes });
     try out.flush();
 }

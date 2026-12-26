@@ -11,7 +11,17 @@ const objc = app.objc;
 const cocoa = app.cocoa;
 const Id = objc.Id;
 
-const Action = enum { open, zoom, reload, small, large, @"full-width", @"readable-width" };
+const Action = enum {
+    open,
+    zoom,
+    /// Goes to the heading at that depth, right after a zoom step.
+    heading,
+    reload,
+    small,
+    large,
+    @"full-width",
+    @"readable-width",
+};
 
 const Picture = struct { hash: u64, bitmap: Id };
 
@@ -36,7 +46,7 @@ fn compare(out: *std.Io.Writer, path: []const u8) !void {
     defer harness.close(shown);
     try step(out, shown, 0, .open);
     for ([_]u8{ 0, 33, 66, 95 }) |percent| {
-        for ([_]Action{ .zoom, .reload, .small, .large }) |action| {
+        for ([_]Action{ .zoom, .heading, .reload, .small, .large }) |action| {
             try step(out, shown, percent, action);
         }
     }
@@ -57,6 +67,11 @@ fn step(out: *std.Io.Writer, shown: *document.Document, percent: u8, action: Act
     switch (action) {
         .open => {},
         .zoom => document.zoom(.in),
+        .heading => {
+            document.zoom(.out);
+            const count = shown.content.heading_count;
+            if (count > 0) document.heading_click(shown, (count - 1) * percent / 100);
+        },
         .reload => try document.reload(shown),
         .small => harness.resize(shown, .{ .width = 520, .height = 400 }),
         .large => harness.resize(shown, .{ .width = 1000, .height = 700 }),
