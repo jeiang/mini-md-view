@@ -69,6 +69,8 @@ pub const Token = struct {
     height: u32 = 0,
     /// Footnotes only: the index of the footnote.
     footnote: u32 = 0,
+    /// Bracket openers only: the opener before this one that was open at the time.
+    opener_before: ?u32 = null,
     /// Delimiters only: the delimiter character, and how many are not yet matched.
     marker: u8 = 0,
     count: u8 = 0,
@@ -157,8 +159,10 @@ const Scanner = struct {
     position: u32 = 0,
     /// Start of the pending run of plain text.
     run_start: u32 = 0,
-    /// Bracket openers that have not been matched or cancelled.
-    opener_count: u32 = 0,
+    /// The last bracket opener that has not been matched or cancelled.
+    opener_last: ?u32 = null,
+    /// `[` openers before this token are outside of a link, and cannot open another one.
+    link_open_first: u32 = 0,
     overflow: bool = false,
     comment_end: Search = .{ .needle = "-->" },
     address_end: Search = .{ .needle = "> \t\n", .any = true },
@@ -339,21 +343,23 @@ const Scanner = struct {
             .kind = if (length == 1) .link_open else .image_open,
             .start = scanner.position,
             .end = scanner.position + length,
+            .opener_before = scanner.opener_last,
         });
-        if (!scanner.overflow) scanner.opener_count += 1;
+        if (!scanner.overflow) scanner.opener_last = scanner.token_count - 1;
         scanner.advance_to(scanner.position + length);
     }
 
     fn scan_bracket_close(scanner: *Scanner) void {
-        const opener_index = scanner.opener_find() orelse {
+        const opener_index = scanner.opener_last orelse {
             scanner.position += 1;
             return;
         };
         const opener = &scanner.tokens[opener_index];
-        assert(scanner.opener_count > 0);
-        scanner.opener_count -= 1;
+        assert(opener.kind == .link_open or opener.kind == .image_open);
+        scanner.opener_last = opener.opener_before;
         const label = scanner.text[opener.end..scanner.position];
-        const target = if (opener.active) scanner.target_parse(label) else null;
+        const outside = opener.kind == .link_open and opener_index < scanner.link_open_first;
+        const target = if (opener.active and !outside) scanner.target_parse(label) else null;
         if (target == null) {
             opener.kind = .text;
             scanner.position += 1;
@@ -376,23 +382,8 @@ const Scanner = struct {
             .start = scanner.position,
             .end = scanner.position,
         });
-        if (!image) {
-            for (scanner.tokens[0..opener_index]) |*token| {
-                if (token.kind == .link_open) token.active = false;
-            }
-        }
+        if (!image) scanner.link_open_first = opener_index;
         scanner.advance_to(target.?.end);
-    }
-
-    fn opener_find(scanner: *Scanner) ?u32 {
-        if (scanner.opener_count == 0) return null;
-        var index = scanner.token_count;
-        while (index > 0) {
-            index -= 1;
-            const kind = scanner.tokens[index].kind;
-            if (kind == .link_open or kind == .image_open) return index;
-        }
-        unreachable;
     }
 
     /// Parses what follows a closing bracket at `position`: an inline destination, a reference
