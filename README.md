@@ -41,6 +41,7 @@ gives the Liquid Glass design only to such binaries. The flake provides that SDK
   drop on a window. File > Open Recent lists the documents that you opened last.
 - The command `mdv FILE` opens a file in the app that runs, or else in the installed one, and
   returns at once. `mdv -` shows what it reads from standard input.
+- File > Open in Editor opens the document in the default application for plain text files.
 - Shows up to 8 documents, each in its own window. Started without a file, it opens the documents
   that were open when it quit, with the same windows and scroll positions.
 - Reloads a document when its file changes on disk, and keeps the scroll position and the

@@ -115,6 +115,7 @@ fn controller_class() Id {
         .{ .name = "openURLs:", .types = "v@:@", .implementation = &action_open_urls },
         .{ .name = "openRecent:", .types = "v@:@", .implementation = &action_open_recent },
         .{ .name = "clearRecent:", .types = "v@:@", .implementation = &action_clear_recent },
+        .{ .name = "openInEditor:", .types = "v@:@", .implementation = &action_editor_open },
         .{ .name = "menuNeedsUpdate:", .types = "v@:@", .implementation = &recent_menu_update },
         .{ .name = "draggingEntered:", .types = "Q@:@", .implementation = &drag_entered },
         .{ .name = "performDragOperation:", .types = "B@:@", .implementation = &drag_perform },
@@ -338,6 +339,39 @@ fn action_open_urls(_: Id, _: Selector, urls: Id) callconv(.c) void {
 
 fn action_open(_: Id, _: Selector, _: ?Id) callconv(.c) void {
     open_panel_run();
+}
+
+/// Opens the file in the default application for plain text. The viewer can be that application
+/// itself, so it takes the first other one.
+fn action_editor_open(_: Id, _: Selector, _: ?Id) callconv(.c) void {
+    const shown = document.current() orelse return;
+    const own_bundle = objc.send(Id, objc.class("NSBundle"), "mainBundle", .{});
+    const own_identifier = objc.send(?Id, own_bundle, "bundleIdentifier", .{});
+    const workspace = objc.send(Id, objc.class("NSWorkspace"), "sharedWorkspace", .{});
+    const editors = objc.send(Id, workspace, "URLsForApplicationsToOpenContentType:", .{
+        cocoa.UTTypePlainText,
+    });
+    for (0..objc.send(usize, editors, "count", .{})) |index| {
+        const editor = objc.send(Id, editors, "objectAtIndex:", .{index});
+        const bundle = objc.send(?Id, objc.class("NSBundle"), "bundleWithURL:", .{editor});
+        const identifier = objc.send(?Id, bundle orelse continue, "bundleIdentifier", .{});
+        if (objc.send(bool, identifier orelse continue, "isEqual:", .{own_identifier})) continue;
+        const file = objc.send(Id, objc.class("NSURL"), "fileURLWithPath:", .{
+            cocoa.string(shown.path()),
+        });
+        objc.send(
+            void,
+            workspace,
+            "openURLs:withApplicationAtURL:configuration:completionHandler:",
+            .{
+                cocoa.array(&.{file}),
+                editor,
+                objc.send(Id, objc.class("NSWorkspaceOpenConfiguration"), "configuration", .{}),
+                @as(?Id, null),
+            },
+        );
+        return;
+    }
 }
 
 fn action_reload(_: Id, _: Selector, _: ?Id) callconv(.c) void {
@@ -835,6 +869,12 @@ fn menu_bar_create() void {
         .{ .title = "Open…", .action = "openDocument:", .key = "o" },
         separator,
         .{ .title = "Close", .action = "performClose:", .key = "w" },
+        .{
+            .title = "Open in Editor",
+            .action = "openInEditor:",
+            .key = "e",
+            .modifiers = Modifiers.command | Modifiers.shift,
+        },
         .{ .title = "Reload", .action = "reloadDocument:", .key = "r" },
         separator,
         .{ .title = "Print…", .action = "printDocument:", .key = "p" },
