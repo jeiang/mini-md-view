@@ -1,0 +1,599 @@
+//! The text system of a window: the TextKit classes that lay out and draw the attributed string
+//! of `render.zig`. They are a text container with room for every line, a layout manager that
+//! draws inline code and finds the glyphs of tall table rows, text blocks that draw their own
+//! background, and the scroll views of wide tables.
+
+const std = @import("std");
+const assert = std.debug.assert;
+const objc = @import("objc.zig");
+const cocoa = @import("cocoa.zig");
+const Id = objc.Id;
+
+// Text blocks that draw their own background. TextKit calls them for every paragraph that
+// lists the block in its paragraph style.
+
+const block_draw_types = "v@:" ++ cocoa.type_rect ++ "@" ++ cocoa.type_range ++ "@";
+const block_draw_name = "drawBackgroundWithFrame:inView:characterRange:layoutManager:";
+
+/// The frame that TextKit passes to a block includes the block's margin. This removes it.
+fn block_frame_inner(block: Id, frame: cocoa.Rect) cocoa.Rect {
+    var margins: [4]f64 = undefined;
+    for (std.enums.values(cocoa.Edge), &margins) |edge, *margin| {
+        margin.* = objc.send(f64, block, "widthForLayer:edge:", .{
+            @backingInt(cocoa.BlockLayer.margin),
+            @backingInt(edge),
+        });
+    }
+    const left = margins[@backingInt(cocoa.Edge.x_min)];
+    const top = margins[@backingInt(cocoa.Edge.y_min)];
+    const right = margins[@backingInt(cocoa.Edge.x_max)];
+    const bottom = margins[@backingInt(cocoa.Edge.y_max)];
+    return cocoa.Rect.init(
+        frame.origin.x + left,
+        frame.origin.y + top,
+        @max(0, frame.size.width - left - right),
+        @max(0, frame.size.height - top - bottom),
+    );
+}
+
+fn quote_block_draw(
+    block: Id,
+    _: objc.Selector,
+    frame_outer: cocoa.Rect,
+    _: ?Id,
+    _: cocoa.Range,
+    _: ?Id,
+) callconv(.c) void {
+    const frame = block_frame_inner(block, frame_outer);
+    const context = cocoa.context_current();
+    const bar_width: f64 = 3.5;
+    const bar = cocoa.Rect.init(frame.origin.x, frame.origin.y, bar_width, frame.size.height);
+    cocoa.path_add_rounded(context, bar, bar_width / 2);
+    // This method replaces the background drawing, so an alert keeps its bar color there.
+    const color = objc.send(?Id, block, "backgroundColor", .{}) orelse
+        cocoa.color("controlAccentColor");
+    objc.send(void, color, "setFill", .{});
+    cocoa.CGContextFillPath(context);
+}
+
+fn code_block_draw(
+    block: Id,
+    _: objc.Selector,
+    frame_outer: cocoa.Rect,
+    _: ?Id,
+    _: cocoa.Range,
+    _: ?Id,
+) callconv(.c) void {
+    const frame = block_frame_inner(block, frame_outer);
+    const context = cocoa.context_current();
+    cocoa.path_add_rounded(context, frame, 9);
+    objc.send(void, cocoa.color_alpha(cocoa.color("labelColor"), 0.055), "setFill", .{});
+    cocoa.CGContextFillPath(context);
+}
+
+/// When borders collapse, TextKit finds the cell among the blocks around its text by asking each
+/// block for its table. `NSTextBlock` has no such method, so without this a quote around a table
+/// raises an exception.
+fn text_block_table(_: Id, _: objc.Selector) callconv(.c) ?Id {
+    return null;
+}
+
+var quote_block_class: ?Id = null;
+var code_block_class: ?Id = null;
+
+fn text_block_new(class_slot: *?Id, comptime name: [:0]const u8, draw: *const anyopaque) Id {
+    if (class_slot.* == null) {
+        class_slot.* = objc.class_define(name, "NSTextBlock", &.{
+            .{ .name = block_draw_name, .types = block_draw_types, .implementation = draw },
+            .{ .name = "table", .types = "@@:", .implementation = &text_block_table },
+        }, false);
+    }
+    const allocated = objc.send(Id, class_slot.*.?, "alloc", .{});
+    return objc.autorelease(objc.send(Id, allocated, "init", .{}));
+}
+
+/// The block of a quote. An alert sets the background color of the block, which colors its bar.
+pub fn quote_block_new() Id {
+    return text_block_new(&quote_block_class, "MdvQuoteBlock", &quote_block_draw);
+}
+
+pub fn code_block_new() Id {
+    return text_block_new(&code_block_class, "MdvCodeBlock", &code_block_draw);
+}
+
+// Inline code. `NSBackgroundColorAttributeName` fills whole line fragments, so a span that wraps
+// fills to the end of the line and into the line gap. The layout manager draws the spans instead.
+
+/// Space at both ends of a span, which the kerning of the text around it makes.
+pub const code_span_padding: f64 = 3;
+const code_span_padding_vertical: f64 = 1;
+const code_span_radius: f64 = 4;
+
+/// Marks inline code. The value is the fill color of the span background.
+pub fn code_span_key() Id {
+    const Cache = struct {
+        var key: ?Id = null;
+    };
+    if (Cache.key == null) Cache.key = objc.retain(cocoa.string("MdvCodeSpan"));
+    return Cache.key.?;
+}
+
+// Layout.
+
+const background_method: objc.Method = .{
+    .name = "drawBackgroundForGlyphRange:atPoint:",
+    .types = "v@:" ++ cocoa.type_range ++ cocoa.type_point,
+    .implementation = &layout_draw_background,
+};
+
+var page_layout_manager_class: ?Id = null;
+
+/// An autoreleased text view for paper, `width` wide and as tall as the text. Its layout manager
+/// only draws inline code backgrounds. It must not find more glyphs than TextKit, as the one of a
+/// window does: AppKit then breaks pages inside table rows, and even inside lines.
+pub fn page_view_new(text: Id, width: f64) Id {
+    if (page_layout_manager_class == null) {
+        const name = "MdvPageLayoutManager";
+        page_layout_manager_class = objc.class_define(name, "NSLayoutManager", &.{
+            background_method,
+        }, false);
+    }
+    const manager_allocated = objc.send(Id, page_layout_manager_class.?, "alloc", .{});
+    const manager = objc.autorelease(objc.send(Id, manager_allocated, "init", .{}));
+    const text_view = objc.autorelease(objc.send(Id, objc.alloc("NSTextView"), "initWithFrame:", .{
+        cocoa.Rect.init(0, 0, width, 0),
+    }));
+    const container = objc.send(Id, text_view, "textContainer", .{});
+    objc.send(void, container, "replaceLayoutManager:", .{manager});
+    // Paper is white, also when the windows are dark.
+    objc.send(void, text_view, "setAppearance:", .{
+        objc.send(Id, objc.class("NSAppearance"), "appearanceNamed:", .{
+            cocoa.NSAppearanceNameAqua,
+        }),
+    });
+    const storage = objc.send(Id, text_view, "textStorage", .{});
+    objc.send(void, storage, "setAttributedString:", .{text});
+    objc.send(void, text_view, "sizeToFit", .{});
+    return text_view;
+}
+
+var layout_manager_class: ?Id = null;
+
+/// An autoreleased layout manager that draws inline code backgrounds, finds the glyphs of
+/// tall table rows, and places the views of wide tables. It is its own delegate.
+pub fn layout_manager_new() Id {
+    if (layout_manager_class == null) {
+        const bounding_types = cocoa.type_range ++ "@:" ++ cocoa.type_rect ++ "@";
+        layout_manager_class = objc.class_define("MdvLayoutManager", "NSLayoutManager", &.{
+            background_method,
+            .{
+                .name = bounding_name,
+                .types = bounding_types,
+                .implementation = &layout_glyphs_in_rect(bounding_name),
+            },
+            .{
+                .name = bounding_name_without_layout,
+                .types = bounding_types,
+                .implementation = &layout_glyphs_in_rect(bounding_name_without_layout),
+            },
+            .{
+                .name = "layoutManager:didCompleteLayoutForTextContainer:atEnd:",
+                .types = "v@:@@B",
+                .implementation = &layout_completed,
+            },
+        }, false);
+    }
+    const allocated = objc.send(Id, layout_manager_class.?, "alloc", .{});
+    const manager = objc.autorelease(objc.send(Id, allocated, "init", .{}));
+    objc.send(void, manager, "setDelegate:", .{manager});
+    return manager;
+}
+
+var container_class: ?Id = null;
+
+/// An autoreleased text container that has room for every line.
+pub fn container_new(size: cocoa.Size) Id {
+    if (container_class == null) {
+        container_class = objc.class_define("MdvTextContainer", "NSTextContainer", &.{.{
+            .name = line_rect_name,
+            .types = cocoa.type_rect ++ "@:" ++ cocoa.type_rect ++ "Qq^" ++ cocoa.type_rect,
+            .implementation = &container_line_rect,
+        }}, false);
+    }
+    const allocated = objc.send(Id, container_class.?, "alloc", .{});
+    return objc.autorelease(objc.send(Id, allocated, "initWithSize:", .{size}));
+}
+
+const line_rect_name = "lineFragmentRectForProposedRect:atIndex:writingDirection:remainingRect:";
+
+/// The margins of nested blocks can be wider than a narrow window, which leaves a line no width.
+/// TextKit then leaves out the rest of the text, or never finishes the layout. Such a line goes
+/// to the right edge instead.
+fn container_line_rect(
+    container: Id,
+    _: objc.Selector,
+    proposed: cocoa.Rect,
+    location: usize,
+    direction: isize,
+    remaining: ?*cocoa.Rect,
+) callconv(.c) cocoa.Rect {
+    var rect = objc.send_super(cocoa.Rect, container, "NSTextContainer", line_rect_name, .{
+        proposed,
+        location,
+        direction,
+        remaining,
+    });
+    if (rect.size.width > 0) return rect;
+    const width = objc.send(cocoa.Size, container, "size", .{}).width;
+    rect.size = .{ .width = @min(width, 64), .height = proposed.size.height };
+    rect.origin = .{ .x = width - rect.size.width, .y = proposed.origin.y };
+    return rect;
+}
+
+fn layout_completed(_: Id, _: objc.Selector, manager: Id, _: ?Id, _: bool) callconv(.c) void {
+    tables_place(manager);
+}
+
+const bounding_name = "glyphRangeForBoundingRect:inTextContainer:";
+const bounding_name_without_layout = "glyphRangeForBoundingRectWithoutAdditionalLayout:" ++
+    "inTextContainer:";
+
+/// TextKit finds no glyphs for a thin rectangle inside a table row when the rectangle meets
+/// only the padding of the cells, for example below the last line of most cells in a tall row.
+/// A text view then draws nothing there, not even the cell borders, and scrolling leaves gaps.
+/// So the range grows to every table that the top or the bottom edge of the rectangle is in.
+fn layout_glyphs_in_rect(comptime name: [:0]const u8) fn (
+    Id,
+    objc.Selector,
+    cocoa.Rect,
+    Id,
+) callconv(.c) cocoa.Range {
+    return struct {
+        fn glyphs_in_rect(
+            manager: Id,
+            _: objc.Selector,
+            rect: cocoa.Rect,
+            container: Id,
+        ) callconv(.c) cocoa.Range {
+            var result = objc.send_super(cocoa.Range, manager, "NSLayoutManager", name, .{
+                rect,
+                container,
+            });
+            const storage = objc.send(?Id, manager, "textStorage", .{}) orelse return result;
+            const length = objc.send(usize, storage, "length", .{});
+            for ([2]f64{ rect.origin.y, rect.origin.y + rect.size.height }) |y| {
+                const glyph = objc.send(
+                    usize,
+                    manager,
+                    "glyphIndexForPoint:inTextContainer:fractionOfDistanceThroughGlyph:",
+                    .{ cocoa.Point{ .x = rect.origin.x, .y = y }, container, @as(?*f64, null) },
+                );
+                const character = objc.send(usize, manager, "characterIndexForGlyphAtIndex:", .{
+                    glyph,
+                });
+                if (character >= length) continue;
+                const table = text_table_at(storage, character) orelse continue;
+                const characters = objc.send(cocoa.Range, storage, "rangeOfTextTable:atIndex:", .{
+                    table,
+                    character,
+                });
+                result = range_union(result, objc.send(
+                    cocoa.Range,
+                    manager,
+                    "glyphRangeForCharacterRange:actualCharacterRange:",
+                    .{ characters, @as(?*cocoa.Range, null) },
+                ));
+            }
+            return result;
+        }
+    }.glyphs_in_rect;
+}
+
+/// The innermost table that the paragraph at a string position is in.
+fn text_table_at(storage: Id, location: usize) ?Id {
+    const style = objc.send(?Id, storage, "attribute:atIndex:effectiveRange:", .{
+        cocoa.NSParagraphStyleAttributeName,
+        location,
+        @as(?*cocoa.Range, null),
+    }) orelse return null;
+    const blocks = objc.send(Id, style, "textBlocks", .{});
+    var index = objc.send(usize, blocks, "count", .{});
+    while (index > 0) {
+        index -= 1;
+        const block = objc.send(Id, blocks, "objectAtIndex:", .{index});
+        if (objc.send(bool, block, "isKindOfClass:", .{objc.class("NSTextTableBlock")})) {
+            return objc.send(Id, block, "table", .{});
+        }
+    }
+    return null;
+}
+
+fn range_union(a: cocoa.Range, b: cocoa.Range) cocoa.Range {
+    if (a.length == 0) return b;
+    if (b.length == 0) return a;
+    const start = @min(a.location, b.location);
+    const end = @max(a.location + a.length, b.location + b.length);
+    return .{ .location = start, .length = end - start };
+}
+
+fn layout_draw_background(
+    manager: Id,
+    _: objc.Selector,
+    glyphs: cocoa.Range,
+    origin: cocoa.Point,
+) callconv(.c) void {
+    // Text blocks draw their backgrounds here, so the spans go on top of table cells and quotes.
+    objc.send_super(void, manager, "NSLayoutManager", "drawBackgroundForGlyphRange:atPoint:", .{
+        glyphs,
+        origin,
+    });
+    const storage = objc.send(?Id, manager, "textStorage", .{}) orelse return;
+    const characters = objc.send(
+        cocoa.Range,
+        manager,
+        "characterRangeForGlyphRange:actualGlyphRange:",
+        .{ glyphs, @as(?*cocoa.Range, null) },
+    );
+    const end = characters.location + characters.length;
+    var index = characters.location;
+    while (index < end) {
+        var run: cocoa.Range = undefined;
+        const fill = objc.send(
+            ?Id,
+            storage,
+            "attribute:atIndex:longestEffectiveRange:inRange:",
+            .{ code_span_key(), index, &run, characters },
+        );
+        assert(run.length > 0);
+        index = run.location + run.length;
+        if (fill) |color| code_span_draw(manager, storage, run, color, origin);
+    }
+}
+
+/// Draws one rounded background for each line that a code span is on.
+fn code_span_draw(manager: Id, storage: Id, run: cocoa.Range, fill: Id, origin: cocoa.Point) void {
+    const string = objc.send(Id, storage, "string", .{});
+    const context = cocoa.context_current();
+    const run_glyphs = objc.send(
+        cocoa.Range,
+        manager,
+        "glyphRangeForCharacterRange:actualCharacterRange:",
+        .{ run, @as(?*cocoa.Range, null) },
+    );
+    const glyph_end = run_glyphs.location + run_glyphs.length;
+    var glyph = run_glyphs.location;
+    while (glyph < glyph_end) {
+        var line: cocoa.Range = undefined;
+        const line_rect = objc.send(
+            cocoa.Rect,
+            manager,
+            "lineFragmentRectForGlyphAtIndex:effectiveRange:",
+            .{ glyph, &line },
+        );
+        const part_end = @min(glyph_end, line.location + line.length);
+        assert(part_end > glyph);
+        var part = objc.send(
+            cocoa.Range,
+            manager,
+            "characterRangeForGlyphRange:actualGlyphRange:",
+            .{ cocoa.Range{ .location = glyph, .length = part_end - glyph }, @as(?*cocoa.Range, null) },
+        );
+        glyph = part_end;
+        // A span that wraps at a space keeps the space at the end of the line. It gets no fill.
+        while (part.length > 0 and code_span_space(string, part.location)) {
+            part.location += 1;
+            part.length -= 1;
+        }
+        while (part.length > 0 and code_span_space(string, part.location + part.length - 1)) {
+            part.length -= 1;
+        }
+        if (part.length == 0) continue;
+        const part_glyphs = objc.send(
+            cocoa.Range,
+            manager,
+            "glyphRangeForCharacterRange:actualCharacterRange:",
+            .{ part, @as(?*cocoa.Range, null) },
+        );
+        const container = objc.send(
+            ?Id,
+            manager,
+            "textContainerForGlyphAtIndex:effectiveRange:",
+            .{ part_glyphs.location, @as(?*cocoa.Range, null) },
+        ) orelse continue;
+        const bounds = objc.send(
+            cocoa.Rect,
+            manager,
+            "boundingRectForGlyphRange:inTextContainer:",
+            .{ part_glyphs, container },
+        );
+        // The kerning after the last character is padding, which the width already includes.
+        const last = part.location + part.length - 1;
+        const kern_value = objc.send(?Id, storage, "attribute:atIndex:effectiveRange:", .{
+            cocoa.NSKernAttributeName,
+            last,
+            @as(?*cocoa.Range, null),
+        });
+        const kern = if (kern_value) |value| objc.send(f64, value, "doubleValue", .{}) else 0;
+        const font = objc.send(?Id, storage, "attribute:atIndex:effectiveRange:", .{
+            cocoa.NSFontAttributeName,
+            part.location,
+            @as(?*cocoa.Range, null),
+        }) orelse continue;
+        const ascender = objc.send(f64, font, "ascender", .{});
+        const descender = objc.send(f64, font, "descender", .{});
+        const location = objc.send(
+            cocoa.Point,
+            manager,
+            "locationForGlyphAtIndex:",
+            .{part_glyphs.location},
+        );
+        const baseline = origin.y + line_rect.origin.y + location.y;
+        const rect = cocoa.Rect.init(
+            origin.x + bounds.origin.x - code_span_padding,
+            baseline - ascender - code_span_padding_vertical,
+            @max(0, bounds.size.width - kern) + code_span_padding * 2,
+            ascender - descender + code_span_padding_vertical * 2,
+        );
+        cocoa.path_add_rounded(context, rect, code_span_radius);
+        objc.send(void, fill, "setFill", .{});
+        cocoa.CGContextFillPath(context);
+    }
+}
+
+fn code_span_space(string: Id, index: usize) bool {
+    const character = objc.send(u16, string, "characterAtIndex:", .{index});
+    return character == ' ' or character == '\t' or character == 0xA0;
+}
+
+// Wide tables.
+
+/// Attribute that holds the scroll view of a table that is wider than the text column. Its
+/// character is a placeholder as tall as the view, and the view lies on top of it.
+pub fn table_view_key() Id {
+    return cocoa.string("MdvTableView");
+}
+
+var table_scroll_class: ?Id = null;
+
+/// An autoreleased scroll view that shows the table text at its full width, and scrolls it
+/// sideways only.
+pub fn table_view_new(table_text: Id, width: f64) Id {
+    const dimension_max = 1.0e7;
+    const text_view = objc.autorelease(objc.send(Id, objc.alloc("NSTextView"), "initWithFrame:", .{
+        cocoa.Rect.init(0, 0, width, dimension_max),
+    }));
+    const container = objc.send(Id, text_view, "textContainer", .{});
+    objc.send(void, container, "replaceLayoutManager:", .{layout_manager_new()});
+    objc.send(void, container, "setWidthTracksTextView:", .{false});
+    objc.send(void, container, "setLineFragmentPadding:", .{@as(f64, 0)});
+    objc.send(void, container, "setContainerSize:", .{
+        cocoa.Size{ .width = width, .height = dimension_max },
+    });
+    objc.send(void, text_view, "setTextContainerInset:", .{cocoa.Size{}});
+    objc.send(void, text_view, "setEditable:", .{false});
+    objc.send(void, text_view, "setSelectable:", .{true});
+    objc.send(void, text_view, "setDrawsBackground:", .{false});
+    objc.send(void, text_view, "setDisplaysLinkToolTips:", .{true});
+    objc.send(void, text_view, "setVerticallyResizable:", .{false});
+    objc.send(void, text_view, "setHorizontallyResizable:", .{false});
+    const storage = objc.send(Id, text_view, "textStorage", .{});
+    objc.send(void, storage, "setAttributedString:", .{table_text});
+    const manager = objc.send(Id, text_view, "layoutManager", .{});
+    objc.send(void, manager, "ensureLayoutForTextContainer:", .{container});
+    const used = objc.send(cocoa.Rect, manager, "usedRectForTextContainer:", .{container});
+    const height = @ceil(used.size.height);
+    objc.send(void, text_view, "setFrameSize:", .{cocoa.Size{ .width = width, .height = height }});
+
+    if (table_scroll_class == null) {
+        table_scroll_class = objc.class_define("MdvTableScrollView", "NSScrollView", &.{.{
+            .name = "scrollWheel:",
+            .types = "v@:@",
+            .implementation = &table_scroll_wheel,
+        }}, false);
+    }
+    // Legacy scrollers take room below the table; overlay scrollers lie on top of it.
+    const scroller = objc.class("NSScroller");
+    const scroller_style = objc.send(isize, scroller, "preferredScrollerStyle", .{});
+    const scroller_height = if (scroller_style == 0)
+        objc.send(f64, scroller, "scrollerWidthForControlSize:scrollerStyle:", .{
+            @as(usize, 0),
+            scroller_style,
+        })
+    else
+        0;
+    const scroll_view = objc.autorelease(objc.send(
+        Id,
+        objc.send(Id, table_scroll_class.?, "alloc", .{}),
+        "initWithFrame:",
+        .{cocoa.Rect.init(0, 0, width, height + scroller_height)},
+    ));
+    const elasticity_none: isize = 1;
+    objc.send(void, scroll_view, "setDocumentView:", .{text_view});
+    objc.send(void, scroll_view, "setHasHorizontalScroller:", .{true});
+    objc.send(void, scroll_view, "setHasVerticalScroller:", .{false});
+    objc.send(void, scroll_view, "setAutohidesScrollers:", .{true});
+    objc.send(void, scroll_view, "setDrawsBackground:", .{false});
+    objc.send(void, scroll_view, "setVerticalScrollElasticity:", .{elasticity_none});
+    return scroll_view;
+}
+
+/// Passes mostly vertical scrolling on to the document, so that the table does not stop it.
+fn table_scroll_wheel(view: Id, _: objc.Selector, event: Id) callconv(.c) void {
+    const x = objc.send(f64, event, "scrollingDeltaX", .{});
+    const y = objc.send(f64, event, "scrollingDeltaY", .{});
+    if (@abs(y) > @abs(x)) {
+        if (objc.send(?Id, view, "nextResponder", .{})) |next| {
+            return objc.send(void, next, "scrollWheel:", .{event});
+        }
+    }
+    objc.send_super(void, view, "NSScrollView", "scrollWheel:", .{event});
+}
+
+/// Puts the scroll view of each wide table on its placeholder. Called after every layout pass,
+/// because a placeholder moves when the text above it changes height.
+fn tables_place(manager: Id) void {
+    const text_view = objc.send(?Id, manager, "firstTextView", .{}) orelse return;
+    const storage = objc.send(?Id, manager, "textStorage", .{}) orelse return;
+    const container = objc.send(Id, text_view, "textContainer", .{});
+    const padding = objc.send(f64, container, "lineFragmentPadding", .{});
+    const origin = objc.send(cocoa.Point, text_view, "textContainerOrigin", .{});
+    const all: cocoa.Range = .{ .location = 0, .length = objc.send(usize, storage, "length", .{}) };
+    var index: usize = 0;
+    while (index < all.length) {
+        var run: cocoa.Range = undefined;
+        const found = objc.send(
+            ?Id,
+            storage,
+            "attribute:atIndex:longestEffectiveRange:inRange:",
+            .{ table_view_key(), index, &run, all },
+        );
+        assert(run.length > 0);
+        index = run.location + run.length;
+        const view = found orelse continue;
+        const glyph = objc.send(usize, manager, "glyphIndexForCharacterAtIndex:", .{run.location});
+        const line = objc.send(
+            cocoa.Rect,
+            manager,
+            "lineFragmentRectForGlyphAtIndex:effectiveRange:withoutAdditionalLayout:",
+            .{ glyph, @as(?*cocoa.Range, null), true },
+        );
+        if (line.size.height == 0) continue;
+        const style = objc.send(Id, storage, "attribute:atIndex:effectiveRange:", .{
+            cocoa.NSParagraphStyleAttributeName,
+            run.location,
+            @as(?*cocoa.Range, null),
+        });
+        const indent = objc.send(f64, style, "headIndent", .{});
+        const height = objc.send(cocoa.Rect, view, "frame", .{}).size.height;
+        objc.send(void, view, "setFrame:", .{cocoa.Rect.init(
+            origin.x + line.origin.x + padding + indent,
+            origin.y + line.origin.y,
+            @max(0, line.size.width - 2 * padding - indent),
+            height,
+        )});
+        if (objc.send(?Id, view, "superview", .{}) != text_view) {
+            const table_text_view = objc.send(Id, view, "documentView", .{});
+            objc.send(void, table_text_view, "setDelegate:", .{
+                objc.send(?Id, text_view, "delegate", .{}),
+            });
+            objc.send(void, table_text_view, "setLinkTextAttributes:", .{
+                objc.send(?Id, text_view, "linkTextAttributes", .{}),
+            });
+            objc.send(void, text_view, "addSubview:", .{view});
+        }
+    }
+}
+
+/// Removes the table views of the old string. Call before the text view gets a new string.
+pub fn tables_remove(text_view: Id) void {
+    const class = table_scroll_class orelse return;
+    const subviews = objc.send(Id, objc.send(Id, text_view, "subviews", .{}), "copy", .{});
+    defer objc.release(subviews);
+    const count = objc.send(usize, subviews, "count", .{});
+    for (0..count) |index| {
+        const view = objc.send(Id, subviews, "objectAtIndex:", .{index});
+        if (objc.send(bool, view, "isKindOfClass:", .{class})) {
+            objc.send(void, view, "removeFromSuperview", .{});
+        }
+    }
+}

@@ -15,6 +15,7 @@ const markdown = @import("markdown.zig");
 const render = @import("render.zig");
 const remote = @import("remote.zig");
 const history = @import("history.zig");
+const text_system = @import("text_system.zig");
 const Id = objc.Id;
 
 pub const documents_max = 8;
@@ -488,7 +489,7 @@ fn show(document: *Document, scroll: ?f64) void {
     // The old attributed string points into `content`, so it goes away before the rebuild.
     const empty = objc.new("NSAttributedString");
     objc.send(void, document.text_storage, "setAttributedString:", .{empty});
-    render.tables_remove(document.text_view);
+    text_system.tables_remove(document.text_view);
     const parsed = markdown.parse(
         &parse_storage,
         document.source_buffer[0..document.source_length],
@@ -542,7 +543,7 @@ pub fn print(document: *Document) void {
         .truncated = parsed.truncated,
         .remote_missing = objc.new("NSMutableArray"),
     });
-    const text_view = render.page_view_new(attributed, column_width_readable);
+    const text_view = text_system.page_view_new(attributed, column_width_readable);
 
     const class = objc.class("NSPrintOperation");
     const operation = objc.send(Id, class, "printOperationWithView:", .{text_view});
@@ -897,9 +898,9 @@ fn content_create(document: *Document, controller: Id) Id {
     const frame = cocoa.Rect.init(0, 0, 840, 780);
     const dimension_max = 1.0e7;
     const text_storage = objc.send(Id, objc.alloc("NSTextStorage"), "init", .{});
-    const layout_manager = render.layout_manager_new();
+    const layout_manager = text_system.layout_manager_new();
     objc.send(void, text_storage, "addLayoutManager:", .{layout_manager});
-    const container = render.container_new(.{
+    const container = text_system.container_new(.{
         .width = frame.size.width,
         .height = dimension_max,
     });

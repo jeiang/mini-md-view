@@ -79,6 +79,7 @@ tree-sitter and the grammars are in the app bundle, in `Contents/Resources/licen
 | `src/query_image.c`, `tools/queries.zig` | The highlight queries, compiled during the build |
 | `src/scene.zig` | The display list: shapes, lines and text with semantic colors |
 | `src/render.zig` | Events to an attributed string for TextKit |
+| `src/text_system.zig` | The TextKit classes that lay out and draw that string |
 | `src/canvas.zig` | Display list to CoreGraphics, as a text attachment |
 | `src/remote.zig`, `src/address.zig` | Remote images: which addresses, approval and fetching |
 | `src/document.zig` | The document pool, windows, loading, reloading and printing |
