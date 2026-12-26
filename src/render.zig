@@ -139,6 +139,16 @@ const AsciiWidths = [127 - ' ']f64;
 
 const CodeMode = enum { none, text, mermaid };
 
+/// What the attributes of running text depend on.
+const RunState = struct {
+    style: FontStyle,
+    muted: bool,
+    strike: bool,
+    link: ?Id,
+    text_style: ?Id,
+};
+const KnownRun = struct { state: RunState, attributes: Id };
+
 const Builder = struct {
     storage: Id,
     content: *Content,
@@ -152,8 +162,9 @@ const Builder = struct {
     paragraph_start: usize = 0,
     marker_pending: bool = false,
     marker_task: markdown.Task = .none,
-    /// The open paragraph or heading carries a list marker on its first line.
-    text_marker: bool = false,
+    /// The style of the open paragraph or heading.
+    text_style: ?Id = null,
+    runs_known: [2][2][2]?KnownRun = @splat(@splat(@splat(null))),
     /// A list marker stands on the line above, so the next block follows it closely.
     gap_small_next: bool = false,
 
@@ -263,6 +274,10 @@ const Builder = struct {
         return false;
     }
 
+    fn text_muted(builder: *const Builder) bool {
+        return builder.heading_level == 6 or builder.quote_muted();
+    }
+
     fn style_current(builder: *const Builder) FontStyle {
         const heading = builder.heading_level > 0;
         return .{
@@ -275,10 +290,19 @@ const Builder = struct {
     /// The attributes for a run of text in the current inline state.
     fn attributes(builder: *Builder, style: FontStyle) Id {
         const result = objc.new("NSMutableDictionary");
-        const muted = builder.heading_level == 6 or builder.quote_muted();
-        const color = if (muted) cocoa.color("secondaryLabelColor") else cocoa.color("labelColor");
+        const color = if (builder.text_muted())
+            cocoa.color("secondaryLabelColor")
+        else
+            cocoa.color("labelColor");
         dictionary_set(result, cocoa.NSFontAttributeName, builder.font(style));
         dictionary_set(result, cocoa.NSForegroundColorAttributeName, color);
+        if (builder.text_style) |text_style| {
+            dictionary_set(result, cocoa.NSParagraphStyleAttributeName, text_style);
+        }
+        if (style.mono and style.size != font_size_code_block) {
+            const fill = cocoa.color("secondarySystemFillColor");
+            dictionary_set(result, text_system.code_span_key(), fill);
+        }
         if (builder.link) |link| {
             dictionary_set(result, cocoa.NSLinkAttributeName, link);
             dictionary_set(result, cocoa.NSToolTipAttributeName, link);
@@ -306,7 +330,32 @@ const Builder = struct {
     }
 
     fn append_text(builder: *Builder, bytes: []const u8) void {
-        builder.append(bytes, builder.attributes(builder.style_current()));
+        builder.append_run(bytes, builder.style_current());
+    }
+
+    /// Appends a run of running text. AppKit keeps one copy of equal attributes, and to find it
+    /// takes longer than all other work on the run. So the copies of the last styles are kept.
+    fn append_run(builder: *Builder, bytes: []const u8, style: FontStyle) void {
+        const state: RunState = .{
+            .style = style,
+            .muted = builder.text_muted(),
+            .strike = builder.strike_depth > 0,
+            .link = builder.link,
+            .text_style = builder.text_style,
+        };
+        const known = &builder.runs_known[@intFromBool(style.mono)][@intFromBool(style.bold)] //
+            [@intFromBool(style.italic)];
+        if (known.*) |run| {
+            if (std.meta.eql(run.state, state)) return builder.append(bytes, run.attributes);
+        }
+        const location = builder.length();
+        builder.append(bytes, builder.attributes(style));
+        if (builder.length() == location) return;
+        const copy = objc.send(Id, builder.storage, "attributesAtIndex:effectiveRange:", .{
+            location,
+            @as(?*cocoa.Range, null),
+        });
+        known.* = .{ .state = state, .attributes = objc.autorelease(objc.retain(copy)) };
     }
 
     // Containers and spacing.
@@ -455,13 +504,31 @@ const Builder = struct {
     // List markers.
 
     /// Starts a block of running text: a paragraph or a heading. A pending list marker goes on
-    /// its first line.
-    fn text_block_begin(builder: *Builder) bool {
+    /// its first line. The text gets its paragraph style as it is appended, because setting the
+    /// style later takes as long as appending the text.
+    fn text_block_begin(builder: *Builder, before: f64, after: f64) void {
+        assert(builder.text_style == null);
+        const indent_rest = builder.indent();
+        const marker_width = if (builder.marker_pending) builder.scaled(list_indent) else 0;
         builder.paragraph_start = builder.length();
-        if (!builder.marker_pending) return false;
-        builder.marker_pending = false;
-        builder.marker_append();
-        return true;
+        builder.text_style = builder.paragraph_style(.{
+            .before = before,
+            .after = after,
+            .indent_first = indent_rest - marker_width,
+            .indent_rest = indent_rest,
+            .line_spacing = builder.font_size(builder.heading_level) * 0.28,
+            .marker_tabs = builder.marker_pending,
+        });
+        if (builder.marker_pending) {
+            builder.marker_pending = false;
+            builder.marker_append();
+        }
+    }
+
+    fn text_block_end(builder: *Builder) void {
+        builder.append_text("\n");
+        builder.text_style = null;
+        builder.block_first = false;
     }
 
     fn marker_append(builder: *Builder) void {
@@ -534,8 +601,11 @@ const Builder = struct {
     /// Puts a pending list marker on a line of its own, for items that start with a block that
     /// cannot carry the marker, such as a code block.
     fn marker_flush(builder: *Builder) void {
-        if (!builder.text_block_begin()) return;
+        if (!builder.marker_pending) return;
+        builder.marker_pending = false;
         const indent_rest = builder.indent();
+        builder.paragraph_start = builder.length();
+        builder.marker_append();
         builder.paragraph_end(.{
             .before = builder.gap(),
             .indent_first = indent_rest - builder.scaled(list_indent),
@@ -543,20 +613,6 @@ const Builder = struct {
             .marker_tabs = true,
         });
         builder.gap_small_next = true;
-    }
-
-    fn text_block_end(builder: *Builder, before: f64, after: f64) void {
-        const indent_rest = builder.indent();
-        const marker_width = if (builder.text_marker) builder.scaled(list_indent) else 0;
-        builder.paragraph_end(.{
-            .before = before,
-            .after = after,
-            .indent_first = indent_rest - marker_width,
-            .indent_rest = indent_rest,
-            .line_spacing = builder.font_size(builder.heading_level) * 0.28,
-            .marker_tabs = builder.text_marker,
-        });
-        builder.text_marker = false;
     }
 };
 
@@ -584,8 +640,6 @@ fn code_span_append(builder: *Builder, bytes: []const u8) void {
     if (bytes.len == 0) return;
     var style = builder.style_current();
     style.mono = true;
-    const code_attributes = builder.attributes(style);
-    dictionary_set(code_attributes, text_system.code_span_key(), cocoa.color("secondarySystemFillColor"));
     // Kerning after the character before the span and after the last character of the span
     // makes room for the padding, so the background does not cover the text around it.
     const kern = cocoa.number_float(text_system.code_span_padding);
@@ -601,7 +655,7 @@ fn code_span_append(builder: *Builder, bytes: []const u8) void {
             });
         }
     }
-    builder.append(bytes, code_attributes);
+    builder.append_run(bytes, style);
     objc.send(void, builder.storage, "addAttribute:value:range:", .{
         cocoa.NSKernAttributeName,
         kern,
@@ -657,16 +711,12 @@ fn event_apply(builder: *Builder, event: markdown.Event) void {
             builder.marker_flush();
             container_end(builder);
         },
-        .paragraph_start => builder.text_marker = builder.text_block_begin(),
+        .paragraph_start => builder.text_block_begin(builder.gap(), 0),
         .paragraph_end => {
-            builder.text_block_end(builder.gap(), 0);
+            builder.text_block_end();
             builder.paragraph_end_location = builder.length();
         },
-        .heading_start => |level| {
-            assert(level >= 1 and level <= 6);
-            builder.heading_level = level;
-            builder.text_marker = builder.text_block_begin();
-        },
+        .heading_start => |level| heading_begin(builder, level),
         .heading_end => heading_end(builder),
         .code_block_start => |info| code_begin(builder, info),
         .code_line => |line| switch (builder.code_mode) {
@@ -766,6 +816,9 @@ fn footnote_end(builder: *Builder) void {
     assert(builder.frame_count >= 2);
     assert(builder.frames[builder.frame_count - 1] == .item);
     const number = builder.frames[builder.frame_count - 2].list.number;
+    const end = builder.length();
+    const joins = !builder.marker_pending and builder.paragraph_end_location == end;
+    if (!joins) builder.text_block_begin(builder.gap(), 0);
     var buffer: [32]u8 = undefined;
     assert(builder.link == null);
     builder.link = cocoa.string(std.fmt.bufPrint(&buffer, "#fnref-{d}", .{number}) catch {
@@ -774,8 +827,7 @@ fn footnote_end(builder: *Builder) void {
     const back_attributes = builder.attributes(.{});
     builder.link = null;
     const back = " \u{21A9}\u{FE0E}";
-    const end = builder.length();
-    if (!builder.marker_pending and builder.paragraph_end_location == end) {
+    if (joins) {
         assert(end > 0);
         const style = objc.send(
             ?Id,
@@ -794,24 +846,27 @@ fn footnote_end(builder: *Builder) void {
         ));
         objc.send(void, builder.storage, "insertAttributedString:atIndex:", .{ piece, end - 1 });
     } else {
-        builder.text_marker = builder.text_block_begin();
         builder.append(back, back_attributes);
-        builder.text_block_end(builder.gap(), 0);
+        builder.text_block_end();
     }
     container_end(builder);
     container_end(builder);
 }
 
-fn heading_end(builder: *Builder) void {
-    const level = builder.heading_level;
+fn heading_begin(builder: *Builder, level: u8) void {
     assert(level >= 1 and level <= 6);
-    heading_record(builder);
+    builder.heading_level = level;
     const top = builder.block_first and builder.frame_count == 0;
     const before_factor: f64 = if (top) 0 else if (level <= 2) 1.5 else 1.1;
-    builder.text_block_end(
+    builder.text_block_begin(
         builder.scaled(size_body * before_factor),
         builder.scaled(size_body * 0.2),
     );
+}
+
+fn heading_end(builder: *Builder) void {
+    heading_record(builder);
+    builder.text_block_end();
     builder.heading_level = 0;
 }
 
