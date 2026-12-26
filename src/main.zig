@@ -120,6 +120,7 @@ fn controller_class() Id {
         .{ .name = "draggingEntered:", .types = "Q@:@", .implementation = &drag_entered },
         .{ .name = "performDragOperation:", .types = "B@:@", .implementation = &drag_perform },
         .{ .name = "reloadDocument:", .types = "v@:@", .implementation = &action_reload },
+        .{ .name = "findInDocument:", .types = "v@:@", .implementation = &action_find },
         .{ .name = "printDocument:", .types = "v@:@", .implementation = &action_print },
         .{ .name = "zoomIn:", .types = "v@:@", .implementation = &action_zoom_in },
         .{ .name = "zoomOut:", .types = "v@:@", .implementation = &action_zoom_out },
@@ -148,6 +149,11 @@ fn controller_class() Id {
         },
         .{ .name = "outlineClicked:", .types = "v@:@", .implementation = &outline_clicked },
         .{
+            .name = "textViewDidChangeSelection:",
+            .types = "v@:@",
+            .implementation = &selection_changed,
+        },
+        .{
             .name = "textView:clickedOnLink:atIndex:",
             .types = "B@:@@Q",
             .implementation = &link_clicked,
@@ -167,6 +173,7 @@ fn controller_class() Id {
         .{ .name = "viewWidthSettled:", .types = "v@:@", .implementation = &view_width_settled },
         .{ .name = "documentsContinue:", .types = "v@:@", .implementation = &documents_continue },
         .{ .name = "viewBoundsChanged:", .types = "v@:@", .implementation = &view_bounds_changed },
+        .{ .name = "tableDidScroll:", .types = "v@:@", .implementation = &table_scrolled },
     }, false);
 }
 
@@ -384,6 +391,11 @@ fn action_reload(_: Id, _: Selector, _: ?Id) callconv(.c) void {
     };
 }
 
+fn action_find(_: Id, _: Selector, item: Id) callconv(.c) void {
+    const shown = document.current() orelse return;
+    shown.search.action(objc.send(isize, item, "tag", .{}));
+}
+
 fn action_print(_: Id, _: Selector, _: ?Id) callconv(.c) void {
     if (document.current()) |shown| document.print(shown);
 }
@@ -467,6 +479,9 @@ fn validate_item(_: Id, _: Selector, item: Id) callconv(.c) bool {
         return document.history_peek(shown, .forward) != null;
     }
     if (action == objc.selector("loadRemoteImages:")) return shown.remote_missing;
+    if (action == objc.selector("findInDocument:")) {
+        return shown.search.action_possible(objc.send(isize, item, "tag", .{}));
+    }
     return true;
 }
 
@@ -543,6 +558,11 @@ fn view_bounds_changed(_: Id, _: Selector, notification: Id) callconv(.c) void {
     if (document.find(.scroll_view, scroll_view)) |scrolled| document.outline_follow(scrolled);
 }
 
+fn table_scrolled(_: Id, _: Selector, table_view: Id) callconv(.c) void {
+    const window = objc.send(?Id, table_view, "window", .{});
+    if (document.find(.window, window)) |shown| shown.search.table_scroll();
+}
+
 fn outline_row_count(_: Id, _: Selector, table: ?Id) callconv(.c) isize {
     const shown = document.find(.outline_view, table) orelse return 0;
     return shown.content.heading_count;
@@ -610,6 +630,13 @@ fn outline_clicked(_: Id, _: Selector, table: Id) callconv(.c) void {
     const row = objc.send(isize, table, "clickedRow", .{});
     if (row < 0 or row >= shown.content.heading_count) return;
     document.heading_click(shown, @intCast(row));
+}
+
+/// A wide table has a text view of its own, so the window identifies the document.
+fn selection_changed(_: Id, _: Selector, notification: Id) callconv(.c) void {
+    const text_view = objc.send(Id, notification, "object", .{});
+    const window = objc.send(?Id, text_view, "window", .{});
+    if (document.find(.window, window)) |shown| shown.search.selection_change(text_view);
 }
 
 /// Schemes that a click may hand to another application. A document is untrusted input, so a
@@ -803,18 +830,18 @@ fn menu_edit_add(bar: Id) void {
         .{ .title = "Copy", .action = "copy:", .key = "c" },
         .{ .title = "Select All", .action = "selectAll:", .key = "a" },
         separator,
-        .{ .title = "Find…", .action = "performTextFinderAction:", .key = "f", .tag = 1 },
-        .{ .title = "Find Next", .action = "performTextFinderAction:", .key = "g", .tag = 2 },
+        .{ .title = "Find…", .action = "findInDocument:", .key = "f", .tag = 1 },
+        .{ .title = "Find Next", .action = "findInDocument:", .key = "g", .tag = 2 },
         .{
             .title = "Find Previous",
-            .action = "performTextFinderAction:",
+            .action = "findInDocument:",
             .key = "g",
             .modifiers = command_shift,
             .tag = 3,
         },
         .{
             .title = "Use Selection for Find",
-            .action = "performTextFinderAction:",
+            .action = "findInDocument:",
             .key = "e",
             .tag = 7,
         },

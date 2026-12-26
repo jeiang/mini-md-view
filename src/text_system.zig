@@ -630,8 +630,8 @@ fn image_cell_tracks(_: Id, _: objc.Selector) callconv(.c) bool {
 
 var text_view_class: ?Id = null;
 
-/// A text view that copies the wide tables in its selection too. The caller owns it.
-pub fn text_view_new(frame: cocoa.Rect, container: Id) Id {
+/// The text views of this class copy the wide tables and the images in their selection too.
+fn text_view_alloc() Id {
     if (text_view_class == null) {
         text_view_class = objc.class_define("MdvTextView", "NSTextView", &.{.{
             .name = selection_write_name,
@@ -639,8 +639,12 @@ pub fn text_view_new(frame: cocoa.Rect, container: Id) Id {
             .implementation = &selection_write,
         }}, false);
     }
-    const allocated = objc.send(Id, text_view_class.?, "alloc", .{});
-    return objc.send(Id, allocated, "initWithFrame:textContainer:", .{ frame, container });
+    return objc.send(Id, text_view_class.?, "alloc", .{});
+}
+
+/// The caller owns the text view.
+pub fn text_view_new(frame: cocoa.Rect, container: Id) Id {
+    return objc.send(Id, text_view_alloc(), "initWithFrame:textContainer:", .{ frame, container });
 }
 
 const selection_write_name = "writeSelectionToPasteboard:types:";
@@ -744,7 +748,7 @@ var table_scroll_class: ?Id = null;
 /// sideways only.
 pub fn table_view_new(table_text: Id, width: f64) Id {
     const dimension_max = 1.0e7;
-    const text_view = objc.autorelease(objc.send(Id, objc.alloc("NSTextView"), "initWithFrame:", .{
+    const text_view = objc.autorelease(objc.send(Id, text_view_alloc(), "initWithFrame:", .{
         cocoa.Rect.init(0, 0, width, dimension_max),
     }));
     const container = objc.send(Id, text_view, "textContainer", .{});
@@ -770,11 +774,14 @@ pub fn table_view_new(table_text: Id, width: f64) Id {
     objc.send(void, text_view, "setFrameSize:", .{cocoa.Size{ .width = width, .height = height }});
 
     if (table_scroll_class == null) {
-        table_scroll_class = objc.class_define("MdvTableScrollView", "NSScrollView", &.{.{
-            .name = "scrollWheel:",
-            .types = "v@:@",
-            .implementation = &table_scroll_wheel,
-        }}, false);
+        table_scroll_class = objc.class_define("MdvTableScrollView", "NSScrollView", &.{
+            .{ .name = "scrollWheel:", .types = "v@:@", .implementation = &table_scroll_wheel },
+            .{
+                .name = "reflectScrolledClipView:",
+                .types = "v@:@",
+                .implementation = &table_scrolled,
+            },
+        }, false);
     }
     // Legacy scrollers take room below the table; overlay scrollers lie on top of it.
     const scroller = objc.class("NSScroller");
@@ -812,6 +819,14 @@ fn table_scroll_wheel(view: Id, _: objc.Selector, event: Id) callconv(.c) void {
         }
     }
     objc.send_super(void, view, "NSScrollView", "scrollWheel:", .{event});
+}
+
+/// Tells the delegate of the text view when a table scrolls.
+fn table_scrolled(view: Id, _: objc.Selector, clip_view: Id) callconv(.c) void {
+    objc.send_super(void, view, "NSScrollView", "reflectScrolledClipView:", .{clip_view});
+    const text_view = objc.send(?Id, view, "documentView", .{}) orelse return;
+    const delegate = objc.send(?Id, text_view, "delegate", .{}) orelse return;
+    objc.send(void, delegate, "tableDidScroll:", .{view});
 }
 
 /// Puts the scroll view of each wide table that is laid out on its placeholder. Called after

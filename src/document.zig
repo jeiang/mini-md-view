@@ -15,6 +15,7 @@ const markdown = @import("markdown.zig");
 const render = @import("render.zig");
 const remote = @import("remote.zig");
 const history = @import("history.zig");
+const find_module = @import("find.zig");
 const text_system = @import("text_system.zig");
 const Id = objc.Id;
 
@@ -38,6 +39,7 @@ pub const Document = struct {
     text_view: Id,
     /// Owns the text system: the layout manager, the container, and through them the text.
     text_storage: Id,
+    search: find_module.Search,
     outline_view: Id,
     /// Modification time of the file when it was last loaded, in seconds.
     modified: f64,
@@ -431,6 +433,7 @@ pub fn close(document: *Document) void {
     objc.send(void, document.outline_view, "setDelegate:", .{@as(?Id, null)});
     objc.send(void, document.outline_view, "setDataSource:", .{@as(?Id, null)});
     objc.send(void, document.text_view, "setDelegate:", .{@as(?Id, null)});
+    document.search.deinit();
     // Diagram attachments point into the document's content. Drop them before the slot is reused.
     const empty = objc.new("NSAttributedString");
     objc.send(void, document.text_storage, "setAttributedString:", .{empty});
@@ -647,6 +650,7 @@ fn show(document: *Document) void {
     document.column_width = column_width(document);
     const inset = inset_wanted(document);
     const file_path = cocoa.string(document.path());
+    document.search.text_change();
     // The old attributed string points into `content`, so it goes away before the rebuild.
     const empty = objc.new("NSAttributedString");
     objc.send(void, document.text_storage, "setAttributedString:", .{empty});
@@ -1200,8 +1204,6 @@ fn content_create(document: *Document, controller: Id) Id {
         cocoa.Size{ .width = dimension_max, .height = dimension_max },
     });
     objc.send(void, text_view, "setBackgroundColor:", .{cocoa.color("textBackgroundColor")});
-    objc.send(void, text_view, "setUsesFindBar:", .{true});
-    objc.send(void, text_view, "setIncrementalSearchingEnabled:", .{true});
     objc.send(void, text_view, "setDisplaysLinkToolTips:", .{true});
     objc.send(void, text_view, "setDelegate:", .{controller});
     const link_attributes = objc.new("NSMutableDictionary");
@@ -1223,5 +1225,6 @@ fn content_create(document: *Document, controller: Id) Id {
     document.text_storage = text_storage;
     document.text_view = text_view;
     document.scroll_view = scroll_view;
+    document.search.init(text_view, scroll_view);
     return scroll_view;
 }

@@ -50,15 +50,14 @@ gives the Liquid Glass design only to such binaries. The flake provides that SDK
 - Lists the headings in a sidebar. Select one to go to it. As you scroll, the sidebar selects the
   heading of the section at the top of the window.
 - Follows the system appearance and accent color.
-- Find, copy, print and zoom work on the whole document, diagrams included. The zoom applies to
-  every window, and the viewer remembers it.
+- Copy, print and zoom work on the whole document, diagrams included. Find searches everything but
+  the texts in diagrams. The zoom applies to every window, and the viewer remembers it.
 - Print fits the text to the width of the page. The size of the window, the zoom and Full Width do
   not change the pages.
 - View > Full Width makes the text column as wide as the window, so that there is less to scroll.
   It applies to every window, and the viewer remembers it.
-- A table too wide for the text column scrolls sideways on its own. Copying the text around such a
-  table copies the table too, but Find does not reach into it. On paper, its columns get narrower
-  instead.
+- A table too wide for the text column scrolls sideways on its own. Find scrolls it to a match, and
+  copying the text around it copies the table too. On paper, its columns get narrower instead.
 - Links to headings, by the names that GitHub gives them, scroll there. Links to other Markdown
   files show them in the same window, and web and mail links go to the default application. A
   link to any other local file shows the file in Finder and does not open it, so a document
@@ -113,6 +112,7 @@ blocks are shown plain. The licenses of tree-sitter and the grammars are in the 
 | `src/image_file.zig` | Local images, and the size limit of every image |
 | `src/remote.zig`, `src/address.zig` | Remote images: which addresses, approval and fetching |
 | `src/document.zig` | The document pool, windows, loading, reloading and printing |
+| `src/find.zig` | The text that the find bar searches, and where its matches are |
 | `src/history.zig` | The files and scroll positions that a window showed |
 | `src/main.zig` | Application delegate, menus, toolbar |
 | `src/command.zig` | The `mdv` command, which passes files to the app |
