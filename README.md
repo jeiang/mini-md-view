@@ -81,10 +81,11 @@ a dropped tag. Other HTML is shown as text.
 Mermaid: `flowchart`/`graph`, `sequenceDiagram`, `stateDiagram`, `classDiagram`, `erDiagram`,
 `pie` and `gantt`. A diagram that cannot be laid out is shown as its source, with the reason.
 
-Syntax highlighting: fenced code blocks in Bash, C, C++, CSS, Go, HTML, JavaScript, JSON, Nix,
-Python, Rust, TOML, TSX, TypeScript, YAML and Zig are colored with tree-sitter. The fence names
-the language, for example `py` or `python`. Other code blocks are shown plain. The licenses of
-tree-sitter and the grammars are in the app bundle, in `Contents/Resources/licenses`.
+Syntax highlighting: fenced code blocks in Bash, C, C++, CSS, Go, HCL (Terraform), HTML,
+JavaScript, JSON, Kotlin, Nix, Python, Rust, Swift, TOML, TSX, TypeScript, YAML and Zig are
+colored with tree-sitter. The fence names the language, for example `py` or `python`. Other code
+blocks are shown plain. The licenses of tree-sitter and the grammars are in the app bundle, in
+`Contents/Resources/licenses`.
 
 ## Design
 
@@ -94,6 +95,7 @@ tree-sitter and the grammars are in the app bundle, in `Contents/Resources/licen
 | `src/mermaid.zig`, `src/mermaid/` | Mermaid source to a display list |
 | `src/highlight.zig`, `src/highlight_languages.zig` | Code to colored spans, with tree-sitter |
 | `src/query_image.c`, `tools/queries.zig` | The highlight queries, compiled during the build |
+| `src/highlight_hcl.scm` | The highlight query for Terraform, whose grammar has none |
 | `src/scene.zig` | The display list: shapes, lines and text with semantic colors |
 | `src/render.zig` | Events to an attributed string for TextKit |
 | `src/text_system.zig` | The TextKit classes that lay out and draw that string |

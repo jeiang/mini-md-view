@@ -96,6 +96,18 @@
             .url = "https://github.com/nix-community/tree-sitter-nix/archive/refs/tags/v0.3.0.tar.gz",
             .hash = "N-V-__8AALFvCwC2emRL95X_BumYg4j2s-aFZgF2BTmZWEZO",
         },
+        .tree_sitter_hcl = .{
+            .url = "https://github.com/tree-sitter-grammars/tree-sitter-hcl/archive/refs/tags/v1.2.0.tar.gz",
+            .hash = "N-V-__8AALpBUAD-_heHkEN2HpSdgPRscEBWDdObUIsRb5dg",
+        },
+        .tree_sitter_kotlin = .{
+            .url = "https://github.com/fwcd/tree-sitter-kotlin/archive/refs/tags/0.3.8.tar.gz",
+            .hash = "N-V-__8AAJDidQH49dvfObVZZawejaO4XMsuHJtV-esBrGJc",
+        },
+        .tree_sitter_swift = .{
+            .url = "https://github.com/alex-pinkus/tree-sitter-swift/archive/refs/tags/0.7.4-with-generated-files.tar.gz",
+            .hash = "N-V-__8AAH14NwT08iYBxIQwBx0pk5_0DlIXXqkTOHtgBGbh",
+        },
     },
     .paths = .{
         "build.zig",

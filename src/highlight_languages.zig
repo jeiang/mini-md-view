@@ -16,7 +16,8 @@ pub const Language = struct {
 };
 
 pub const Query = struct {
-    package: []const u8,
+    /// Null for a file of this repository.
+    package: ?[]const u8,
     path: []const u8,
 };
 
@@ -58,6 +59,12 @@ pub const languages = [_]Language{
         .queries = query("tree_sitter_go"),
     },
     .{
+        .name = "hcl",
+        .aliases = &.{ "terraform", "tf" },
+        .package = "tree_sitter_hcl",
+        .queries = &.{.{ .package = null, .path = "src/highlight_hcl.scm" }},
+    },
+    .{
         .name = "html",
         .package = "tree_sitter_html",
         .queries = query("tree_sitter_html"),
@@ -79,6 +86,12 @@ pub const languages = [_]Language{
         .queries = query("tree_sitter_json"),
     },
     .{
+        .name = "kotlin",
+        .aliases = &.{ "kt", "kts" },
+        .package = "tree_sitter_kotlin",
+        .queries = query("tree_sitter_kotlin"),
+    },
+    .{
         .name = "nix",
         .package = "tree_sitter_nix",
         .queries = query("tree_sitter_nix"),
@@ -94,6 +107,11 @@ pub const languages = [_]Language{
         .aliases = &.{"rs"},
         .package = "tree_sitter_rust",
         .queries = query("tree_sitter_rust"),
+    },
+    .{
+        .name = "swift",
+        .package = "tree_sitter_swift",
+        .queries = query("tree_sitter_swift"),
     },
     .{
         .name = "toml",

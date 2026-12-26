@@ -202,7 +202,10 @@ fn queries_module(b: *std.Build, optimize: std.builtin.OptimizeMode) *std.Build.
     const directory = run.addOutputDirectoryArg2("queries", .{});
     for (highlight_languages) |language| {
         for (language.queries) |query| {
-            run.addFileArg(package_path(b, query.package, query.path));
+            run.addFileArg(if (query.package) |package|
+                package_path(b, package, query.path)
+            else
+                b.path(query.path));
         }
     }
     return b.createModule(.{ .root_source_file = directory.path(b, "queries.zig") });
