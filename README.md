@@ -77,6 +77,10 @@ Markdown: CommonMark blocks and inlines, plus GFM tables, task lists, strikethro
 alerts and footnotes, and YAML front matter. Images load from local files, and from `https`
 addresses that you approve.
 
+Formulas between `$` or `$$` become one line of text: `\frac{N^2}{2}` is shown as N²/2. Greek
+letters, operators, functions, roots, sub- and superscripts work. A formula with any other TeX
+command, such as a matrix, is shown as its source, and so is a `math` code block.
+
 Raw HTML: comments are hidden, and `<br>`, `<img>` (with `width` and `height`) and `<a href>`
 work. `<b>`, `<strong>`, `<i>`, `<em>`, `<s>`, `<del>`, `<code>`, `<kbd>`, `<sub>` and `<sup>`
 style their text. `<h1>` to `<h6>` at the start of a line are headings, and `<details>` is always
@@ -101,6 +105,7 @@ blocks are shown plain. The licenses of tree-sitter and the grammars are in the 
 | File | Role |
 |:-----|:-----|
 | `src/markdown.zig`, `src/markdown_inline.zig` | Markdown to a flat event stream |
+| `src/markdown_math.zig` | TeX formulas to text for that stream |
 | `src/mermaid.zig`, `src/mermaid/` | Mermaid source to a display list |
 | `src/highlight.zig`, `src/highlight_languages.zig` | Code to colored spans, with tree-sitter |
 | `src/query_image.c`, `tools/queries.zig` | The highlight queries, compiled during the build |

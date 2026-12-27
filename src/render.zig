@@ -143,8 +143,8 @@ const FontStyle = struct {
     mono: bool = false,
     bold: bool = false,
     italic: bool = false,
-    /// Small and lowered, or small and raised.
-    script: enum { none, sub, super } = .none,
+    /// Small, and lowered or raised. `nested` is a script inside of one of the other kind.
+    script: enum { none, sub, super, nested } = .none,
     size: u8 = 0,
 };
 const font_sizes_count = 9;
@@ -314,7 +314,7 @@ const Builder = struct {
             .italic = builder.italic_depth > 0,
             .mono = builder.code_depth > 0,
             .script = if (builder.superscript_depth > 0)
-                .super
+                if (builder.subscript_depth > 0) .nested else .super
             else if (builder.subscript_depth > 0) .sub else .none,
             .size = builder.heading_level,
         };
@@ -341,7 +341,12 @@ const Builder = struct {
             dictionary_set(result, cocoa.NSToolTipAttributeName, link);
         }
         if (style.script != .none) {
-            const share: f64 = if (style.script == .super) 0.35 else -0.2;
+            const share: f64 = switch (style.script) {
+                .none => unreachable,
+                .sub => -0.2,
+                .super => 0.35,
+                .nested => 0.15,
+            };
             const offset: isize = @intFromFloat(@round(builder.font_size(style.size) * share));
             dictionary_set(result, cocoa.NSBaselineOffsetAttributeName, cocoa.number(offset));
         }

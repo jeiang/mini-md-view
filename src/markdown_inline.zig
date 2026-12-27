@@ -12,10 +12,13 @@
 //! `<img>` is an image, `<a href>` is a link, the tags of `html_styles` style their content, and
 //! the tags of `html_wrappers` are dropped. A link can lead to the `id` of these tags, and to
 //! `<a name>`. Any other tag is text.
+//!
+//! Formulas between `$` or `$$` become tokens in `markdown_math.zig`.
 
 const std = @import("std");
 const assert = std.debug.assert;
 const markdown = @import("markdown.zig");
+const math = @import("markdown_math.zig");
 const Event = markdown.Event;
 const Definition = markdown.Definition;
 const Footnote = markdown.Footnote;
@@ -50,12 +53,14 @@ const html_styles = [_]struct { name: []const u8, style: Style }{
     .{ .name = "sub", .style = .subscript }, .{ .name = "sup", .style = .superscript },
 };
 
-const Style = enum(u8) { emphasis, strong, strike, code, subscript, superscript };
+pub const Style = enum(u8) { emphasis, strong, strike, code, subscript, superscript };
 
 const Mark = enum(u8) { emphasis, strong, strike };
 
 const Kind = enum(u8) {
     text,
+    /// Characters of a formula, which are not in the text.
+    symbol,
     code,
     soft_break,
     hard_break,
@@ -86,7 +91,7 @@ pub const Token = struct {
     /// Byte range in the text.
     start: u32,
     end: u32,
-    /// Links, images and anchors: the address, or the name of the anchor.
+    /// Links, images and anchors: the address, or the name of the anchor. Symbols: the characters.
     destination: []const u8 = "",
     /// Style tags only.
     style: Style = undefined,
@@ -195,6 +200,7 @@ const Scanner = struct {
     line_break: ?u32 = null,
     overflow: bool = false,
     comment_end: Search = .{ .needle = "-->" },
+    formula_end: Search = .{ .needle = "$$" },
     address_end: Search = .{ .needle = "> \t\n", .any = true },
     address_scheme: Search = .{ .needle = "://" },
     at_sign: Search = .{ .needle = "@" },
@@ -264,6 +270,7 @@ const Scanner = struct {
                 ']' => scanner.scan_bracket_close(),
                 '<' => scanner.scan_angle(),
                 '&' => scanner.scan_entity(),
+                '$' => scanner.scan_formula(),
                 '\n' => scanner.scan_break(),
                 ':' => scanner.scan_url(),
                 else => scanner.position += 1,
@@ -325,6 +332,54 @@ const Scanner = struct {
             return scanner.advance_to(cursor + length);
         }
         scanner.position += length;
+    }
+
+    /// A formula stands between `$` or `$$`. A formula that cannot be converted is shown as code.
+    fn scan_formula(scanner: *Scanner) void {
+        const start = scanner.position;
+        const length = run_length(scanner.rest(), '$');
+        const end = scanner.formula_match(length) orelse {
+            scanner.position += length;
+            return;
+        };
+        scanner.run_flush(start);
+        std.mem.replaceScalar(u8, scanner.text[start..end], '\n', ' ');
+        var content = scanner.text[start + length .. end - length];
+        // GitHub also has $`…`$, for formulas that Markdown would change.
+        if (content.len > 2 and content[0] == '`' and content[content.len - 1] == '`') {
+            content = content[1 .. content.len - 1];
+        }
+        if (math.convert(content, scanner.tokens[scanner.token_count..])) |count| {
+            scanner.token_count += count;
+            scanner.line_empty = false;
+        } else {
+            scanner.token_add(.{ .kind = .code, .start = start, .end = end });
+        }
+        scanner.advance_to(end);
+    }
+
+    /// Returns where the formula at the position ends. The `$` of a price or of a variable in a
+    /// shell does not start one: a formula between single `$` is on one line, with no space inside
+    /// next to them, and no letter or digit outside.
+    fn formula_match(scanner: *Scanner, length: u32) ?u32 {
+        const text = scanner.text;
+        const start = scanner.position + length;
+        if (length == 2) {
+            const close = scanner.formula_end.from(text, start);
+            const empty = std.mem.trim(u8, text[start..close], " \t\n").len == 0;
+            return if (close == text.len or empty) null else close + length;
+        }
+        if (length != 1 or start == text.len or std.ascii.isWhitespace(text[start])) return null;
+        if (start > 1 and std.ascii.isAlphanumeric(text[start - 2])) return null;
+        var close = start;
+        while (close < text.len and text[close] != '$') {
+            if (text[close] == '\n') return null;
+            close += if (text[close] == '\\') 2 else 1;
+        }
+        if (close >= text.len or std.ascii.isWhitespace(text[close - 1])) return null;
+        const after = scanner.byte_at(close + 1);
+        const variable = std.mem.indexOfScalar(u8, "$({", after) != null;
+        return if (variable or std.ascii.isAlphanumeric(after)) null else close + length;
     }
 
     fn scan_delimiter(scanner: *Scanner) void {
@@ -1022,6 +1077,7 @@ const Emitter = struct {
         const bytes = emitter.text[token.start..token.end];
         switch (token.kind) {
             .text, .link_open, .image_open, .anchor_open, .style_open => emitter.text_add(bytes),
+            .symbol => emitter.text_add(token.destination),
             .style_start => emitter.add(switch (token.style) {
                 .emphasis => .emphasis_start,
                 .strong => .strong_start,

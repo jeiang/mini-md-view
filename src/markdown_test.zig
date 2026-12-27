@@ -327,6 +327,66 @@ test "markdown: HTML headings and summaries" {
     );
 }
 
+test "markdown: formulas" {
+    try expect(
+        "$x_1 \\le \\frac{a}{2}$, $\\Delta E_{00} < 10^{-4}$",
+        "<p><em>x</em><sub>1</sub> ≤ <em>a</em>/2, Δ<em>E</em><sub>00</sub> < 10<sup>−4</sup></p>",
+    );
+    try expect(
+        "$$\n\\text{DR} = \\sqrt{N + 1}\\ \\text{dB}\n$$",
+        "<p>DR = √(<em>N </em>+ 1) dB</p>",
+    );
+    try expect(
+        "$\\frac{1 + x}{\\max(x, y)}$",
+        "<p>(1 + <em>x</em>)/max(<em>x</em>, <em>y</em>)</p>",
+    );
+    try expect("$2^{n_i}$", "<p>2<sup><em>n</em><sub><em>i</em></sub></sup></p>");
+    try expect("$10\\times$ $-1$ $2\\times 3$", "<p>10× −1 2 × 3</p>");
+    try expect("$\\mathbf{\\sim 5\\%}$ $\\mathbb{R}^2$", "<p><b>∼ 5%</b> ℝ<sup>2</sup></p>");
+    try expect("$`a_b/c`$", "<p><em>a</em><sub><em>b</em></sub>/<em>c</em></p>");
+    try expect(
+        "| $a \\| b$ |\n|---|",
+        "<table 1><tr head><td default><em>a</em>|<em>b</em></td></tr></table>",
+    );
+}
+
+test "markdown: text that is not a formula" {
+    for ([_][]const u8{
+        "$5 and $10, US$5 or 5$",
+        "$HOME/bin:$PATH and $A-$B",
+        "$(dirname \"$0\") and $x${y}",
+        "$ a$ $a $ $$ $$",
+        "$a\nb$",
+        "$$a",
+    }) |text| {
+        const result = markdown.parse(&storage, text);
+        for (result.events[1 .. result.events.len - 1]) |event| {
+            try std.testing.expect(event == .text or event == .soft_break);
+        }
+    }
+    try expect("\\$a$ `$a$`", "<p>$a$ <code>$a$</code></p>");
+}
+
+test "markdown: a formula that is not supported is shown as its source" {
+    for ([_][]const u8{
+        "$\\begin{matrix}a\\end{matrix}$",
+        "$\\unknown$",
+        "$a_{b$",
+        "$a}$",
+        "$a^$",
+        "$a & b$",
+        "$\\frac{a}$",
+        "$\\text{a$",
+        "$\\sqrt{}$",
+        "$\\\\$",
+        "$" ++ "{{{{{{{{{{{{{{{{{a}}}}}}}}}}}}}}}}}" ++ "$",
+    }) |source| {
+        const result = markdown.parse(&storage, source);
+        try std.testing.expectEqual(3, result.events.len);
+        try std.testing.expectEqualStrings(source, result.events[1].code);
+    }
+}
+
 test "markdown: alerts" {
     try expect("> [!NOTE]\n> Body *x*.", "<quote note><p>Body <em>x</em>.</p></quote>");
     try expect("> [!tip]  \n> a", "<quote tip><p>a</p></quote>");
@@ -358,12 +418,13 @@ test "markdown: front matter" {
 
 test "markdown: every prefix and every single-byte mutation parses" {
     const sample = "# T\n> - [x] *a* **b** `c` [d](e) ![f](g)\n>   1. x\n\n```m\ny\n```\n" ++
-        "| a | b |\n|---|:-:|\n| 1 | 2 |\n\n[r]: <u>\n<br>&amp;~~z~~ https://q.r\n";
+        "| a | b |\n|---|:-:|\n| 1 | 2 |\n\n[r]: <u>\n<br>&amp;~~z~~ https://q.r\n" ++
+        "$\\frac{a}{b_1}^\\circ-\\text{c}$ $$\\sqrt x$$\n";
     for (0..sample.len + 1) |length| {
         const result = markdown.parse(&storage, sample[0..length]);
         try std.testing.expect(!result.truncated);
     }
-    const mutations = "*_`[]()<>!#-|~&\\ \n";
+    const mutations = "*_`[]()<>!#-|~&\\ \n${}^";
     for (0..sample.len) |index| {
         for (mutations) |mutation| {
             @memcpy(source_buffer[0..sample.len], sample);
