@@ -526,7 +526,7 @@ fn window_will_close(_: Id, _: Selector, notification: Id) callconv(.c) void {
 fn view_frame_changed(_: Id, _: Selector, notification: Id) callconv(.c) void {
     const view = objc.send(?Id, notification, "object", .{});
     const resized = document.find(.scroll_view, view) orelse return;
-    document.inset_update(resized);
+    document.column_follow(resized);
     // A render is too slow for every step of a resize, so one follows the last step. The delay
     // does not end while the user drags.
     const delay_seconds = 0.1;

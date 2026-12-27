@@ -180,15 +180,16 @@ pub fn flush(shown: *document.Document) void {
     objc.send(void, objc.class("CATransaction"), "flush", .{});
 }
 
-/// Waits until the layout that runs in the background is done, and what the app does a moment
-/// after an action.
+/// Waits for what the app does a moment after an action, and until the layout that runs in the
+/// background is done.
 pub fn settle(shown: *document.Document) void {
     const pool = objc.Pool.push();
     defer pool.pop();
+    pump(0.25);
+    // The text comes last, because the app can show another one after a resize.
     const layout_manager = objc.send(Id, shown.text_view, "layoutManager", .{});
     const length = objc.send(usize, shown.text_storage, "length", .{});
     while (objc.send(usize, layout_manager, "firstUnlaidCharacterIndex", .{}) < length) pump(0.01);
-    pump(0.25);
 }
 
 /// How far the document can scroll.

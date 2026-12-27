@@ -783,21 +783,11 @@ pub fn table_view_new(table_text: Id, width: f64) Id {
             },
         }, false);
     }
-    // Legacy scrollers take room below the table; overlay scrollers lie on top of it.
-    const scroller = objc.class("NSScroller");
-    const scroller_style = objc.send(isize, scroller, "preferredScrollerStyle", .{});
-    const scroller_height = if (scroller_style == 0)
-        objc.send(f64, scroller, "scrollerWidthForControlSize:scrollerStyle:", .{
-            @as(usize, 0),
-            scroller_style,
-        })
-    else
-        0;
     const scroll_view = objc.autorelease(objc.send(
         Id,
         objc.send(Id, table_scroll_class.?, "alloc", .{}),
         "initWithFrame:",
-        .{cocoa.Rect.init(0, 0, width, height + scroller_height)},
+        .{cocoa.Rect.init(0, 0, width, height + scroller_room())},
     ));
     const elasticity_none: isize = 1;
     objc.send(void, scroll_view, "setDocumentView:", .{text_view});
@@ -807,6 +797,19 @@ pub fn table_view_new(table_text: Id, width: f64) Id {
     objc.send(void, scroll_view, "setDrawsBackground:", .{false});
     objc.send(void, scroll_view, "setVerticalScrollElasticity:", .{elasticity_none});
     return scroll_view;
+}
+
+/// Room that a scroll bar takes beside the content. An overlay scroll bar lies on top of it.
+pub fn scroller_room() f64 {
+    const scroller = objc.class("NSScroller");
+    const style_legacy: isize = 0;
+    const style = objc.send(isize, scroller, "preferredScrollerStyle", .{});
+    if (style != style_legacy) return 0;
+    const size_regular: usize = 0;
+    return objc.send(f64, scroller, "scrollerWidthForControlSize:scrollerStyle:", .{
+        size_regular,
+        style,
+    });
 }
 
 /// Passes mostly vertical scrolling on to the document, so that the table does not stop it.

@@ -27,6 +27,8 @@ const zoom_step = 1.1;
 const inset_min = 28;
 /// Width of the text column at zoom 1. Text lines longer than this are hard to read.
 const column_width_readable = 720;
+/// A resize wraps the text at every step only when that takes less than this.
+const wrap_seconds_max = 0.04;
 /// Space between the top of the visible area and a heading that the outline scrolled to.
 const heading_margin = 16;
 
@@ -68,6 +70,8 @@ pub const Document = struct {
     images: Id,
     /// Width of the text column that the last render fitted tables and images to.
     column_width: f64,
+    /// The last layout of the text down to the reading place took more than `wrap_seconds_max`.
+    layout_slow: bool,
     content: render.Content,
 
     pub fn path(document: *const Document) []const u8 {
@@ -174,6 +178,7 @@ fn window_open(file_path: []const u8, frame: []const u8, controller: Id) OpenErr
     document.outline_selecting = false;
     document.heading_clicked = null;
     document.remote_missing = false;
+    document.layout_slow = false;
     document.images = objc.retain(objc.new("NSMutableDictionary"));
     window_create(document, controller);
     if (frame.len > 0) {
@@ -608,11 +613,12 @@ pub fn full_width_toggle() void {
     work_step();
 }
 
-/// Renders the document again when its text column has another width than the one that tables
-/// and images were fitted to.
+/// Renders the document again when its text column has another width than the one that the text is
+/// laid out in, or that tables and images were fitted to.
 pub fn column_update(document: *Document) void {
     assert(document.open);
-    if (document.column_width != column_width(document)) rerender(document);
+    const width = column_width(document);
+    if (width != column_laid(document) or width != document.column_width) rerender(document);
 }
 
 /// Reads the file into the kept bytes of the document and returns its modification time. On
@@ -645,18 +651,15 @@ fn file_read(document: *Document, file_path: Id) LoadError!f64 {
 fn show(document: *Document) void {
     assert(document.open);
     assert(document.source_length <= markdown.source_size_max);
-    // An empty document hides a scroll bar that takes room, so the widths come before the text
-    // goes.
     document.column_width = column_width(document);
-    const inset = inset_wanted(document);
     const file_path = cocoa.string(document.path());
     document.search.text_change();
     // The old attributed string points into `content`, so it goes away before the rebuild.
     const empty = objc.new("NSAttributedString");
     objc.send(void, document.text_storage, "setAttributedString:", .{empty});
     text_system.tables_remove(document.text_view);
-    // Text that is already there would be laid out again for the new inset.
-    objc.send(void, document.text_view, "setTextContainerInset:", .{inset});
+    // Text that is already there would be laid out again for the new width.
+    column_set(document);
     const parsed = markdown.parse(
         &parse_storage,
         document.source_buffer[0..document.source_length],
@@ -787,8 +790,16 @@ fn place_get(document: *Document) history.Place {
 fn place_show(document: *Document, place: history.Place) void {
     const length = objc.send(usize, document.text_storage, "length", .{});
     const location = @min(length, heading_location(document, place.heading) + place.distance);
+    const start = uptime();
     layout_through(document, location);
+    document.layout_slow = uptime() - start > wrap_seconds_max;
     scroll_set(document, place.offset + location_y(document, location));
+}
+
+/// In seconds.
+fn uptime() f64 {
+    const process = objc.send(Id, objc.class("NSProcessInfo"), "processInfo", .{});
+    return objc.send(f64, process, "systemUptime", .{});
 }
 
 fn title_update(document: *Document) void {
@@ -817,32 +828,59 @@ fn title_update(document: *Document) void {
     objc.send(void, window, "setSubtitle:", .{cocoa.string(subtitle)});
 }
 
+/// Width of the room for the text and its margins. It leaves out a scroll bar that takes room
+/// even while that is hidden, so that the text does not wrap again when the scroll bar appears.
 fn pane_width(document: *const Document) f64 {
-    return objc.send(cocoa.Size, document.scroll_view, "contentSize", .{}).width;
+    const frame = objc.send(cocoa.Rect, document.scroll_view, "frame", .{});
+    return frame.size.width - text_system.scroller_room();
 }
 
-/// Width that the text column has now: a readable line, or all of the pane in full width.
+/// Width that the text column has now: a readable line, or all of the pane in full width and when
+/// the pane has no room for such a line.
 fn column_width(document: *const Document) f64 {
     // A window that is set below its minimum size can have a pane without room for the margins.
-    if (full_width) return @max(1, pane_width(document) - 2 * inset_min);
-    return column_width_readable * zoom_level;
+    const room = @max(1, pane_width(document) - 2 * inset_min);
+    return if (full_width) room else @min(room, column_width_readable * zoom_level);
 }
 
-/// The margins that center the text column in the pane, which can be wider than a readable line.
-fn inset_wanted(document: *const Document) cocoa.Size {
-    return .{
-        .width = @floor(@max(inset_min, (pane_width(document) - column_width(document)) / 2)),
+/// Width of the text column that the text is laid out in.
+fn column_laid(document: *const Document) f64 {
+    const container = objc.send(Id, document.text_view, "textContainer", .{});
+    return objc.send(cocoa.Size, container, "size", .{}).width;
+}
+
+/// Gives the text column its width, and centers it in the pane.
+fn column_set(document: *Document) void {
+    const width = column_width(document);
+    // Another width drops the layout of the text.
+    if (width != column_laid(document)) {
+        const container = objc.send(Id, document.text_view, "textContainer", .{});
+        const height = objc.send(cocoa.Size, container, "size", .{}).height;
+        objc.send(void, container, "setSize:", .{
+            cocoa.Size{ .width = width, .height = height },
+        });
+    }
+    const inset: cocoa.Size = .{
+        .width = @floor(@max(inset_min, (pane_width(document) - width) / 2)),
         .height = 24,
     };
-}
-
-/// Centers the text column again after the pane got another width.
-pub fn inset_update(document: *Document) void {
-    assert(document.open);
-    const inset = inset_wanted(document);
     const inset_old = objc.send(cocoa.Size, document.text_view, "textContainerInset", .{});
     if (inset_old.width == inset.width and inset_old.height == inset.height) return;
     objc.send(void, document.text_view, "setTextContainerInset:", .{inset});
+    // The margins move the text without a layout pass, which would do this.
+    text_system.tables_place(objc.send(Id, document.text_view, "layoutManager", .{}));
+}
+
+/// Follows the pane when it gets another width. The text at the top of the visible area stays
+/// there. Text that wraps slowly keeps its width until the resize pauses and `column_update`
+/// renders it again.
+pub fn column_follow(document: *Document) void {
+    assert(document.open);
+    if (column_laid(document) == column_width(document)) return column_set(document);
+    if (document.layout_slow) return;
+    const place = place_get(document);
+    column_set(document);
+    place_show(document, place);
 }
 
 /// Scrolls the heading to the top of the visible area, just below the toolbar.
@@ -1190,7 +1228,6 @@ fn content_create(document: *Document, controller: Id) Id {
         .width = frame.size.width,
         .height = dimension_max,
     });
-    objc.send(void, container, "setWidthTracksTextView:", .{true});
     objc.send(void, layout_manager, "addTextContainer:", .{container});
 
     const text_view = text_system.text_view_new(frame, container);
