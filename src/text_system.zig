@@ -900,8 +900,17 @@ pub fn tables_remove(text_view: Id) void {
     const count = objc.send(usize, subviews, "count", .{});
     for (0..count) |index| {
         const view = objc.send(Id, subviews, "objectAtIndex:", .{index});
-        if (objc.send(bool, view, "isKindOfClass:", .{class})) {
-            objc.send(void, view, "removeFromSuperview", .{});
-        }
+        if (!objc.send(bool, view, "isKindOfClass:", .{class})) continue;
+        const window = objc.send(?Id, view, "window", .{});
+        objc.send(void, view, "removeFromSuperview", .{});
+        // The window gets the keyboard focus of the removed view, and does nothing with it.
+        const focused = if (window) |shown| objc.send(?Id, shown, "firstResponder", .{}) else null;
+        if (focused != null and focused == window) focus_set(text_view);
     }
+}
+
+/// Gives the keyboard focus to a view in a window.
+pub fn focus_set(view: Id) void {
+    const window = objc.send(Id, view, "window", .{});
+    _ = objc.send(bool, window, "makeFirstResponder:", .{view});
 }

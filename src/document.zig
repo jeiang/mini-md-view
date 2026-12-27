@@ -543,25 +543,33 @@ pub fn rerender(document: *Document) void {
 
 /// Shows the kept bytes of the same file. The selected text stays selected when it is still there.
 fn show_again(document: *Document) void {
-    const selected = objc.send(cocoa.Range, document.text_view, "selectedRange", .{});
-    if (selected.length == 0) return show(document);
-    const string = objc.send(Id, document.text_storage, "string", .{});
-    const text = objc.send(Id, string, "substringWithRange:", .{selected});
-    const heading = heading_above(document, selected.location);
-    const distance = selected.location - heading_location(document, heading);
+    const search = &document.search;
+    const range = objc.send(cocoa.Range, search.selected_view, "selectedRange", .{});
+    if (range.length == 0) return show(document);
+    const selected = search.selection_get();
+    const text = objc.send(Id, search.string_get(), "substringWithRange:", .{selected});
+    const heading = heading_above(document, search.document_location(selected.location));
+    const view = document.text_view;
+    const distance = selected.location -
+        search.location_of(view, heading_location(document, heading));
+    const focused = objc.send(?Id, document.window, "firstResponder", .{}) == search.selected_view;
     show(document);
-    const length = objc.send(usize, document.text_storage, "length", .{});
-    const location = @min(length, heading_location(document, heading) + distance);
-    const range = text_near(document, text, location) orelse return;
-    objc.send(void, document.text_view, "setSelectedRange:", .{range});
+    const start = search.location_of(view, heading_location(document, heading));
+    const near = text_near(search.string_get(), text, start + distance) orelse return;
+    search.selection_set(near);
+    if (!focused or search.selected_view == view) return;
+    // Only a view in the window can get the keyboard focus.
+    layout_through(document, search.document_location(near.location));
+    text_system.tables_place(objc.send(Id, view, "layoutManager", .{}));
+    text_system.focus_set(search.selected_view);
 }
 
-/// The occurrence of the text that starts closest to a string position.
-fn text_near(document: *const Document, text: Id, location: usize) ?cocoa.Range {
+/// The occurrence of a text in a string that starts closest to a position.
+fn text_near(string: Id, text: Id, wanted: usize) ?cocoa.Range {
     const search_literal: usize = 2;
     const search_backwards: usize = 4;
-    const string = objc.send(Id, document.text_storage, "string", .{});
     const length = objc.send(usize, string, "length", .{});
+    const location = @min(length, wanted);
     const size = objc.send(usize, text, "length", .{});
     const after = objc.send(cocoa.Range, string, "rangeOfString:options:range:", .{
         text,

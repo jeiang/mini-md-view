@@ -83,6 +83,32 @@ pub const Search = struct {
         objc.send(void, search.finder, "setFindIndicatorNeedsUpdate:", .{true});
     }
 
+    /// The selected range of the text.
+    pub fn selection_get(search: *Search) cocoa.Range {
+        const range = objc.send(cocoa.Range, search.selected_view, "selectedRange", .{});
+        const start = search.location_of(search.selected_view, range.location);
+        const end = search.location_of(search.selected_view, range.location + range.length);
+        return .{ .location = start, .length = end - start };
+    }
+
+    /// Selects a range of the text.
+    pub fn selection_set(search: *Search, range: cocoa.Range) void {
+        const part = search.part_at(range.location);
+        var local = part.local(range);
+        if (part.view == search.text_view) {
+            const end = search.document_location(range.location + range.length);
+            local.length = end - local.location;
+        }
+        objc.send(void, part.view, "setSelectedRange:", .{local});
+        // A table that is not laid out yet does not tell it.
+        search.selection_change(part.view);
+    }
+
+    /// The text to search.
+    pub fn string_get(search: *Search) Id {
+        return objc.send(Id, search.text_get(), "string", .{});
+    }
+
     fn text_get(search: *Search) Id {
         if (search.text == null) search.text = objc.retain(text_join(search.text_view));
         return search.text.?;
@@ -121,8 +147,18 @@ pub const Search = struct {
         return .{ .view = objc.send(Id, view, "documentView", .{}), .range = range, .start = 0 };
     }
 
+    /// The position in the document of a position in the text. For a table, that is where its
+    /// placeholder is.
+    pub fn document_location(search: *Search, location: usize) usize {
+        const part = search.part_at(location);
+        if (part.view == search.text_view) return part.start + location - part.range.location;
+        // The text before a table ends with the placeholder of the table.
+        const before = search.part_at(part.range.location - 1);
+        return before.start + before.range.length - 1;
+    }
+
     /// The position in the text of a position in a view.
-    fn location_of(search: *Search, view: Id, location: usize) usize {
+    pub fn location_of(search: *Search, view: Id, location: usize) usize {
         const length = objc.send(usize, search.text_get(), "length", .{});
         var part = search.part_at(0);
         while (part.view != view or location >= part.start + part.range.length) {
@@ -265,15 +301,11 @@ fn client_no(_: Id, _: Selector) callconv(.c) bool {
 }
 
 fn client_string(client: Id, _: Selector) callconv(.c) Id {
-    return objc.send(Id, client_search(client).text_get(), "string", .{});
+    return client_search(client).string_get();
 }
 
 fn client_selected(client: Id, _: Selector) callconv(.c) cocoa.Range {
-    const search = client_search(client);
-    const range = objc.send(cocoa.Range, search.selected_view, "selectedRange", .{});
-    const start = search.location_of(search.selected_view, range.location);
-    const end = search.location_of(search.selected_view, range.location + range.length);
-    return .{ .location = start, .length = end - start };
+    return client_search(client).selection_get();
 }
 
 fn client_selected_all(client: Id, selector: Selector) callconv(.c) Id {
@@ -281,11 +313,8 @@ fn client_selected_all(client: Id, selector: Selector) callconv(.c) Id {
 }
 
 fn client_select(client: Id, _: Selector, ranges: Id) callconv(.c) void {
-    const search = client_search(client);
     const first = objc.send(?Id, ranges, "firstObject", .{}) orelse return;
-    const range = objc.send(cocoa.Range, first, "rangeValue", .{});
-    const part = search.part_at(range.location);
-    objc.send(void, part.view, "setSelectedRange:", .{part.local(range)});
+    client_search(client).selection_set(objc.send(cocoa.Range, first, "rangeValue", .{}));
 }
 
 fn client_scroll(client: Id, _: Selector, range: cocoa.Range) callconv(.c) void {
@@ -295,10 +324,8 @@ fn client_scroll(client: Id, _: Selector, range: cocoa.Range) callconv(.c) void 
     if (part.view == search.text_view) {
         return objc.send(void, part.view, "scrollRangeToVisible:", .{local});
     }
-    // The text before a table ends with the placeholder of the table.
-    const before = search.part_at(part.range.location - 1);
     objc.send(void, search.text_view, "scrollRangeToVisible:", .{
-        cocoa.Range{ .location = before.start + before.range.length - 1, .length = 1 },
+        cocoa.Range{ .location = search.document_location(range.location), .length = 1 },
     });
     text_system.tables_place(objc.send(Id, search.text_view, "layoutManager", .{}));
     const rect = text_rect(part.view, local);
