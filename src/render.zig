@@ -1288,20 +1288,34 @@ fn text_estimate(builder: *Builder, text: Id) Estimate {
         const widths = ascii_widths(builder, dictionary_get(styles, cocoa.NSFontAttributeName).?);
         const kerned = dictionary_get(styles, cocoa.NSKernAttributeName) != null;
         const kern: f64 = if (kerned) text_system.code_span_padding else 0;
-        for (characters[start .. run.location + run.length]) |character| switch (character) {
-            ' '...'~' => {
+        for (start..run.location + run.length) |index| switch (characters[index]) {
+            ' '...'~' => |character| {
                 const width = widths[character - ' '] + kern;
                 line.text += width;
-                line.word = if (character == ' ') 0 else line.word + width;
+                line.word += width;
                 widest.text = @max(widest.text, line.text);
-                widest.word = @max(widest.word, line.word);
-                if (character == '-' or character == '/') line.word = 0;
+                if (character != ' ') widest.word = @max(widest.word, line.word);
+                const next = if (index + 1 < length) characters[index + 1] else ' ';
+                if (word_ends(character, next)) line.word = 0;
             },
             0x2028 => line = .{},
             else => return unknown,
         };
     }
     return widest;
+}
+
+/// Whether TextKit can break the line between a character and the next one.
+fn word_ends(character: u16, next: u16) bool {
+    return switch (character) {
+        '\t', 0x2028 => true,
+        ' ', '-', '/' => switch (next) {
+            '!', ')', ',', '.', '/', ':', ';', '?', ']', '|', '}' => false,
+            ' ', '"', '\'', '-', '0'...'9' => character == ' ',
+            else => true,
+        },
+        else => false,
+    };
 }
 
 /// The widths of the printable ASCII characters in a font that a cell uses.
@@ -1345,10 +1359,12 @@ fn word_width_max(text: Id) f64 {
                 objc.send(u16, string, "characterAtIndex:", .{index})
             else
                 ' ';
-            // TextKit breaks lines at spaces, and after a hyphen or a slash.
-            const space = character == ' ' or character == '\t' or character == 0x2028;
-            const breaks_after = character == '-' or character == '/';
-            const end = if (space) index else if (breaks_after) index + 1 else continue;
+            const next = if (index + 1 < length)
+                objc.send(u16, string, "characterAtIndex:", .{index + 1})
+            else
+                ' ';
+            if (!word_ends(character, next)) continue;
+            const end = if (character == '-' or character == '/') index + 1 else index;
             const word_length = end - start;
             if (pass == 0) {
                 longest = @max(longest, word_length);
@@ -1358,7 +1374,7 @@ fn word_width_max(text: Id) f64 {
                 });
                 widest = @max(widest, objc.send(cocoa.Size, word, "size", .{}).width);
             }
-            start = if (space) index + 1 else end;
+            start = index + 1;
         }
         if (pass == 1) return widest;
     }
@@ -1369,6 +1385,11 @@ fn word_width_max(text: Id) f64 {
 /// into lines of reasonable length. Only a longer word makes it wider.
 const column_width_reasonable = 14;
 
+/// What TextKit adds to the width of a column: the border, and the padding rounded up.
+fn column_chrome(builder: *const Builder) f64 {
+    return 2 * @ceil(builder.scaled(table_cell_padding)) + 1;
+}
+
 /// Fills `widths` with the widths of the columns' texts up to `text_width_max`, but no narrower
 /// than their widest words. Returns the width of the table.
 fn columns_measure(
@@ -1376,7 +1397,7 @@ fn columns_measure(
     text_width_max: f64,
     widths: *[markdown.table_columns_max]f64,
 ) f64 {
-    const chrome = builder.scaled(2 * table_cell_padding) + 1;
+    const chrome = column_chrome(builder);
     var total: f64 = 0;
     for (widths[0..builder.table_column_count], 0..) |*width, column| {
         const natural = @ceil(builder.table_widths[column]);
@@ -1395,10 +1416,10 @@ fn columns_measure(
 fn table_end(builder: *Builder) void {
     assert(builder.table != null);
     const column_count = builder.table_column_count;
-    const chrome = builder.scaled(2 * table_cell_padding) + 1;
+    const chrome = column_chrome(builder);
     // The text column, less the line fragment padding on both sides.
     const available = builder.options.column_width - builder.indent() - 10;
-    const reasonable_max = builder.scaled(size_body * column_width_reasonable);
+    const reasonable_max = @ceil(builder.scaled(size_body * column_width_reasonable));
     var natural: [markdown.table_columns_max]f64 = undefined;
     var reasonable: [markdown.table_columns_max]f64 = undefined;
     var natural_total = columns_measure(builder, std.math.inf(f64), &natural);
@@ -1412,7 +1433,7 @@ fn table_end(builder: *Builder) void {
     assert(natural_total > 0);
     const cells_known = builder.table_cell_count <= table_cells_max;
     const Layout = enum { natural, fill, scroll };
-    const layout: Layout = if (natural_total <= builder.scaled(420))
+    const layout: Layout = if (natural_total <= @min(available, builder.scaled(420)))
         .natural
     else if (reasonable_total > available and cells_known and builder.options.tables_scroll)
         .scroll
@@ -1429,23 +1450,30 @@ fn table_end(builder: *Builder) void {
             const wanted = natural_total - reasonable_total;
             for (0..column_count) |column| {
                 const want = natural[column] - reasonable[column];
-                widths[column] = if (wanted > extra)
-                    reasonable[column] + extra * want / wanted
+                widths[column] = @floor(if (wanted > extra)
+                    @min(available, reasonable[column] + extra * want / wanted)
                 else
-                    natural[column] + (extra - wanted) * (natural[column] + chrome) / natural_total;
+                    natural[column] + (extra - wanted) * (natural[column] + chrome) / natural_total);
             }
         },
     }
     var total: f64 = 0;
     for (widths[0..column_count]) |width| total += width + chrome;
+    // Words that do not fit on a page break in the widest columns.
+    while (layout == .fill and total > available) : (total -= 1) {
+        const widest = &widths[std.mem.indexOfMax(f64, widths[0..column_count])];
+        widest.* = @max(1, widest.* - 1);
+    }
     const type_absolute: usize = 0;
     const type_percentage: usize = 1;
     const dimension_width: usize = 0;
     if (cells_known) {
         for (builder.table_cells[0..builder.table_cell_count], 0..) |block, index| {
-            const width = widths[index % column_count] + chrome;
+            const width = widths[index % column_count];
+            // TextKit rounds the width up to a whole point.
+            const share = (width - 0.01) / available * 100;
             objc.send(void, block, "setValue:type:forDimension:", .{
-                if (layout == .fill) width / total * 100 else width,
+                if (layout == .fill) share else width,
                 if (layout == .fill) type_percentage else type_absolute,
                 dimension_width,
             });
