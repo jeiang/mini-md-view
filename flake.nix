@@ -30,7 +30,7 @@
           installPhase = "cp -r zig-pkg $out";
           outputHashMode = "recursive";
           outputHashAlgo = "sha256";
-          outputHash = "sha256-i1QSK8OKyUu/Oj16cLTBph5NQ8m6Cwnj6HjeZlRZYNs=";
+          outputHash = "sha256-dfBKKx7+3aqnJ9XlBzrvs3l/B32L4XQ7JHpRQ2n8+bA=";
         };
     in
     {

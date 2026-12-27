@@ -179,7 +179,7 @@ fn tree_sitter_library(
     optimize: std.builtin.OptimizeMode,
 ) *std.Build.Step.Compile {
     // Upstream C is not tested with the undefined behavior sanitizer.
-    const flags = &.{ "-std=c11", "-fno-sanitize=undefined" };
+    const flags = [_][]const u8{ "-std=c11", "-fno-sanitize=undefined" };
     const library = b.addLibrary(.{
         .name = "tree-sitter",
         .linkage = .static,
@@ -190,7 +190,7 @@ fn tree_sitter_library(
         }),
     });
     const runtime = package_path(b, "tree_sitter", "lib");
-    library.root_module.addCSourceFile(.{ .file = b.path("src/query_image.c"), .flags = flags });
+    library.root_module.addCSourceFile(.{ .file = b.path("src/query_image.c"), .flags = &flags });
     library.root_module.addIncludePath(runtime.path(b, "include"));
     library.root_module.addIncludePath(runtime.path(b, "src"));
     library.root_module.addCMacro("_POSIX_C_SOURCE", "200112L");
@@ -198,15 +198,17 @@ fn tree_sitter_library(
     library.root_module.addCMacro("_DARWIN_C_SOURCE", "");
     for (highlight_languages) |language| {
         const grammar = package_path(b, language.package, language.directory);
+        // The grammars come with different versions of the same header.
+        const include = b.fmt("-I{s}", .{grammar.path(b, "src").cwd_relative});
+        const flags_grammar = flags ++ [_][]const u8{include};
         library.root_module.addCSourceFile(.{
             .file = grammar.path(b, "src/parser.c"),
-            .flags = flags,
+            .flags = &flags_grammar,
         });
         const scanner = grammar.path(b, "src/scanner.c");
         if (std.Io.Dir.cwd().access(b.graph.io, scanner.cwd_relative, .{})) {
-            library.root_module.addCSourceFile(.{ .file = scanner, .flags = flags });
+            library.root_module.addCSourceFile(.{ .file = scanner, .flags = &flags_grammar });
         } else |_| {}
-        library.root_module.addIncludePath(grammar.path(b, "src"));
     }
     return library;
 }

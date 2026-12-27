@@ -95,7 +95,7 @@ Mermaid: `flowchart`/`graph`, `sequenceDiagram`, `stateDiagram`, `classDiagram`,
 subgraph or a composite state always has the direction of its diagram. The `@{ … }` syntax of
 Mermaid 11 is not supported.
 
-Syntax highlighting: fenced code blocks in Bash, C, C++, CSS, Go, HCL (Terraform), HTML,
+Syntax highlighting: fenced code blocks in Bash, C, C++, CSS, Fish, Go, HCL (Terraform), HTML,
 JavaScript, JSON, Kotlin, Nix, Python, Rust, Swift, TOML, TSX, TypeScript, YAML and Zig are
 colored with tree-sitter. The fence names the language, for example `py` or `python`. Other code
 blocks are shown plain. The licenses of tree-sitter and the grammars are in the app bundle, in

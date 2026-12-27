@@ -108,6 +108,10 @@
             .url = "https://github.com/alex-pinkus/tree-sitter-swift/archive/refs/tags/0.7.4-with-generated-files.tar.gz",
             .hash = "N-V-__8AAH14NwT08iYBxIQwBx0pk5_0DlIXXqkTOHtgBGbh",
         },
+        .tree_sitter_fish = .{
+            .url = "https://github.com/ram02z/tree-sitter-fish/archive/refs/tags/3.7.0.tar.gz",
+            .hash = "N-V-__8AABczCgDdJ-OLQ-il64wS4PluVmDy7sxh6sLzQPS5",
+        },
     },
     .paths = .{
         "build.zig",

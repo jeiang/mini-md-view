@@ -53,6 +53,11 @@ pub const languages = [_]Language{
         .queries = query("tree_sitter_css"),
     },
     .{
+        .name = "fish",
+        .package = "tree_sitter_fish",
+        .queries = query("tree_sitter_fish"),
+    },
+    .{
         .name = "go",
         .aliases = &.{"golang"},
         .package = "tree_sitter_go",
