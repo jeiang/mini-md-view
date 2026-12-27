@@ -354,16 +354,23 @@ fn table_rows_near(storage: Id, place: TablePlace) ?TableRows {
 /// The row of the cell at a string position, and the characters of the cell. Null when the
 /// position is outside of the table.
 fn table_row_at(storage: Id, place: TablePlace, cell: *cocoa.Range) ?isize {
+    const block = table_block_at(storage, place.location, cell) orelse return null;
+    if (objc.send(Id, block, "table", .{}) != place.table) return null;
+    return objc.send(isize, block, "startingRow", .{});
+}
+
+/// The text block of the cell at a string position, and the characters of the cell. Null outside
+/// of tables.
+fn table_block_at(storage: Id, location: usize, cell: *cocoa.Range) ?Id {
     const style = objc.send(?Id, storage, "attribute:atIndex:effectiveRange:", .{
         cocoa.NSParagraphStyleAttributeName,
-        place.location,
+        location,
         cell,
     }) orelse return null;
     const blocks = objc.send(Id, style, "textBlocks", .{});
     const block = objc.send(?Id, blocks, "lastObject", .{}) orelse return null;
     if (!objc.send(bool, block, "isKindOfClass:", .{objc.class("NSTextTableBlock")})) return null;
-    if (objc.send(Id, block, "table", .{}) != place.table) return null;
-    return objc.send(isize, block, "startingRow", .{});
+    return block;
 }
 
 /// The end of the table that a string position is in, or the position itself outside of a table.
@@ -657,6 +664,8 @@ fn selection_write(view: Id, _: objc.Selector, pasteboard: Id, types: Id) callco
     const writer = objc.new("NSTextView");
     const text = objc.send(Id, writer, "textStorage", .{});
     const ranges = objc.new("NSMutableArray");
+    const plain = objc.new("NSMutableString");
+    const newline = cocoa.string("\n");
     for (0..objc.send(usize, selected, "count", .{})) |index| {
         const value = objc.send(Id, selected, "objectAtIndex:", .{index});
         const start = objc.send(usize, text, "length", .{});
@@ -667,6 +676,10 @@ fn selection_write(view: Id, _: objc.Selector, pasteboard: Id, types: Id) callco
         });
         tables_insert(text, start);
         images_insert(text, start);
+        if (index > 0 and !objc.send(bool, plain, "hasSuffix:", .{newline})) {
+            objc.send(void, plain, "appendString:", .{newline});
+        }
+        objc.send(void, plain, "appendString:", .{rows_join(text, start)});
         const end = objc.send(usize, text, "length", .{});
         objc.send(void, ranges, "addObject:", .{
             objc.send(Id, objc.class("NSValue"), "valueWithRange:", .{
@@ -674,16 +687,52 @@ fn selection_write(view: Id, _: objc.Selector, pasteboard: Id, types: Id) callco
             }),
         });
         // Ranges that touch would become one.
-        const newline = objc.autorelease(objc.send(
-            Id,
-            objc.alloc("NSAttributedString"),
-            "initWithString:",
-            .{cocoa.string("\n")},
-        ));
-        objc.send(void, text, "appendAttributedString:", .{newline});
+        const separator = objc.autorelease(
+            objc.send(Id, objc.alloc("NSAttributedString"), "initWithString:", .{newline}),
+        );
+        objc.send(void, text, "appendAttributedString:", .{separator});
     }
     objc.send(void, writer, "setSelectedRanges:", .{ranges});
-    return objc.send(bool, writer, selection_write_name, .{ pasteboard, types });
+    const written = objc.send(bool, writer, selection_write_name, .{ pasteboard, types });
+    // AppKit puts each cell of a table on a line of its own.
+    const type_string = cocoa.string("public.utf8-plain-text");
+    _ = objc.send(bool, pasteboard, "setString:forType:", .{ plain, type_string });
+    return written;
+}
+
+/// An autoreleased string with the text from a position on. Each row of a table is one line, with
+/// tabs between the cells.
+fn rows_join(text: Id, start: usize) Id {
+    const string = objc.autorelease(
+        objc.send(Id, objc.send(Id, text, "string", .{}), "mutableCopy", .{}),
+    );
+    const length = objc.send(usize, string, "length", .{});
+    var left: ?Id = null;
+    var cell: cocoa.Range = .{ .location = start, .length = 0 };
+    while (cell.location + cell.length < length) {
+        const index = cell.location + cell.length;
+        const found = table_block_at(text, index, &cell);
+        defer left = found;
+        const block = found orelse continue;
+        const options_none: usize = 0;
+        _ = objc.send(
+            usize,
+            string,
+            "replaceOccurrencesOfString:withString:options:range:",
+            .{ cocoa.string("\u{2028}"), cocoa.string(" "), options_none, cell },
+        );
+        const before = left orelse continue;
+        if (before == block) continue;
+        if (objc.send(Id, before, "table", .{}) != objc.send(Id, block, "table", .{})) continue;
+        const row = objc.send(isize, block, "startingRow", .{});
+        if (objc.send(isize, before, "startingRow", .{}) != row) continue;
+        // The newline that ends the cell on the left.
+        objc.send(void, string, "replaceCharactersInRange:withString:", .{
+            cocoa.Range{ .location = index - 1, .length = 1 },
+            cocoa.string("\t"),
+        });
+    }
+    return objc.send(Id, string, "substringFromIndex:", .{start});
 }
 
 /// Replaces the placeholders of wide tables from a string position on, the last one first, so
