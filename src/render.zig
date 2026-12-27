@@ -1457,8 +1457,7 @@ fn table_end(builder: *Builder) void {
 }
 
 /// Moves the table out of the string into a text view of its own that scrolls sideways, and
-/// puts a placeholder in its place. Find and selection in the document do not reach into such a
-/// table.
+/// puts a placeholder in its place. A selection in the document does not reach into such a table.
 fn table_scroll_wrap(builder: *Builder, width: f64) void {
     const range: cocoa.Range = .{
         .location = builder.table_start,
