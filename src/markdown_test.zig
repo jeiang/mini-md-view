@@ -256,7 +256,7 @@ test "markdown: HTML tags" {
         "<p><a http://x>link <em>em</em></a> end</p>",
     );
     try expect("<A HREF='#t'>t</A>", "<p><a #t>t</a></p>");
-    try expect("<a href=\"x\">open", "<p><a href=\"x\">open</p>");
+    try expect("<a href=\"x&amp;y\">open", "<p><a href=\"x&amp;y\">open</p>");
     try expect("close</a>", "<p>close</a></p>");
     try expect("<a>t</a>", "<p><a>t</a></p>");
     try expect("<a href=x>a\n\nb</a>", "<p><a href=x>a</p><p>b</a></p>");

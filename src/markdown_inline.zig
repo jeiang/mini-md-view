@@ -624,7 +624,7 @@ const Scanner = struct {
                     .kind = .anchor_open,
                     .start = start,
                     .end = end,
-                    .destination = decode(href, .html),
+                    .destination = href,
                 });
             } else {
                 const name = tag.anchor orelse return false;
@@ -690,6 +690,8 @@ const Scanner = struct {
             if (token.kind == .link_start or token.kind == .link_end) token.kind = .skip;
         }
         opener.kind = .link_start;
+        // A tag that stays open is shown as it is in the source, so its address is decoded here.
+        opener.destination = decode(@constCast(opener.destination), .html);
         const position = scanner.position;
         scanner.token_add(.{ .kind = .link_end, .start = position, .end = position });
         scanner.advance_to(end);
