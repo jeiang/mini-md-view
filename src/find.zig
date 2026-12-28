@@ -370,7 +370,8 @@ fn client_view(
 }
 
 fn client_rects(client: Id, _: Selector, range: cocoa.Range) callconv(.c) Id {
-    const part = client_search(client).part_at(range.location);
+    const search = client_search(client);
+    const part = search.part_at(range.location);
     const local = part.local(range);
     const manager = objc.send(Id, part.view, "layoutManager", .{});
     const container = objc.send(Id, part.view, "textContainer", .{});
@@ -384,10 +385,14 @@ fn client_rects(client: Id, _: Selector, range: cocoa.Range) callconv(.c) Id {
         .{ local, not_found, container, &count },
     );
     const values = objc.new("NSMutableArray");
+    const visible = objc.send(cocoa.Rect, part.view, "visibleRect", .{});
     for (0..count) |index| {
         var rect = rects.?[index];
         rect.origin.x += origin.x;
         rect.origin.y += origin.y;
+        // The mark of a cell that is scrolled out of sight would be beside the table.
+        if (part.view != search.text_view) rect = cocoa.NSIntersectionRect(rect, visible);
+        if (rect.size.height == 0) continue;
         objc.send(void, values, "addObject:", .{
             objc.send(Id, objc.class("NSValue"), "valueWithRect:", .{rect}),
         });
@@ -412,13 +417,14 @@ fn client_draw(client: Id, _: Selector, range: cocoa.Range, view: Id) callconv(.
     });
 }
 
-/// Only matches in these ranges are marked while the user types.
+/// Only matches in this range are marked while the user types. The finder marks nothing after a
+/// range without a match, so there is only one.
 fn client_visible(client: Id, _: Selector) callconv(.c) Id {
     const search = client_search(client);
     const shown = visible_range(search.text_view);
     const end = search.location_of(search.text_view, shown.location + shown.length);
     var index = search.location_of(search.text_view, shown.location);
-    const values = objc.new("NSMutableArray");
+    var range: cocoa.Range = .{ .location = index, .length = 0 };
     while (index < end) {
         const part = search.part_at(index);
         index = part.range.location + part.range.length;
@@ -426,12 +432,11 @@ fn client_visible(client: Id, _: Selector) callconv(.c) Id {
         const first = @max(visible.location, part.start);
         const last = @min(visible.location + visible.length, part.start + part.range.length);
         if (first >= last) continue;
-        objc.send(void, values, "addObject:", .{range_value(.{
-            .location = part.range.location + first - part.start,
-            .length = last - first,
-        })});
+        const offset = part.range.location - part.start;
+        if (range.length == 0) range.location = offset + first;
+        range.length = offset + last - range.location;
     }
-    return values;
+    return cocoa.array(&.{range_value(range)});
 }
 
 /// The characters of a view that are not scrolled out of sight.

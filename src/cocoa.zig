@@ -21,6 +21,9 @@ pub const Rect = extern struct {
 pub const Range = extern struct { location: usize, length: usize };
 pub const EdgeInsets = extern struct { top: f64, left: f64, bottom: f64, right: f64 };
 
+/// All zero when the rectangles do not overlap.
+pub extern "c" fn NSIntersectionRect(a: Rect, b: Rect) Rect;
+
 pub const type_rect = "{CGRect={CGPoint=dd}{CGSize=dd}}";
 pub const type_point = "{CGPoint=dd}";
 pub const type_size = "{CGSize=dd}";
