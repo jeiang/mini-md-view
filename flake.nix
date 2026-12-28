@@ -1,17 +1,12 @@
 {
-  description = "mini-md-view";
+  description = "mdv, a Markdown viewer for macOS";
 
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
 
   outputs =
     { self, nixpkgs }:
     let
-      systems = [
-        "x86_64-linux"
-        "aarch64-linux"
-        "x86_64-darwin"
-        "aarch64-darwin"
-      ];
+      systems = [ "aarch64-darwin" ];
       forAllSystems = f: nixpkgs.lib.genAttrs systems (system: f nixpkgs.legacyPackages.${system});
       # build.zig.zon holds the one version number.
       version = builtins.head (
@@ -23,7 +18,7 @@
       depsFor =
         pkgs:
         pkgs.stdenvNoCC.mkDerivation {
-          name = "mini-md-view-zig-deps";
+          name = "mdv-zig-deps";
           src = self;
           nativeBuildInputs = [ pkgs.zig ];
           dontConfigure = true;
@@ -35,13 +30,13 @@
           installPhase = "cp -r zig-pkg $out";
           outputHashMode = "recursive";
           outputHashAlgo = "sha256";
-          outputHash = "sha256-ybwRuDdgRDwxOVN+tCwfBQYl5qROw7CPTt2uMXBaJek=";
+          outputHash = "sha256-dfBKKx7+3aqnJ9XlBzrvs3l/B32L4XQ7JHpRQ2n8+bA=";
         };
     in
     {
       packages = forAllSystems (pkgs: rec {
-        mini-md-view = pkgs.stdenv.mkDerivation {
-          pname = "mini-md-view";
+        mdv = pkgs.stdenv.mkDerivation {
+          pname = "mdv";
           inherit version;
           src = self;
           nativeBuildInputs = [ pkgs.zig.hook ];
@@ -53,17 +48,12 @@
           '';
           # AppKit enables Liquid Glass only for binaries linked against the macOS 26 SDK or newer.
           buildInputs = [ pkgs.apple-sdk_27 ];
-          # nix-darwin links applications from $out/Applications.
-          postInstall = ''
-            mkdir -p $out/Applications
-            mv $out/MiniMdView.app $out/Applications/
-          '';
           meta = {
             license = nixpkgs.lib.licenses.mit;
-            mainProgram = "mini-md-view";
+            mainProgram = "mdv";
           };
         };
-        default = mini-md-view;
+        default = mdv;
       });
 
       devShells = forAllSystems (pkgs: {

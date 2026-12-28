@@ -7,12 +7,23 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const scene = @import("../scene.zig");
+const chart = @import("chart.zig");
+
+const Canvas = chart.Canvas;
+const Lines = chart.Lines;
+const source_length_max = chart.source_length_max;
+const word_strip = chart.word_strip;
 
 const tasks_max = 256;
 const sections_max = 64;
 const ticks_max = 256;
 const data_tokens_max = 3;
-const source_length_max = 1 << 24;
+/// Dates that `excludes` or `includes` can name.
+const calendar_dates_max = 256;
+/// Days that the tasks of a chart can cover while it excludes days.
+const calendar_steps_max = 1 << 18;
+/// In a longer chart the excluded days are too narrow to shade.
+const shaded_span_max = 5 * 366 * seconds_per_day;
 
 const seconds_per_day = 86400;
 const seconds_per_hour = 3600;
@@ -20,7 +31,6 @@ const seconds_per_hour = 3600;
 const year_min = 1;
 const year_max = 9999;
 
-const padding = 16;
 const chart_width = 720;
 const gutter_padding = 12;
 const gutter_width_min = 64;
@@ -70,7 +80,69 @@ const Task = struct {
     end_spec: End,
     start: i64 = 0,
     end: i64 = 0,
+    /// Where the bar ends: before the excluded days that `end` was moved past.
+    end_shown: i64 = 0,
     resolved: bool = false,
+};
+
+const Dates = struct {
+    times: [calendar_dates_max]i64 = undefined,
+    count: u32 = 0,
+
+    fn add(dates: *Dates, time: i64) scene.Error!void {
+        if (dates.count == calendar_dates_max) return error.Overflow;
+        dates.times[dates.count] = time;
+        dates.count += 1;
+    }
+
+    fn contains(dates: *const Dates, time: i64) bool {
+        return std.mem.indexOfScalar(i64, dates.times[0..dates.count], time) != null;
+    }
+};
+
+/// The days that do not count towards the duration of a task.
+const Calendar = struct {
+    used: bool = false,
+    weekends: bool = false,
+    /// The first day of the weekend, as a day of the week from Monday.
+    weekend_first: u32 = 5,
+    weekdays: [7]bool = @splat(false),
+    excluded: Dates = .{},
+    included: Dates = .{},
+
+    const weekday_names = [7][]const u8{
+        "monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday",
+    };
+
+    fn exclude(calendar: *Calendar, text: []const u8) scene.Error!void {
+        calendar.used = true;
+        var words = std.mem.tokenizeAny(u8, text, " \t,");
+        while (words.next()) |word| {
+            if (std.ascii.eqlIgnoreCase(word, "weekends")) calendar.weekends = true;
+            for (weekday_names, &calendar.weekdays) |name, *weekday| {
+                if (std.ascii.eqlIgnoreCase(word, name)) weekday.* = true;
+            }
+            if (date_parse(word)) |time| try calendar.excluded.add(time);
+        }
+    }
+
+    fn include(calendar: *Calendar, text: []const u8) scene.Error!void {
+        var words = std.mem.tokenizeAny(u8, text, " \t,");
+        while (words.next()) |word| {
+            if (date_parse(word)) |time| try calendar.included.add(time);
+        }
+    }
+
+    fn excludes(calendar: *const Calendar, time: i64) bool {
+        const day = @divFloor(time, seconds_per_day);
+        if (calendar.included.contains(day * seconds_per_day)) return false;
+        // 1970-01-01 was a Thursday.
+        const weekday: u32 = @intCast(@mod(day + 3, 7));
+        const first = calendar.weekend_first;
+        if (calendar.weekends and (weekday == first or weekday == first + 1)) return true;
+        if (calendar.weekdays[weekday]) return true;
+        return calendar.excluded.contains(day * seconds_per_day);
+    }
 };
 
 const Gantt = struct {
@@ -80,6 +152,8 @@ const Gantt = struct {
     section_count: u32 = 0,
     tasks: [tasks_max]Task = undefined,
     task_count: u32 = 0,
+    calendar: Calendar = .{},
+    calendar_steps: u32 = 0,
     time_min: i64 = 0,
     time_max: i64 = 0,
 };
@@ -216,63 +290,9 @@ fn duration_parse(text: []const u8) ?Duration {
     return .{ .seconds = seconds };
 }
 
-/// Iterates over statements: one per line, trimmed, without blank lines, `%%` comments, or
-/// accessibility statements, which do not affect the drawing.
-const Lines = struct {
-    source: []const u8,
-    cursor: u32 = 0,
-
-    fn next(lines: *Lines) ?[]const u8 {
-        assert(lines.source.len <= source_length_max);
-        // Every iteration consumes at least one byte, so the loop is bounded by the source length.
-        while (lines.cursor < lines.source.len) {
-            const start = lines.cursor;
-            const end = std.mem.findScalarPos(u8, lines.source, start, '\n') orelse
-                lines.source.len;
-            assert(end >= start);
-            lines.cursor = @intCast(end + 1);
-            var line = std.mem.trim(u8, lines.source[start..end], " \t\r");
-            if (std.mem.endsWith(u8, line, ";")) {
-                line = std.mem.trimEnd(u8, line[0 .. line.len - 1], " \t");
-            }
-            if (line.len == 0) continue;
-            if (std.mem.startsWith(u8, line, "%%")) continue;
-            if (std.mem.startsWith(u8, line, "accTitle")) continue;
-            if (std.mem.startsWith(u8, line, "accDescr")) {
-                const is_block = std.mem.findScalar(u8, line, '{') != null and
-                    std.mem.findScalar(u8, line, '}') == null;
-                if (is_block) lines.skip_past('}');
-                continue;
-            }
-            return line;
-        }
-        return null;
-    }
-
-    fn skip_past(lines: *Lines, byte: u8) void {
-        assert(lines.cursor <= lines.source.len + 1);
-        if (lines.cursor >= lines.source.len) return;
-        const index = std.mem.findScalarPos(u8, lines.source, lines.cursor, byte) orelse
-            lines.source.len;
-        lines.cursor = @intCast(index + 1);
-        assert(lines.cursor > 0);
-    }
-};
-
-/// Returns the rest of `line` when it starts with `word` followed by whitespace or the end.
-fn word_strip(line: []const u8, word: []const u8) ?[]const u8 {
-    assert(line.len <= source_length_max);
-    assert(word.len > 0);
-    if (!std.mem.startsWith(u8, line, word)) return null;
-    const rest = line[word.len..];
-    if (rest.len > 0 and rest[0] != ' ' and rest[0] != '\t') return null;
-    return std.mem.trim(u8, rest, " \t");
-}
-
 /// Statements that configure rendering details this layout does not implement.
 const ignored_keywords = [_][]const u8{
-    "axisFormat", "tickInterval", "excludes", "includes", "todayMarker", "weekday",
-    "weekend",    "displayMode",  "topAxis",  "click",
+    "axisFormat", "tickInterval", "todayMarker", "weekday", "displayMode", "topAxis", "click",
 };
 
 fn parse(source: []const u8, gantt: *Gantt) scene.Error!void {
@@ -291,6 +311,12 @@ fn parse(source: []const u8, gantt: *Gantt) scene.Error!void {
             if (!std.mem.eql(u8, format, "YYYY-MM-DD")) return error.Syntax;
         } else if (word_strip(line, "inclusiveEndDates") != null) {
             gantt.inclusive_end_dates = true;
+        } else if (word_strip(line, "excludes")) |days| {
+            try gantt.calendar.exclude(days);
+        } else if (word_strip(line, "includes")) |days| {
+            try gantt.calendar.include(days);
+        } else if (word_strip(line, "weekend")) |day| {
+            gantt.calendar.weekend_first = if (std.mem.eql(u8, day, "friday")) 4 else 5;
         } else if (word_strip(line, "section")) |name| {
             if (gantt.section_count == sections_max) return error.Overflow;
             gantt.sections[gantt.section_count] = name;
@@ -422,8 +448,26 @@ fn task_resolve(gantt: *Gantt, index: u32) scene.Error!bool {
     if (end > (date_parse("9999-12-31") orelse unreachable)) return error.Overflow;
     task.start = start;
     task.end = end;
+    task.end_shown = end;
+    if (gantt.calendar.used and task.end_spec != .time) try excluded_skip(gantt, task);
     task.resolved = true;
     return true;
+}
+
+/// Moves the end of a task by a day for every excluded day after its first day. When the task
+/// would end after excluded days, only the next task starts there: the bar ends before them.
+fn excluded_skip(gantt: *Gantt, task: *Task) scene.Error!void {
+    assert(task.end >= task.start);
+    var excluded = false;
+    var day = task.start + seconds_per_day;
+    while (day <= task.end) : (day += seconds_per_day) {
+        if (gantt.calendar_steps == calendar_steps_max) return error.Overflow;
+        gantt.calendar_steps += 1;
+        if (!excluded) task.end_shown = task.end;
+        excluded = gantt.calendar.excludes(day);
+        if (excluded) task.end += seconds_per_day;
+    }
+    assert(task.end_shown <= task.end);
 }
 
 /// Combines the times of the tasks named in `ids`, or returns null when one is unresolved.
@@ -454,109 +498,6 @@ fn task_find(gantt: *const Gantt, id: []const u8) ?*const Task {
         if (std.mem.eql(u8, task.id, id)) return task;
     }
     return null;
-}
-
-/// Appends commands while tracking their bounds, then moves them so that the bounds start at the
-/// padding and sizes the scene to fit. Text may hang past the chart, so bounds are measured.
-const Canvas = struct {
-    out: *scene.Scene,
-    measurer: scene.Measurer,
-    command_start: u32,
-    point_start: u32,
-    min: scene.Point = .{ .x = std.math.inf(f32), .y = std.math.inf(f32) },
-    max: scene.Point = .{ .x = -std.math.inf(f32), .y = -std.math.inf(f32) },
-
-    fn init(out: *scene.Scene, measurer: scene.Measurer) Canvas {
-        assert(out.command_count <= out.commands.len);
-        assert(out.point_count <= out.points.len);
-        return .{
-            .out = out,
-            .measurer = measurer,
-            .command_start = out.command_count,
-            .point_start = out.point_count,
-        };
-    }
-
-    fn include(canvas: *Canvas, x: f32, y: f32) void {
-        assert(std.math.isFinite(x));
-        assert(std.math.isFinite(y));
-        canvas.min = .{ .x = @min(canvas.min.x, x), .y = @min(canvas.min.y, y) };
-        canvas.max = .{ .x = @max(canvas.max.x, x), .y = @max(canvas.max.y, y) };
-    }
-
-    fn include_rect(canvas: *Canvas, rect: scene.Rect) void {
-        assert(rect.width >= 0);
-        assert(rect.height >= 0);
-        canvas.include(rect.x, rect.y);
-        canvas.include(rect.x + rect.width, rect.y + rect.height);
-    }
-
-    fn add(canvas: *Canvas, command: scene.Command) scene.Error!void {
-        switch (command) {
-            .rect => |c| canvas.include_rect(c.rect),
-            .ellipse => |c| canvas.include_rect(c.rect),
-            .wedge => |c| canvas.include_rect(.{
-                .x = c.center.x - c.radius,
-                .y = c.center.y - c.radius,
-                .width = 2 * c.radius,
-                .height = 2 * c.radius,
-            }),
-            .line => |c| for (canvas.out.points_slice(c.points)) |p| canvas.include(p.x, p.y),
-            .polygon => |c| for (canvas.out.points_slice(c.points)) |p| canvas.include(p.x, p.y),
-            .text => |c| {
-                const size = canvas.measurer.measure(c.bytes, c.font);
-                const left = switch (c.anchor) {
-                    .start => c.origin.x,
-                    .middle => c.origin.x - size.width / 2,
-                    .end => c.origin.x - size.width,
-                };
-                canvas.include_rect(.{
-                    .x = left,
-                    .y = c.origin.y - size.height / 2,
-                    .width = size.width,
-                    .height = size.height,
-                });
-            },
-        }
-        try canvas.out.command_add(command);
-    }
-
-    fn line(canvas: *Canvas, points: []const scene.Point, dash: scene.Dash) scene.Error!void {
-        assert(points.len >= 2);
-        const range = try canvas.out.points_add(points);
-        try canvas.add(.{ .line = .{ .points = range, .dash = dash } });
-    }
-
-    fn finish(canvas: *Canvas) void {
-        assert(canvas.out.command_count > canvas.command_start);
-        assert(canvas.max.x >= canvas.min.x);
-        const dx = padding - canvas.min.x;
-        const dy = padding - canvas.min.y;
-        const out = canvas.out;
-        for (out.points[canvas.point_start..out.point_count]) |*point| {
-            point.* = .{ .x = point.x + dx, .y = point.y + dy };
-        }
-        for (out.commands[canvas.command_start..out.command_count]) |*command| {
-            switch (command.*) {
-                .rect => |*c| c.rect = rect_translate(c.rect, dx, dy),
-                .ellipse => |*c| c.rect = rect_translate(c.rect, dx, dy),
-                .wedge => |*c| c.center = .{ .x = c.center.x + dx, .y = c.center.y + dy },
-                .text => |*c| c.origin = .{ .x = c.origin.x + dx, .y = c.origin.y + dy },
-                .line, .polygon => {},
-            }
-        }
-        out.size = .{
-            .width = @ceil(canvas.max.x - canvas.min.x + 2 * padding),
-            .height = @ceil(canvas.max.y - canvas.min.y + 2 * padding),
-        };
-        assert(out.size.width > 0);
-    }
-};
-
-fn rect_translate(rect: scene.Rect, dx: f32, dy: f32) scene.Rect {
-    assert(std.math.isFinite(dx));
-    assert(std.math.isFinite(dy));
-    return .{ .x = rect.x + dx, .y = rect.y + dy, .width = rect.width, .height = rect.height };
 }
 
 const Geometry = struct {
@@ -606,6 +547,7 @@ fn layout(gantt: *const Gantt, canvas: *Canvas) scene.Error!void {
         .scale = chart_width / span,
     };
     try sections_emit(gantt, geometry, canvas);
+    try excluded_emit(gantt, geometry, canvas);
     try axis_emit(gantt, geometry, canvas);
     for (gantt.tasks[0..gantt.task_count], 0..) |task, index| {
         const row: f32 = @floatFromInt(index);
@@ -647,6 +589,34 @@ fn sections_emit(gantt: *const Gantt, geometry: Geometry, canvas: *Canvas) scene
             } });
         }
         row_first = row_end;
+    }
+}
+
+/// Shades the excluded days.
+fn excluded_emit(gantt: *const Gantt, geometry: Geometry, canvas: *Canvas) scene.Error!void {
+    if (!gantt.calendar.used or gantt.time_max - gantt.time_min > shaded_span_max) return;
+    var band_start: ?i64 = null;
+    var time = gantt.time_min;
+    while (time < gantt.time_max) {
+        const day_end = (@divFloor(time, seconds_per_day) + 1) * seconds_per_day;
+        const time_next = @min(day_end, gantt.time_max);
+        if (gantt.calendar.excludes(time)) {
+            const start = band_start orelse time;
+            band_start = start;
+            const last = time_next == gantt.time_max or !gantt.calendar.excludes(time_next);
+            if (last) try canvas.add(.{ .rect = .{
+                .rect = .{
+                    .x = geometry.x(start),
+                    .y = geometry.rows_top,
+                    .width = geometry.x(time_next) - geometry.x(start),
+                    .height = geometry.rows_bottom - geometry.rows_top,
+                },
+                .fill = .group_fill,
+            } });
+        } else {
+            band_start = null;
+        }
+        time = time_next;
     }
 }
 
@@ -778,7 +748,7 @@ fn axis_emit(gantt: *const Gantt, geometry: Geometry, canvas: *Canvas) scene.Err
         try canvas.line(&.{
             .{ .x = x, .y = geometry.rows_top },
             .{ .x = x, .y = axis_y + tick_length },
-        }, .dotted);
+        }, .{ .dash = .dotted });
         try canvas.add(.{ .text = .{
             .origin = .{ .x = x, .y = axis_y + tick_length + tick_label_gap },
             .font = .small,
@@ -789,7 +759,7 @@ fn axis_emit(gantt: *const Gantt, geometry: Geometry, canvas: *Canvas) scene.Err
     try canvas.line(&.{
         .{ .x = geometry.gutter_width, .y = axis_y },
         .{ .x = geometry.chart_right(), .y = axis_y },
-    }, .solid);
+    }, .{});
 }
 
 const BarStyle = struct { fill: scene.Color, stroke: scene.Color };
@@ -810,7 +780,7 @@ fn task_emit(task: Task, geometry: Geometry, middle: f32, canvas: *Canvas) scene
     assert(middle > geometry.rows_top);
     const style = bar_style(task);
     var left = geometry.x(task.start);
-    var right = @max(geometry.x(task.end), left + 2);
+    var right = @max(geometry.x(task.end_shown), left + 2);
     if (task.milestone) {
         const half = bar_height / 2;
         left -= half;
@@ -870,62 +840,8 @@ fn task_label_emit(
 
 const testing = std.testing;
 
-const Fixture = struct {
-    commands: [2048]scene.Command = undefined,
-    points: [4096]scene.Point = undefined,
-    text: [8192]u8 = undefined,
-    scratch: [256 * 1024]u8 = undefined,
-    out: scene.Scene = undefined,
-
-    fn run(fixture: *Fixture, source: []const u8) scene.Error!void {
-        fixture.out = scene.Scene.init(&fixture.commands, &fixture.points, &fixture.text);
-        try render(source, scene.Measurer.fixed, &fixture.scratch, &fixture.out);
-    }
-};
-
-/// Checks that every command lies inside the scene, measuring text with the fixed measurer.
-fn expect_inside(out: *const scene.Scene) !void {
-    const measurer = scene.Measurer.fixed;
-    for (out.commands_slice()) |command| {
-        switch (command) {
-            .rect => |c| try expect_rect_inside(out, c.rect),
-            .ellipse => |c| try expect_rect_inside(out, c.rect),
-            .wedge => |c| try expect_rect_inside(out, .{
-                .x = c.center.x - c.radius,
-                .y = c.center.y - c.radius,
-                .width = 2 * c.radius,
-                .height = 2 * c.radius,
-            }),
-            .text => |c| {
-                const size = measurer.measure(c.bytes, c.font);
-                const x = switch (c.anchor) {
-                    .start => c.origin.x,
-                    .middle => c.origin.x - size.width / 2,
-                    .end => c.origin.x - size.width,
-                };
-                try expect_rect_inside(out, .{
-                    .x = x,
-                    .y = c.origin.y - size.height / 2,
-                    .width = size.width,
-                    .height = size.height,
-                });
-            },
-            .line => |c| for (out.points_slice(c.points)) |p| try expect_point_inside(out, p),
-            .polygon => |c| for (out.points_slice(c.points)) |p| try expect_point_inside(out, p),
-        }
-    }
-}
-
-fn expect_point_inside(out: *const scene.Scene, point: scene.Point) !void {
-    try expect_rect_inside(out, .{ .x = point.x, .y = point.y, .width = 0, .height = 0 });
-}
-
-fn expect_rect_inside(out: *const scene.Scene, rect: scene.Rect) !void {
-    try testing.expect(rect.x >= 0);
-    try testing.expect(rect.y >= 0);
-    try testing.expect(rect.x + rect.width <= out.size.width);
-    try testing.expect(rect.y + rect.height <= out.size.height);
-}
+const Fixture = chart.testing.Fixture(render);
+const expect_inside = chart.testing.expect_inside;
 
 test "gantt: calendar arithmetic" {
     const expect_days = struct {
@@ -985,7 +901,6 @@ test "gantt: parse and resolve tasks" {
         \\    title Plan
         \\    dateFormat YYYY-MM-DD
         \\    axisFormat %m/%d
-        \\    excludes weekends
         \\    section Design
         \\    Research      :done, research, 2024-01-01, 5d
         \\    Mockups       :active, mockups, after research, 1w
@@ -1017,6 +932,52 @@ test "gantt: parse and resolve tasks" {
     try testing.expectEqual(@as(u32, 2), tasks[3].section);
 }
 
+test "gantt: excluded days" {
+    const expect_tasks = struct {
+        fn check(source: []const u8, expected: []const [3][]const u8) !void {
+            var gantt: Gantt = .{};
+            try parse(source, &gantt);
+            try resolve(&gantt);
+            try testing.expectEqual(expected.len, gantt.task_count);
+            for (gantt.tasks[0..gantt.task_count], expected) |task, dates| {
+                try testing.expectEqual(date_parse(dates[0]).?, task.start);
+                try testing.expectEqual(date_parse(dates[1]).?, task.end_shown);
+                try testing.expectEqual(date_parse(dates[2]).?, task.end);
+            }
+        }
+    }.check;
+    // The dates are those of Mermaid's own tests.
+    try expect_tasks(
+        \\gantt
+        \\  excludes weekends 2019-02-06
+        \\  excludes Friday
+        \\  One :id1, 2019-02-01, 1d
+        \\  Two :id2, after id1, 2d
+        \\  Fixed :id4, 2019-02-01, 2019-02-20
+        \\  Five :id5, after id4, 1d
+        \\  Six :id6, 2019-02-13, 2d
+        \\  Seven :id7, after id6, 1d
+    , &.{
+        .{ "2019-02-01", "2019-02-02", "2019-02-04" },
+        .{ "2019-02-04", "2019-02-06", "2019-02-07" },
+        .{ "2019-02-01", "2019-02-20", "2019-02-20" },
+        .{ "2019-02-20", "2019-02-21", "2019-02-21" },
+        .{ "2019-02-13", "2019-02-15", "2019-02-18" },
+        .{ "2019-02-18", "2019-02-19", "2019-02-19" },
+    });
+    try expect_tasks("gantt\nexcludes weekends\nweekend friday\nA : 2024-02-28, 3d", &.{
+        .{ "2024-02-28", "2024-03-04", "2024-03-04" },
+    });
+    try expect_tasks(
+        "gantt\nexcludes weekends\nincludes 2024-01-06, 2024-01-07\nA : 2024-01-01, 7d",
+        &.{.{ "2024-01-01", "2024-01-08", "2024-01-08" }},
+    );
+    var fixture: Fixture = .{};
+    const weekdays = "monday, tuesday, wednesday, thursday, friday";
+    const none = "gantt\nexcludes weekends, " ++ weekdays ++ "\nA : 2024-01-01, 2d";
+    try testing.expectError(error.Overflow, fixture.run(none));
+}
+
 test "gantt: malformed input" {
     var fixture: Fixture = .{};
     try testing.expectError(error.Syntax, fixture.run("gantt\n"));
@@ -1042,6 +1003,7 @@ test "gantt: layout geometry" {
     try fixture.run(
         \\gantt
         \\    title A rather long title for a small chart
+        \\    excludes weekends
         \\    section Section one
         \\    A task with a very long label that cannot fit :a1, 2024-01-01, 1d
         \\    Another task :after a1, 20d
@@ -1072,6 +1034,8 @@ test "gantt: truncated prefixes never crash" {
         \\gantt
         \\    title Plan
         \\    dateFormat YYYY-MM-DD
+        \\    excludes weekends, 2024-01-10
+        \\    includes 2024-01-06
         \\    section Design
         \\    Research      :done, research, 2024-01-01, 5d
         \\    Mockups       :active, mockups, after research, 1w

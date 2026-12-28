@@ -28,14 +28,19 @@ var font_attributes: [std.enums.values(scene.Font).len]?Id = @splat(null);
 fn font_create(font: scene.Font) Id {
     const weight_regular: f64 = 0;
     const weight_semibold: f64 = 0.3;
-    return objc.send(Id, objc.class("NSFont"), "systemFontOfSize:weight:", switch (font) {
-        .regular => .{ @as(f64, font_size_regular), weight_regular },
+    const created = objc.send(Id, objc.class("NSFont"), "systemFontOfSize:weight:", switch (font) {
+        .regular, .italic => .{ @as(f64, font_size_regular), weight_regular },
         .bold => .{ @as(f64, font_size_regular), weight_semibold },
         .small => .{ @as(f64, font_size_small), weight_regular },
     });
+    if (font != .italic) return created;
+    const trait_italic: usize = 1;
+    const manager = objc.send(Id, objc.class("NSFontManager"), "sharedFontManager", .{});
+    return objc.send(Id, manager, "convertFont:toHaveTrait:", .{ created, trait_italic });
 }
 
-/// A mutable dictionary with the font. Drawing sets the color in it before each use.
+/// A mutable dictionary with the font. Drawing sets the color and the underline in it before each
+/// use.
 fn attributes_for(font: scene.Font) Id {
     const index = @backingInt(font);
     if (font_attributes[index]) |attributes| return attributes;
@@ -231,7 +236,7 @@ fn scene_draw(context: Context, drawn: *const scene.Scene) void {
             );
         },
         .wedge => |c| wedge_draw(context, c),
-        .text => |c| text_draw(c),
+        .text => |c| text_draw(c, color_resolve(c.color)),
     };
 }
 
@@ -251,22 +256,32 @@ fn wedge_draw(context: Context, c: anytype) void {
     path_paint(context, .{ .fill = c.fill, .stroke = c.stroke });
 }
 
-/// Draws one text command. It is separate from `scene_draw` to keep that function short.
-fn text_draw(c: anytype) void {
+const Text = @FieldType(scene.Command, "text");
+
+/// The rectangle around a text.
+fn text_rect(c: Text) cocoa.Rect {
     const size = text_size(c.bytes, c.font);
     const x: f64 = switch (c.anchor) {
         .start => c.origin.x,
         .middle => c.origin.x - size.width / 2,
         .end => c.origin.x - size.width,
     };
-    const origin: cocoa.Point = .{ .x = x, .y = c.origin.y - size.height / 2 };
+    return .{ .origin = .{ .x = x, .y = c.origin.y - size.height / 2 }, .size = size };
+}
+
+/// Draws one text command. It is separate from `scene_draw` to keep that function short.
+fn text_draw(c: Text, color: Id) void {
     const attributes = attributes_for(c.font);
     objc.send(void, attributes, "setObject:forKey:", .{
-        color_resolve(c.color),
+        color,
         cocoa.NSForegroundColorAttributeName,
     });
+    objc.send(void, attributes, "setObject:forKey:", .{
+        cocoa.number(@intFromBool(c.underline)),
+        cocoa.NSUnderlineStyleAttributeName,
+    });
     objc.send(void, cocoa.string(c.bytes), "drawAtPoint:withAttributes:", .{
-        origin,
+        text_rect(c).origin,
         attributes,
     });
 }
@@ -457,17 +472,41 @@ fn cell_frame(
 fn cell_draw(cell: Id, _: objc.Selector, frame: cocoa.Rect, _: ?Id) callconv(.c) void {
     const diagram = cell_diagram(cell);
     if (frame.size.width < 1) return;
+    const context = frame_enter(diagram, frame);
+    defer cocoa.CGContextRestoreGState(context);
+    scene_draw(context, &diagram.scene);
+}
+
+/// Makes the points of the scene the coordinates in the frame of the diagram. The caller restores
+/// the state of the context.
+fn frame_enter(diagram: *const Diagram, frame: cocoa.Rect) Context {
     const context = cocoa.context_current();
     const scale = frame.size.width / diagram.scene.size.width;
     cocoa.CGContextSaveGState(context);
-    defer cocoa.CGContextRestoreGState(context);
     cocoa.CGContextTranslateCTM(context, frame.origin.x, frame.origin.y);
     cocoa.CGContextScaleCTM(context, scale, scale);
-    scene_draw(context, &diagram.scene);
+    return context;
 }
 
 fn cell_tracks_mouse(_: Id, _: objc.Selector) callconv(.c) bool {
     return false;
+}
+
+/// What VoiceOver reads for a diagram.
+fn cell_label(cell: Id, _: objc.Selector) callconv(.c) Id {
+    return objc.send(Id, cocoa.string("Diagram: "), "stringByAppendingString:", .{
+        texts_join(cell_diagram(cell), ", "),
+    });
+}
+
+/// The texts of a diagram, in the order in which they are drawn.
+fn texts_join(diagram: *const Diagram, separator: []const u8) Id {
+    const texts = objc.new("NSMutableArray");
+    for (diagram.scene.commands_slice()) |command| {
+        if (command != .text) continue;
+        objc.send(void, texts, "addObject:", .{cocoa.string(command.text.bytes)});
+    }
+    return objc.send(Id, texts, "componentsJoinedByString:", .{cocoa.string(separator)});
 }
 
 var cell_class: ?Id = null;
@@ -476,7 +515,7 @@ fn cell_class_get() Id {
     if (cell_class) |defined| return defined;
     const frame_name =
         "cellFrameForTextContainer:proposedLineFragment:glyphPosition:characterIndex:";
-    cell_class = objc.class_define("MiniMdViewDiagramCell", "NSTextAttachmentCell", &.{
+    cell_class = objc.class_define("MdvDiagramCell", "NSTextAttachmentCell", &.{
         .{ .name = "cellSize", .types = cocoa.type_size ++ "@:", .implementation = &cell_size },
         .{
             .name = frame_name,
@@ -489,6 +528,7 @@ fn cell_class_get() Id {
             .implementation = &cell_draw,
         },
         .{ .name = "wantsToTrackMouse", .types = "B@:", .implementation = &cell_tracks_mouse },
+        .{ .name = "accessibilityLabel", .types = "@@:", .implementation = &cell_label },
     }, true);
     return cell_class.?;
 }
@@ -501,6 +541,7 @@ pub fn attachment_string(diagram: *const Diagram) Id {
     const cell_allocated = objc.send(Id, cell_class_get(), "alloc", .{});
     const cell = objc.autorelease(objc.send(Id, cell_allocated, "init", .{}));
     objc.payload_set(cell, @constCast(diagram));
+    objc.send(void, cell, "setAccessibilityRole:", .{cocoa.NSAccessibilityImageRole});
     const attachment = objc.new("NSTextAttachment");
     objc.send(void, attachment, "setAttachmentCell:", .{cell});
     return objc.send(
@@ -509,4 +550,106 @@ pub fn attachment_string(diagram: *const Diagram) Id {
         "attributedStringWithAttachment:",
         .{attachment},
     );
+}
+
+/// The diagram that an attachment shows, or null when it shows an image.
+pub fn attachment_diagram(attachment: Id) ?*const Diagram {
+    const cell = objc.send(?Id, attachment, "attachmentCell", .{}) orelse return null;
+    if (!objc.send(bool, cell, "isKindOfClass:", .{cell_class_get()})) return null;
+    return cell_diagram(cell);
+}
+
+// Find. The lines of a diagram are its texts, each on a line of its own.
+
+pub fn lines_get(diagram: *const Diagram) Id {
+    return texts_join(diagram, "\n");
+}
+
+/// Goes through the texts in a range of the lines.
+const LineIterator = struct {
+    commands: []const scene.Command,
+    range: cocoa.Range,
+    /// Where the next line starts.
+    start: usize = 0,
+
+    /// A text, and the rectangle around the part of it that is in the range.
+    const Found = struct { text: Text, rect: cocoa.Rect };
+
+    fn next(lines: *LineIterator) ?Found {
+        while (lines.commands.len > 0) {
+            const command = lines.commands[0];
+            lines.commands = lines.commands[1..];
+            if (command != .text) continue;
+            const start = lines.start;
+            // `cocoa.string` makes an empty line of bytes that are not UTF-8.
+            const length = std.unicode.calcUtf16LeLen(command.text.bytes) catch 0;
+            lines.start += length + 1;
+            const first = @max(start, lines.range.location);
+            const last = @min(start + length, lines.range.location + lines.range.length);
+            if (first >= last) continue;
+            return .{
+                .text = command.text,
+                .rect = text_rect_part(command.text, first - start, last - start),
+            };
+        }
+        return null;
+    }
+};
+
+/// The rectangle around the characters of a text from `first` up to `last`.
+fn text_rect_part(c: Text, first: usize, last: usize) cocoa.Rect {
+    const attributed = objc.autorelease(objc.send(
+        Id,
+        objc.alloc("NSAttributedString"),
+        "initWithString:attributes:",
+        .{ cocoa.string(c.bytes), attributes_for(c.font) },
+    ));
+    const line = cocoa.CTLineCreateWithAttributedString(attributed);
+    defer objc.release(line);
+    // A character has a second place where the writing direction changes.
+    var second: [2]f64 = undefined;
+    const a = cocoa.CTLineGetOffsetForStringIndex(line, @intCast(first), &second[0]);
+    const b = cocoa.CTLineGetOffsetForStringIndex(line, @intCast(last), &second[1]);
+    const left = @min(a, b, second[0], second[1]);
+    var rect = text_rect(c);
+    rect.origin.x += left;
+    rect.size.width = @max(a, b, second[0], second[1]) - left;
+    return rect;
+}
+
+/// An array with the rectangles around a range of the lines, when the diagram is in `frame`.
+pub fn lines_rects(diagram: *const Diagram, range: cocoa.Range, frame: cocoa.Rect) Id {
+    const scale = frame.size.width / diagram.scene.size.width;
+    const rects = objc.new("NSMutableArray");
+    var lines: LineIterator = .{ .commands = diagram.scene.commands_slice(), .range = range };
+    while (lines.next()) |found| {
+        const rect = cocoa.Rect.init(
+            frame.origin.x + found.rect.origin.x * scale,
+            frame.origin.y + found.rect.origin.y * scale,
+            found.rect.size.width * scale,
+            found.rect.size.height * scale,
+        );
+        objc.send(void, rects, "addObject:", .{
+            objc.send(Id, objc.class("NSValue"), "valueWithRect:", .{rect}),
+        });
+    }
+    return rects;
+}
+
+/// Draws a range of the lines in one color, when the diagram is in `frame`.
+pub fn lines_draw(
+    diagram: *const Diagram,
+    range: cocoa.Range,
+    frame: cocoa.Rect,
+    color: Id,
+) void {
+    const context = frame_enter(diagram, frame);
+    defer cocoa.CGContextRestoreGState(context);
+    var lines: LineIterator = .{ .commands = diagram.scene.commands_slice(), .range = range };
+    while (lines.next()) |found| {
+        cocoa.CGContextSaveGState(context);
+        defer cocoa.CGContextRestoreGState(context);
+        cocoa.CGContextClipToRect(context, found.rect);
+        text_draw(found.text, color);
+    }
 }

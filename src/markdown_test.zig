@@ -67,6 +67,13 @@ fn print(events: []const markdown.Event) []const u8 {
         .strong_end => output.add("</b>", .{}),
         .strike_start => output.add("<s>", .{}),
         .strike_end => output.add("</s>", .{}),
+        .code_start => output.add("<kbd>", .{}),
+        .code_end => output.add("</kbd>", .{}),
+        .subscript_start => output.add("<sub>", .{}),
+        .subscript_end => output.add("</sub>", .{}),
+        .superscript_start => output.add("<sup>", .{}),
+        .superscript_end => output.add("</sup>", .{}),
+        .anchor => |name| output.add("<#{s}>", .{name}),
         .link_start => |destination| output.add("<a {s}>", .{destination}),
         .link_end => output.add("</a>", .{}),
         .image_start => |image| if (image.width > 0 or image.height > 0)
@@ -113,6 +120,26 @@ test "markdown: links and images" {
     try expect("&amp; &#65; &#x1F600; &nope;", "<p>& A \u{1F600} &nope;</p>");
 }
 
+test "markdown: entities and escapes in addresses" {
+    try expect(
+        "[a](b\\_c\\)?d&amp;e \"t\") [f](<g\\*&#x1F600; h>) [i](j\\k\\\\)",
+        "<p><a b_c)?d&e>a</a> <a g*\u{1F600} h>f</a> <a j\\k\\>i</a></p>",
+    );
+    try expect(
+        "[a] ![b][c]\n\n[a]: d\\_e?f&amp;g\n[c]: <&#228;.png>",
+        "<p><a d_e?f&g>a</a> <img \u{E4}.png>b</img></p>",
+    );
+    try expect(
+        "<a href=\"b\\_c?d&amp;e\" id=\"&lt;\">f</a> <img src=\"g&amp;h\" alt=\"&quot;i\\_\">",
+        "<p><#<><a b\\_c?d&e>f</a> <img g&h>\"i\\_</img></p>",
+    );
+    try expect(
+        "https://a.b/c\\_d?e&amp;f",
+        "<p><a https://a.b/c_d?e&f>https://a.b/c_d?e&f</a></p>",
+    );
+    try expect("<https://a.b/?c&amp;d>", "<p><a https://a.b/?c&d>https://a.b/?c&d</a></p>");
+}
+
 test "markdown: lists" {
     try expect("- a\n- b\n", "<ul1><li><p>a</p></li><li><p>b</p></li></list>");
     try expect("- a\n\n- b\n", "<ul loose 1><li><p>a</p></li><li><p>b</p></li></list>");
@@ -143,9 +170,9 @@ test "markdown: blockquotes and code" {
 
 test "markdown: tables" {
     try expect(
-        "| a | b |\n|:--|--:|\n| 1 | `x\\|y` |\n| only |\n\nafter",
+        "| a | b |\n|:--|--:|\n| 1\\|2 | `x\\|y\\n` |\n| only |\n\nafter",
         "<table 2><tr head><td left>a</td><td right>b</td></tr>" ++
-            "<tr><td left>1</td><td right><code>x\\|y</code></td></tr>" ++
+            "<tr><td left>1|2</td><td right><code>x|y\\n</code></td></tr>" ++
             "<tr><td left>only</td><td right></td></tr></table><p>after</p>",
     );
     try expect(
@@ -229,9 +256,9 @@ test "markdown: HTML tags" {
         "<p><a http://x>link <em>em</em></a> end</p>",
     );
     try expect("<A HREF='#t'>t</A>", "<p><a #t>t</a></p>");
-    try expect("<a href=\"x\">open", "<p><a href=\"x\">open</p>");
+    try expect("<a href=\"x&amp;y\">open", "<p><a href=\"x&amp;y\">open</p>");
     try expect("close</a>", "<p>close</a></p>");
-    try expect("<a name=\"x\">t</a>", "<p><a name=\"x\">t</a></p>");
+    try expect("<a>t</a>", "<p><a>t</a></p>");
     try expect("<a href=x>a\n\nb</a>", "<p><a href=x>a</p><p>b</a></p>");
     try expect("*a <a href=x>b* c</a>", "<p>*a <a x>b* c</a></p>");
     try expect("[a <a href=x>b](u) c</a>", "<p><a u>a <a href=x>b</a> c</a></p>");
@@ -245,7 +272,10 @@ test "markdown: HTML tags" {
     try expect("a <span class=x>*b*</span> <center>c</center>", "<p>a <em>b</em> c</p>");
     try expect("a\n<div>\nb", "<p>a<soft>b</p>");
     try expect("<picture><img src=p.png></picture>", "<p><img p.png></img></p>");
-    try expect("<details><summary>s</summary>", "<p><details><summary>s</summary></p>");
+    try expect(
+        "<picture>\n<source srcset=\"a\">\n<img src=b>\n</picture>",
+        "<p><img b></img></p>",
+    );
     try expect("<span", "<p><span</p>");
     try expect("<span x=\"1\"y>a", "<p><span x=\"1\"y>a</p>");
     try expect(
@@ -253,6 +283,108 @@ test "markdown: HTML tags" {
         "<p><code><br><img src=a> <a href=b>c</a></code></p>",
     );
     try expect("```\n<img src=a>\n<p>\n```", "<pre ><img src=a>|<p>|</pre>");
+}
+
+test "markdown: HTML tags that style text" {
+    try expect(
+        "<strong>a</strong> <em>b</em> <del>c</del> <code>*d* &lt;</code> <kbd>e</kbd>",
+        "<p><b>a</b> <em>b</em> <s>c</s> <kbd><em>d</em> <</kbd> <kbd>e</kbd></p>",
+    );
+    try expect("H<SUB>2</SUB>O m<sup>2</sup>", "<p>H<sub>2</sub>O m<sup>2</sup></p>");
+    try expect("<strong>a <em>b</strong> c</em>", "<p><b>a <em>b</b> c</em></p>");
+    try expect("*a <strong>b* c</strong>*", "<p><em>a <b>b* c</b></em></p>");
+    try expect("<strong>a", "<p><strong>a</p>");
+    try expect("<strong>a\n\nb</strong>", "<p><strong>a</p><p>b</strong></p>");
+    try expect("<strong>[a</strong>](u)", "<p><b>[a</b>](u)</p>");
+    try expect("[<strong>a](u)</strong>", "<p><a u><strong>a</a></strong></p>");
+}
+
+test "markdown: HTML anchors" {
+    try expect("a <a name=\"x\">*t*</a> b", "<p>a <#x><em>t</em> b</p>");
+    try expect("<a id=\"x\"></a>\n# T", "<#x><h1>T</h>");
+    try expect("# <a name=\"x\"/>T", "<h1><#x>T</h>");
+    try expect("<a href=\"u\" id=\"x\">t</a></a>", "<p><#x><a u>t</a></a></p>");
+    try expect("<div id=x>\n<a id=y></a>\n<p>t</p>\n</div>", "<p><#x><#y>t</p>");
+}
+
+test "markdown: HTML headings and summaries" {
+    try expect(
+        "<h1 align=\"center\">A <code>b</code></h1>\n<p>c</p>",
+        "<h1>A <kbd>b</kbd></h><p>c</p>",
+    );
+    try expect("a\n<div><H2 id=x>\n  *b*\n</H2></div>", "<p>a</p><h2><#x><em>b</em></h>");
+    try expect("a <h1>b</h1>", "<p>a b</p>");
+    try expect("<h1>a\n\nb</h1>", "<p>a</p><p>b</p>");
+    try expect("`<h1>a</h1>`", "<p><code><h1>a</h1></code></p>");
+    try expect("a\n<!--\n<h1>b</h1>\n-->", "<p>a<soft></p>");
+    try expect(
+        "<details>\n<summary>s</summary>\n\nc\n\n</details>",
+        "<p><b>s</b></p><p>c</p>",
+    );
+    try expect(
+        "- <details><summary>s</summary>\n  c</details>\n- d",
+        "<ul1><li><p><b>s</b></p><p>c</p></li><li><p>d</p></li></list>",
+    );
+}
+
+test "markdown: formulas" {
+    try expect(
+        "$x_1 \\le \\frac{a}{2}$, $\\Delta E_{00} < 10^{-4}$",
+        "<p><em>x</em><sub>1</sub> ≤ <em>a</em>/2, Δ<em>E</em><sub>00</sub> < 10<sup>−4</sup></p>",
+    );
+    try expect(
+        "$$\n\\text{DR} = \\sqrt{N + 1}\\ \\text{dB}\n$$",
+        "<p>DR = √(<em>N </em>+ 1) dB</p>",
+    );
+    try expect(
+        "$\\frac{1 + x}{\\max(x, y)}$",
+        "<p>(1 + <em>x</em>)/max(<em>x</em>, <em>y</em>)</p>",
+    );
+    try expect("$2^{n_i}$", "<p>2<sup><em>n</em><sub><em>i</em></sub></sup></p>");
+    try expect("$10\\times$ $-1$ $2\\times 3$", "<p>10× −1 2 × 3</p>");
+    try expect("$\\mathbf{\\sim 5\\%}$ $\\mathbb{R}^2$", "<p><b>∼ 5%</b> ℝ<sup>2</sup></p>");
+    try expect("$`a_b/c`$", "<p><em>a</em><sub><em>b</em></sub>/<em>c</em></p>");
+    try expect(
+        "| $a \\| b$ |\n|---|",
+        "<table 1><tr head><td default><em>a</em>|<em>b</em></td></tr></table>",
+    );
+}
+
+test "markdown: text that is not a formula" {
+    for ([_][]const u8{
+        "$5 and $10, US$5 or 5$",
+        "$HOME/bin:$PATH and $A-$B",
+        "$(dirname \"$0\") and $x${y}",
+        "$ a$ $a $ $$ $$",
+        "$a\nb$",
+        "$$a",
+    }) |text| {
+        const result = markdown.parse(&storage, text);
+        for (result.events[1 .. result.events.len - 1]) |event| {
+            try std.testing.expect(event == .text or event == .soft_break);
+        }
+    }
+    try expect("\\$a$ `$a$`", "<p>$a$ <code>$a$</code></p>");
+}
+
+test "markdown: a formula that is not supported is shown as its source" {
+    for ([_][]const u8{
+        "$\\begin{matrix}a\\end{matrix}$",
+        "$\\unknown$",
+        "$a_{b$",
+        "$a}$",
+        "$a^$",
+        "$a & b$",
+        "$\\frac{a}$",
+        "$\\text{a$",
+        "$\\sqrt{}$",
+        "$\\\\$",
+        "$" ++ "{{{{{{{{{{{{{{{{{a}}}}}}}}}}}}}}}}}" ++ "$",
+    }) |source| {
+        const result = markdown.parse(&storage, source);
+        try std.testing.expectEqual(3, result.events.len);
+        try std.testing.expectEqualStrings(source, result.events[1].code);
+    }
 }
 
 test "markdown: alerts" {
@@ -286,12 +418,13 @@ test "markdown: front matter" {
 
 test "markdown: every prefix and every single-byte mutation parses" {
     const sample = "# T\n> - [x] *a* **b** `c` [d](e) ![f](g)\n>   1. x\n\n```m\ny\n```\n" ++
-        "| a | b |\n|---|:-:|\n| 1 | 2 |\n\n[r]: <u>\n<br>&amp;~~z~~ https://q.r\n";
+        "| a | b |\n|---|:-:|\n| 1 | 2 |\n\n[r]: <u>\n<br>&amp;~~z~~ https://q.r\n" ++
+        "$\\frac{a}{b_1}^\\circ-\\text{c}$ $$\\sqrt x$$\n";
     for (0..sample.len + 1) |length| {
         const result = markdown.parse(&storage, sample[0..length]);
         try std.testing.expect(!result.truncated);
     }
-    const mutations = "*_`[]()<>!#-|~&\\ \n";
+    const mutations = "*_`[]()<>!#-|~&\\ \n${}^";
     for (0..sample.len) |index| {
         for (mutations) |mutation| {
             @memcpy(source_buffer[0..sample.len], sample);
@@ -305,7 +438,8 @@ test "markdown: every prefix and every single-byte mutation parses" {
 test "markdown: extensions survive every prefix and every single-byte mutation" {
     const sample = "---\na: b\n---\n> [!NOTE]\n> n[^x]\n\n<!--\nc\n-->\n" ++
         "<p align=\"center\"><img src='i.png' width=9 alt=\"q\"></p>\n" ++
-        "<a href=\"u\">*l*</a> t[^y]\n\n[^x]: one\n    two[^y]\n\n- i\n[^y]: three\n";
+        "<a href=\"u\">*l*</a> t[^y]\n\n[^x]: one\n    two[^y]\n\n- i\n[^y]: three\n" ++
+        "\n<h2 id=q>\n<sup>*s*</sup><a id=\"w\"></a></h2>\n<summary>u</summary>";
     for (0..sample.len + 1) |length| {
         const result = markdown.parse(&storage, sample[0..length]);
         try std.testing.expect(!result.truncated);
@@ -352,5 +486,21 @@ test "markdown: pathological input stays bounded" {
         for (buffer, 0..) |*byte, index| byte.* = pattern[index % pattern.len];
         const result = markdown.parse(&storage, buffer);
         try std.testing.expect(balanced(result.events));
+    }
+}
+
+test "markdown: many openers without a closer take linear time" {
+    const io = std.testing.io;
+    const buffer = try std.testing.allocator.alloc(u8, 64 * 1024);
+    defer std.testing.allocator.free(buffer);
+    for ([_][]const u8{ "<", "<a:/", "<a@", "[a](", "[a](<", "[a](<!--" }) |pattern| {
+        for (buffer, 0..) |*byte, index| byte.* = pattern[index % pattern.len];
+        buffer[buffer.len - 1] = '>';
+        const start = std.Io.Clock.cpu_thread.now(io);
+        const result = markdown.parse(&storage, buffer);
+        const duration = start.untilNow(io, .cpu_thread);
+        try std.testing.expect(balanced(result.events));
+        // Linear time is under 20 ms in a debug build, and quadratic time is over 2 s.
+        try std.testing.expect(duration.toMilliseconds() < 1000);
     }
 }

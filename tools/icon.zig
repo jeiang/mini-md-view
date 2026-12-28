@@ -1,4 +1,4 @@
-//! `zig build icon`: the icon of mini-md-view, a sheet of paper that shows a rendered document:
+//! `zig build icon`: the icon of mdv, a sheet of paper that shows a rendered document:
 //! a heading behind its `#` mark, and three lines of text. The colors are flat. The sheet is the
 //! tile of Apple's macOS icon grid (824 pixels in 1024), with a soft shadow under it.
 //!
@@ -50,7 +50,7 @@ extern "c" fn erfc(x: f64) f64;
 
 const icon_path = "assets/icon.png";
 const icns_path = "assets/AppIcon.icns";
-const iconset = "/tmp/mini-md-view-icon/AppIcon.iconset";
+const iconset = "/tmp/mdv-icon/AppIcon.iconset";
 /// The sizes of the icon set. Each size is also there at twice the size (`@2x`).
 const iconset_sides = [_]u32{ 16, 32, 128, 256, 512 };
 

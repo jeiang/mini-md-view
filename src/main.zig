@@ -1,4 +1,4 @@
-//! mini-md-view: a native macOS viewer for Markdown files.
+//! mdv: a native macOS viewer for Markdown files.
 //!
 //! This file is the application shell: the controller object that AppKit calls back, the menu
 //! bar, and the launch sequence. One controller instance serves as the delegate of the
@@ -26,27 +26,27 @@ const ToolbarButton = struct {
 };
 
 const toolbar_back: ToolbarButton = .{
-    .identifier = "MiniMdViewBack",
+    .identifier = "MdvBack",
     .label = "Back",
     .symbol = "chevron.left",
     .action = "goBack:",
     .navigational = true,
 };
 const toolbar_forward: ToolbarButton = .{
-    .identifier = "MiniMdViewForward",
+    .identifier = "MdvForward",
     .label = "Forward",
     .symbol = "chevron.right",
     .action = "goForward:",
     .navigational = true,
 };
 const toolbar_zoom_out: ToolbarButton = .{
-    .identifier = "MiniMdViewZoomOut",
+    .identifier = "MdvZoomOut",
     .label = "Zoom Out",
     .symbol = "textformat.size.smaller",
     .action = "zoomOut:",
 };
 const toolbar_zoom_in: ToolbarButton = .{
-    .identifier = "MiniMdViewZoomIn",
+    .identifier = "MdvZoomIn",
     .label = "Zoom In",
     .symbol = "textformat.size.larger",
     .action = "zoomIn:",
@@ -58,7 +58,7 @@ const toolbar_buttons = [_]ToolbarButton{
     toolbar_zoom_in,
 };
 
-var controller: Id = undefined;
+pub var controller: Id = undefined;
 /// The command line or Finder named files to open, so the last session is not reopened.
 var files_requested = false;
 /// AppKit closes the windows when the app quits. Those closes keep the documents in the set
@@ -72,19 +72,24 @@ fn app() Id {
 pub fn main() void {
     const pool = objc.Pool.push();
     defer pool.pop();
+    app_start();
+    objc.send(void, app(), "run", .{});
+}
+
+/// Gives the application object its delegate and its menus. The caller runs the event loop.
+pub fn app_start() void {
     document.init();
     controller = objc.send(Id, objc.send(Id, controller_class(), "alloc", .{}), "init", .{});
     const activation_policy_regular: isize = 0;
     _ = objc.send(bool, app(), "setActivationPolicy:", .{activation_policy_regular});
     objc.send(void, app(), "setDelegate:", .{controller});
     menu_bar_create();
-    objc.send(void, app(), "run", .{});
 }
 
 fn controller_class() Id {
     const frame_changed = "viewFrameChanged:";
     const toolbar_item = "toolbar:itemForItemIdentifier:willBeInsertedIntoToolbar:";
-    return objc.class_define("MiniMdViewController", "NSObject", &.{
+    return objc.class_define("MdvController", "NSObject", &.{
         .{
             .name = "applicationDidFinishLaunching:",
             .types = "v@:@",
@@ -110,10 +115,12 @@ fn controller_class() Id {
         .{ .name = "openURLs:", .types = "v@:@", .implementation = &action_open_urls },
         .{ .name = "openRecent:", .types = "v@:@", .implementation = &action_open_recent },
         .{ .name = "clearRecent:", .types = "v@:@", .implementation = &action_clear_recent },
+        .{ .name = "openInEditor:", .types = "v@:@", .implementation = &action_editor_open },
         .{ .name = "menuNeedsUpdate:", .types = "v@:@", .implementation = &recent_menu_update },
         .{ .name = "draggingEntered:", .types = "Q@:@", .implementation = &drag_entered },
         .{ .name = "performDragOperation:", .types = "B@:@", .implementation = &drag_perform },
         .{ .name = "reloadDocument:", .types = "v@:@", .implementation = &action_reload },
+        .{ .name = "findInDocument:", .types = "v@:@", .implementation = &action_find },
         .{ .name = "printDocument:", .types = "v@:@", .implementation = &action_print },
         .{ .name = "zoomIn:", .types = "v@:@", .implementation = &action_zoom_in },
         .{ .name = "zoomOut:", .types = "v@:@", .implementation = &action_zoom_out },
@@ -142,6 +149,11 @@ fn controller_class() Id {
         },
         .{ .name = "outlineClicked:", .types = "v@:@", .implementation = &outline_clicked },
         .{
+            .name = "textViewDidChangeSelection:",
+            .types = "v@:@",
+            .implementation = &selection_changed,
+        },
+        .{
             .name = "textView:clickedOnLink:atIndex:",
             .types = "B@:@@Q",
             .implementation = &link_clicked,
@@ -159,7 +171,9 @@ fn controller_class() Id {
         .{ .name = toolbar_item, .types = "@@:@@B", .implementation = &toolbar_item_create },
         .{ .name = frame_changed, .types = "v@:@", .implementation = &view_frame_changed },
         .{ .name = "viewWidthSettled:", .types = "v@:@", .implementation = &view_width_settled },
+        .{ .name = "documentsContinue:", .types = "v@:@", .implementation = &documents_continue },
         .{ .name = "viewBoundsChanged:", .types = "v@:@", .implementation = &view_bounds_changed },
+        .{ .name = "tableDidScroll:", .types = "v@:@", .implementation = &table_scrolled },
     }, false);
 }
 
@@ -167,7 +181,7 @@ fn controller_class() Id {
 
 fn did_finish_launching(_: Id, _: Selector, _: ?Id) callconv(.c) void {
     arguments_open();
-    if (!files_requested) document.reopen(controller);
+    if (!files_requested) document.reopen();
     objc.send(void, app(), "activateIgnoringOtherApps:", .{true});
     if (document.open_count() == 0) open_panel_run();
 }
@@ -215,6 +229,7 @@ fn open_files(_: Id, _: Selector, _: ?Id, file_names: Id) callconv(.c) void {
 }
 
 fn should_terminate(_: Id, _: Selector, _: ?Id) callconv(.c) usize {
+    document.session_store();
     terminating = true;
     const terminate_now: usize = 1;
     return terminate_now;
@@ -333,6 +348,39 @@ fn action_open(_: Id, _: Selector, _: ?Id) callconv(.c) void {
     open_panel_run();
 }
 
+/// Opens the file in the default application for plain text. The viewer can be that application
+/// itself, so it takes the first other one.
+fn action_editor_open(_: Id, _: Selector, _: ?Id) callconv(.c) void {
+    const shown = document.current() orelse return;
+    const own_bundle = objc.send(Id, objc.class("NSBundle"), "mainBundle", .{});
+    const own_identifier = objc.send(?Id, own_bundle, "bundleIdentifier", .{});
+    const workspace = objc.send(Id, objc.class("NSWorkspace"), "sharedWorkspace", .{});
+    const editors = objc.send(Id, workspace, "URLsForApplicationsToOpenContentType:", .{
+        cocoa.UTTypePlainText,
+    });
+    for (0..objc.send(usize, editors, "count", .{})) |index| {
+        const editor = objc.send(Id, editors, "objectAtIndex:", .{index});
+        const bundle = objc.send(?Id, objc.class("NSBundle"), "bundleWithURL:", .{editor});
+        const identifier = objc.send(?Id, bundle orelse continue, "bundleIdentifier", .{});
+        if (objc.send(bool, identifier orelse continue, "isEqual:", .{own_identifier})) continue;
+        const file = objc.send(Id, objc.class("NSURL"), "fileURLWithPath:", .{
+            cocoa.string(shown.path()),
+        });
+        objc.send(
+            void,
+            workspace,
+            "openURLs:withApplicationAtURL:configuration:completionHandler:",
+            .{
+                cocoa.array(&.{file}),
+                editor,
+                objc.send(Id, objc.class("NSWorkspaceOpenConfiguration"), "configuration", .{}),
+                @as(?Id, null),
+            },
+        );
+        return;
+    }
+}
+
 fn action_reload(_: Id, _: Selector, _: ?Id) callconv(.c) void {
     const current = document.current() orelse return;
     document.reload(current) catch {
@@ -341,6 +389,11 @@ fn action_reload(_: Id, _: Selector, _: ?Id) callconv(.c) void {
             "The file is missing or is no longer text.",
         );
     };
+}
+
+fn action_find(_: Id, _: Selector, item: Id) callconv(.c) void {
+    const shown = document.current() orelse return;
+    shown.search.action(objc.send(isize, item, "tag", .{}));
 }
 
 fn action_print(_: Id, _: Selector, _: ?Id) callconv(.c) void {
@@ -426,6 +479,9 @@ fn validate_item(_: Id, _: Selector, item: Id) callconv(.c) bool {
         return document.history_peek(shown, .forward) != null;
     }
     if (action == objc.selector("loadRemoteImages:")) return shown.remote_missing;
+    if (action == objc.selector("findInDocument:")) {
+        return shown.search.action_possible(objc.send(isize, item, "tag", .{}));
+    }
     return true;
 }
 
@@ -464,13 +520,13 @@ fn window_will_close(_: Id, _: Selector, notification: Id) callconv(.c) void {
     const window = objc.send(?Id, notification, "object", .{});
     const closing = document.find(.window, window) orelse return;
     document.close(closing);
-    if (!terminating) document.paths_store();
+    if (!terminating) document.session_store();
 }
 
 fn view_frame_changed(_: Id, _: Selector, notification: Id) callconv(.c) void {
     const view = objc.send(?Id, notification, "object", .{});
     const resized = document.find(.scroll_view, view) orelse return;
-    document.inset_update(resized);
+    document.column_follow(resized);
     // A render is too slow for every step of a resize, so one follows the last step. The delay
     // does not end while the user drags.
     const delay_seconds = 0.1;
@@ -492,10 +548,19 @@ fn view_width_settled(_: Id, _: Selector, view: ?Id) callconv(.c) void {
     if (document.find(.scroll_view, view)) |resized| document.column_update(resized);
 }
 
+fn documents_continue(_: Id, _: Selector, _: ?Id) callconv(.c) void {
+    document.work_step();
+}
+
 fn view_bounds_changed(_: Id, _: Selector, notification: Id) callconv(.c) void {
     const clip_view = objc.send(?Id, notification, "object", .{}) orelse return;
     const scroll_view = objc.send(?Id, clip_view, "superview", .{});
     if (document.find(.scroll_view, scroll_view)) |scrolled| document.outline_follow(scrolled);
+}
+
+fn table_scrolled(_: Id, _: Selector, table_view: Id) callconv(.c) void {
+    const window = objc.send(?Id, table_view, "window", .{});
+    if (document.find(.window, window)) |shown| shown.search.table_scroll();
 }
 
 fn outline_row_count(_: Id, _: Selector, table: ?Id) callconv(.c) isize {
@@ -565,6 +630,13 @@ fn outline_clicked(_: Id, _: Selector, table: Id) callconv(.c) void {
     const row = objc.send(isize, table, "clickedRow", .{});
     if (row < 0 or row >= shown.content.heading_count) return;
     document.heading_click(shown, @intCast(row));
+}
+
+/// A wide table has a text view of its own, so the window identifies the document.
+fn selection_changed(_: Id, _: Selector, notification: Id) callconv(.c) void {
+    const text_view = objc.send(Id, notification, "object", .{});
+    const window = objc.send(?Id, text_view, "window", .{});
+    if (document.find(.window, window)) |shown| shown.search.selection_change(text_view);
 }
 
 /// Schemes that a click may hand to another application. A document is untrusted input, so a
@@ -758,18 +830,18 @@ fn menu_edit_add(bar: Id) void {
         .{ .title = "Copy", .action = "copy:", .key = "c" },
         .{ .title = "Select All", .action = "selectAll:", .key = "a" },
         separator,
-        .{ .title = "Find…", .action = "performTextFinderAction:", .key = "f", .tag = 1 },
-        .{ .title = "Find Next", .action = "performTextFinderAction:", .key = "g", .tag = 2 },
+        .{ .title = "Find…", .action = "findInDocument:", .key = "f", .tag = 1 },
+        .{ .title = "Find Next", .action = "findInDocument:", .key = "g", .tag = 2 },
         .{
             .title = "Find Previous",
-            .action = "performTextFinderAction:",
+            .action = "findInDocument:",
             .key = "g",
             .modifiers = command_shift,
             .tag = 3,
         },
         .{
             .title = "Use Selection for Find",
-            .action = "performTextFinderAction:",
+            .action = "findInDocument:",
             .key = "e",
             .tag = 7,
         },
@@ -806,10 +878,10 @@ fn menu_view_add(bar: Id) void {
 fn menu_bar_create() void {
     const bar = objc.new("NSMenu");
     const command_option = Modifiers.command | Modifiers.option;
-    _ = menu_add(bar, "mini-md-view", &.{
-        .{ .title = "About mini-md-view", .action = "orderFrontStandardAboutPanel:" },
+    _ = menu_add(bar, "mdv", &.{
+        .{ .title = "About mdv", .action = "orderFrontStandardAboutPanel:" },
         separator,
-        .{ .title = "Hide mini-md-view", .action = "hide:", .key = "h" },
+        .{ .title = "Hide mdv", .action = "hide:", .key = "h" },
         .{
             .title = "Hide Others",
             .action = "hideOtherApplications:",
@@ -818,12 +890,18 @@ fn menu_bar_create() void {
         },
         .{ .title = "Show All", .action = "unhideAllApplications:" },
         separator,
-        .{ .title = "Quit mini-md-view", .action = "terminate:", .key = "q" },
+        .{ .title = "Quit mdv", .action = "terminate:", .key = "q" },
     });
     const file_menu = menu_add(bar, "File", &.{
         .{ .title = "Open…", .action = "openDocument:", .key = "o" },
         separator,
         .{ .title = "Close", .action = "performClose:", .key = "w" },
+        .{
+            .title = "Open in Editor",
+            .action = "openInEditor:",
+            .key = "e",
+            .modifiers = Modifiers.command | Modifiers.shift,
+        },
         .{ .title = "Reload", .action = "reloadDocument:", .key = "r" },
         separator,
         .{ .title = "Print…", .action = "printDocument:", .key = "p" },

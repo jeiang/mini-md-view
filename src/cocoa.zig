@@ -21,6 +21,9 @@ pub const Rect = extern struct {
 pub const Range = extern struct { location: usize, length: usize };
 pub const EdgeInsets = extern struct { top: f64, left: f64, bottom: f64, right: f64 };
 
+/// All zero when the rectangles do not overlap.
+pub extern "c" fn NSIntersectionRect(a: Rect, b: Rect) Rect;
+
 pub const type_rect = "{CGRect={CGPoint=dd}{CGSize=dd}}";
 pub const type_point = "{CGPoint=dd}";
 pub const type_size = "{CGSize=dd}";
@@ -32,10 +35,12 @@ pub extern const NSForegroundColorAttributeName: Id;
 pub extern const NSParagraphStyleAttributeName: Id;
 pub extern const NSLinkAttributeName: Id;
 pub extern const NSStrikethroughStyleAttributeName: Id;
+pub extern const NSUnderlineStyleAttributeName: Id;
 pub extern const NSToolTipAttributeName: Id;
 pub extern const NSCursorAttributeName: Id;
 pub extern const NSBaselineOffsetAttributeName: Id;
 pub extern const NSKernAttributeName: Id;
+pub extern const NSAttachmentAttributeName: Id;
 
 pub extern const NSViewFrameDidChangeNotification: Id;
 pub extern const NSViewBoundsDidChangeNotification: Id;
@@ -46,6 +51,8 @@ pub extern const NSAppearanceNameAqua: Id;
 pub extern const NSDefaultRunLoopMode: Id;
 pub extern const NSPasteboardTypeFileURL: Id;
 pub extern const NSPasteboardURLReadingFileURLsOnlyKey: Id;
+pub extern const UTTypePlainText: Id;
+pub extern const NSAccessibilityImageRole: Id;
 
 /// NSTextAlignment. Apple Silicon uses the iOS values, where center is 1 and right is 2.
 pub const TextAlignment = enum(isize) { left = 0, center = 1, right = 2, natural = 4 };
@@ -99,6 +106,8 @@ pub const Path = *opaque {};
 
 pub extern "c" fn CGContextSaveGState(context: Context) void;
 pub extern "c" fn CGContextRestoreGState(context: Context) void;
+pub extern "c" fn CGContextGetClipBoundingBox(context: Context) Rect;
+pub extern "c" fn CGContextClipToRect(context: Context, rect: Rect) void;
 pub extern "c" fn CGContextTranslateCTM(context: Context, x: f64, y: f64) void;
 pub extern "c" fn CGContextScaleCTM(context: Context, x: f64, y: f64) void;
 pub extern "c" fn CGContextBeginPath(context: Context) void;
@@ -143,6 +152,24 @@ pub extern "c" fn CGPathCreateWithRoundedRect(
     transform: ?*const anyopaque,
 ) Path;
 pub extern "c" fn CGPathRelease(path: Path) void;
+
+pub extern "c" fn CTFontGetGlyphsForCharacters(
+    font: Id,
+    characters: [*]const u16,
+    glyphs: [*]u16,
+    count: isize,
+) bool;
+/// Returns the sum of the advances.
+pub extern "c" fn CTFontGetAdvancesForGlyphs(
+    font: Id,
+    orientation: u32,
+    glyphs: [*]const u16,
+    advances: ?[*]Size,
+    count: isize,
+) f64;
+/// The caller owns the line.
+pub extern "c" fn CTLineCreateWithAttributedString(text: Id) Id;
+pub extern "c" fn CTLineGetOffsetForStringIndex(line: Id, index: isize, secondary: ?*f64) f64;
 
 /// The CoreGraphics context that AppKit is currently drawing into.
 pub fn context_current() Context {
@@ -220,4 +247,20 @@ pub fn symbol(name: []const u8) ?Id {
         "imageWithSystemSymbolName:accessibilityDescription:",
         .{ string(name), @as(?Id, null) },
     );
+}
+
+/// The modification time of the file, or of the file that a symbolic link leads to.
+pub fn file_modified(file_path: Id) ?f64 {
+    const manager = objc.send(Id, objc.class("NSFileManager"), "defaultManager", .{});
+    const attributes = objc.send(
+        ?Id,
+        manager,
+        "attributesOfItemAtPath:error:",
+        .{
+            objc.send(Id, file_path, "stringByResolvingSymlinksInPath", .{}),
+            @as(?*?Id, null),
+        },
+    ) orelse return null;
+    const date = objc.send(?Id, attributes, "fileModificationDate", .{}) orelse return null;
+    return objc.send(f64, date, "timeIntervalSinceReferenceDate", .{});
 }

@@ -7,11 +7,22 @@ const assert = std.debug.assert;
 pub const path_size_max = 1024;
 pub const entries_max = 32;
 
+/// The text at the top of the visible area.
+pub const Place = struct {
+    /// The heading above it. Null before the first heading.
+    heading: ?u32 = null,
+    /// Length of the text from the heading. The text of wide tables counts, so that the place stays
+    /// when a table gets or loses its own view.
+    distance: usize = 0,
+    /// How far the visible area starts below the top of the line.
+    offset: f64 = 0,
+};
+
 pub const Entry = struct {
     path_buffer: [path_size_max]u8,
     path_length: u32,
-    /// The vertical origin of the visible area when the window left this entry.
-    scroll: f64,
+    /// Where the window was when it left this entry.
+    place: Place,
 
     pub fn path(entry: *const Entry) []const u8 {
         assert(entry.path_length > 0);
@@ -58,7 +69,7 @@ pub const History = struct {
         assert(path_end <= slot_start or path_start >= slot_start + path_size_max);
         @memcpy(entry.path_buffer[0..entry_path.len], entry_path);
         entry.path_length = @intCast(entry_path.len);
-        entry.scroll = 0;
+        entry.place = .{};
         history.count += 1;
         history.index = history.count - 1;
     }
@@ -109,14 +120,14 @@ test "history moves back and forward and drops forward entries on push" {
     history.push("a.md");
     try std.testing.expect(history.peek(.back) == null);
     try std.testing.expect(history.peek(.forward) == null);
-    history.current().scroll = 10;
+    history.current().place.offset = 10;
     history.push("b.md");
     history.push("c.md");
     history.move(.back);
     try std.testing.expectEqualStrings("b.md", history.current().path());
     history.move(.back);
     try std.testing.expectEqualStrings("a.md", history.current().path());
-    try std.testing.expectEqual(10, history.current().scroll);
+    try std.testing.expectEqual(10, history.current().place.offset);
     try std.testing.expectEqualStrings("b.md", history.peek(.forward).?.path());
     history.push("d.md");
     try std.testing.expect(history.peek(.forward) == null);

@@ -6,9 +6,13 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const scene = @import("../scene.zig");
+const chart = @import("chart.zig");
+
+const Lines = chart.Lines;
+const source_length_max = chart.source_length_max;
+const word_strip = chart.word_strip;
 
 const slices_max = 64;
-const source_length_max = 1 << 24;
 
 const padding = 16;
 const radius = 120;
@@ -52,59 +56,6 @@ pub fn render(
     try layout(pie, measurer, out);
     assert(out.size.width > 0);
     assert(out.size.height > 0);
-}
-
-/// Iterates over statements: one per line, trimmed, without blank lines, `%%` comments, or
-/// accessibility statements, which do not affect the drawing.
-const Lines = struct {
-    source: []const u8,
-    cursor: u32 = 0,
-
-    fn next(lines: *Lines) ?[]const u8 {
-        assert(lines.source.len <= source_length_max);
-        // Every iteration consumes at least one byte, so the loop is bounded by the source length.
-        while (lines.cursor < lines.source.len) {
-            const start = lines.cursor;
-            const end = std.mem.findScalarPos(u8, lines.source, start, '\n') orelse
-                lines.source.len;
-            assert(end >= start);
-            lines.cursor = @intCast(end + 1);
-            var line = std.mem.trim(u8, lines.source[start..end], " \t\r");
-            if (std.mem.endsWith(u8, line, ";")) {
-                line = std.mem.trimEnd(u8, line[0 .. line.len - 1], " \t");
-            }
-            if (line.len == 0) continue;
-            if (std.mem.startsWith(u8, line, "%%")) continue;
-            if (std.mem.startsWith(u8, line, "accTitle")) continue;
-            if (std.mem.startsWith(u8, line, "accDescr")) {
-                const is_block = std.mem.findScalar(u8, line, '{') != null and
-                    std.mem.findScalar(u8, line, '}') == null;
-                if (is_block) lines.skip_past('}');
-                continue;
-            }
-            return line;
-        }
-        return null;
-    }
-
-    fn skip_past(lines: *Lines, byte: u8) void {
-        assert(lines.cursor <= lines.source.len + 1);
-        if (lines.cursor >= lines.source.len) return;
-        const index = std.mem.findScalarPos(u8, lines.source, lines.cursor, byte) orelse
-            lines.source.len;
-        lines.cursor = @intCast(index + 1);
-        assert(lines.cursor > 0);
-    }
-};
-
-/// Returns the rest of `line` when it starts with `word` followed by whitespace or the end.
-fn word_strip(line: []const u8, word: []const u8) ?[]const u8 {
-    assert(line.len <= source_length_max);
-    assert(word.len > 0);
-    if (!std.mem.startsWith(u8, line, word)) return null;
-    const rest = line[word.len..];
-    if (rest.len > 0 and rest[0] != ' ' and rest[0] != '\t') return null;
-    return std.mem.trim(u8, rest, " \t");
 }
 
 fn parse(source: []const u8, pie: *Pie) scene.Error!void {
@@ -310,57 +261,8 @@ fn legend_emit(
 
 const testing = std.testing;
 
-const Fixture = struct {
-    commands: [512]scene.Command = undefined,
-    points: [512]scene.Point = undefined,
-    text: [4096]u8 = undefined,
-    scratch: [64 * 1024]u8 = undefined,
-    out: scene.Scene = undefined,
-
-    fn run(fixture: *Fixture, source: []const u8) scene.Error!void {
-        fixture.out = scene.Scene.init(&fixture.commands, &fixture.points, &fixture.text);
-        try render(source, scene.Measurer.fixed, &fixture.scratch, &fixture.out);
-    }
-};
-
-/// Checks that every command lies inside the scene, measuring text with the fixed measurer.
-fn expect_inside(out: *const scene.Scene) !void {
-    const measurer = scene.Measurer.fixed;
-    for (out.commands_slice()) |command| {
-        switch (command) {
-            .rect => |c| try expect_rect_inside(out, c.rect),
-            .ellipse => |c| try expect_rect_inside(out, c.rect),
-            .wedge => |c| try expect_rect_inside(out, .{
-                .x = c.center.x - c.radius,
-                .y = c.center.y - c.radius,
-                .width = 2 * c.radius,
-                .height = 2 * c.radius,
-            }),
-            .text => |c| {
-                const size = measurer.measure(c.bytes, c.font);
-                const x = switch (c.anchor) {
-                    .start => c.origin.x,
-                    .middle => c.origin.x - size.width / 2,
-                    .end => c.origin.x - size.width,
-                };
-                try expect_rect_inside(out, .{
-                    .x = x,
-                    .y = c.origin.y - size.height / 2,
-                    .width = size.width,
-                    .height = size.height,
-                });
-            },
-            .line, .polygon => {},
-        }
-    }
-}
-
-fn expect_rect_inside(out: *const scene.Scene, rect: scene.Rect) !void {
-    try testing.expect(rect.x >= 0);
-    try testing.expect(rect.y >= 0);
-    try testing.expect(rect.x + rect.width <= out.size.width);
-    try testing.expect(rect.y + rect.height <= out.size.height);
-}
+const Fixture = chart.testing.Fixture(render);
+const expect_inside = chart.testing.expect_inside;
 
 test "pie: parse header, title, and slices" {
     var pie: Pie = .{};

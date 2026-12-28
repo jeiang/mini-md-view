@@ -7,6 +7,10 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
+const markdown_inline = @import("markdown_inline.zig");
+
+/// A longer line of text keeps its entities.
+const text_decoded_size_max = 512;
 
 pub const Error = error{
     /// The diagram source is malformed or uses a construct that is not supported.
@@ -55,7 +59,7 @@ pub const Color = enum(u8) {
     }
 };
 
-pub const Font = enum(u8) { regular, bold, small };
+pub const Font = enum(u8) { regular, bold, small, italic };
 pub const Anchor = enum(u8) { start, middle, end };
 pub const Dash = enum(u8) { solid, dashed, dotted };
 
@@ -126,10 +130,17 @@ pub const Command = union(enum) {
         origin: Point,
         anchor: Anchor = .middle,
         font: Font = .regular,
+        underline: bool = false,
         color: Color = .text,
         bytes: []const u8,
     },
 };
+
+fn text_decode(bytes: []const u8, buffer: *[text_decoded_size_max]u8) []const u8 {
+    if (bytes.len > buffer.len or std.mem.indexOfScalar(u8, bytes, ';') == null) return bytes;
+    @memcpy(buffer[0..bytes.len], bytes);
+    return markdown_inline.decode(buffer[0..bytes.len], .mermaid);
+}
 
 /// Measures one line of text. The canvas implements this with the native text system.
 pub const Measurer = struct {
@@ -137,7 +148,8 @@ pub const Measurer = struct {
     measure_fn: *const fn (context: ?*anyopaque, bytes: []const u8, font: Font) Size,
 
     pub fn measure(measurer: Measurer, bytes: []const u8, font: Font) Size {
-        const size = measurer.measure_fn(measurer.context, bytes, font);
+        var buffer: [text_decoded_size_max]u8 = undefined;
+        const size = measurer.measure_fn(measurer.context, text_decode(bytes, &buffer), font);
         assert(size.width >= 0);
         assert(size.height > 0);
         return size;
@@ -170,11 +182,17 @@ pub const Scene = struct {
         return .{ .commands = commands, .points = points, .text = text };
     }
 
+    /// Adds the command. The entities in a text are decoded.
     pub fn command_add(scene: *Scene, command: Command) Error!void {
         assert(scene.command_count <= scene.commands.len);
         if (scene.command_count == scene.commands.len) return error.Overflow;
-        scene.commands[scene.command_count] = command;
+        const added = &scene.commands[scene.command_count];
+        added.* = command;
         scene.command_count += 1;
+        if (command != .text) return;
+        var buffer: [text_decoded_size_max]u8 = undefined;
+        const decoded = text_decode(command.text.bytes, &buffer);
+        if (decoded.len < command.text.bytes.len) added.text.bytes = try scene.text_add(decoded);
     }
 
     pub fn points_add(scene: *Scene, points: []const Point) Error!PointRange {
@@ -237,5 +255,12 @@ test "scene: append and overflow" {
 
     try std.testing.expectEqualStrings("42%", try scene.text_print("{d}%", .{42}));
     try std.testing.expectError(error.Overflow, scene.text_add("ab"));
+
+    scene = Scene.init(&commands, &points, &text);
+    const entities = "#quot;&lt;#35;;";
+    const origin: Point = .{ .x = 0, .y = 0 };
+    try scene.command_add(.{ .text = .{ .origin = origin, .bytes = entities } });
+    try std.testing.expectEqualStrings("\"<#;", commands[0].text.bytes);
+    try std.testing.expectEqual(4 * 7, Measurer.fixed.measure(entities, .regular).width);
     try std.testing.expectEqual(Color.series_1, Color.series(9));
 }

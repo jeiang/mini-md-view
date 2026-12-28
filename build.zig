@@ -10,6 +10,10 @@ const frameworks = [_][]const u8{
     "UniformTypeIdentifiers",
 };
 
+/// The application bundle in the install directory. nix-darwin links applications from there, and
+/// the command `mdv` finds the bundle from `bin`.
+const bundle = "Applications/mdv.app";
+
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
@@ -18,47 +22,35 @@ pub fn build(b: *std.Build) void {
     licenses_install(b);
 
     const exe = b.addExecutable(.{
-        .name = "mini-md-view",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src/main.zig"),
-            .target = target,
-            .optimize = optimize,
-        }),
+        .name = "mdv",
+        .root_module = app_module(b, "src/main.zig", target, optimize, tree_sitter, queries),
     });
     // The app links only to libraries of macOS, which it finds by their absolute paths.
     exe.each_lib_rpath = false;
-    exe.root_module.linkSystemLibrary("objc", .{});
-    for (frameworks) |framework| exe.root_module.linkFramework(framework, .{});
-    exe.root_module.linkLibrary(tree_sitter);
-    exe.root_module.addImport("highlight_queries", queries);
-    // Zig does not search the macOS SDK on its own when it runs inside a Nix shell.
-    if (b.graph.environ_map.get("SDKROOT")) |sdk| {
-        exe.root_module.addLibraryPath(.{ .cwd_relative = b.pathJoin(&.{ sdk, "usr/lib" }) });
-        exe.root_module.addFrameworkPath(.{
-            .cwd_relative = b.pathJoin(&.{ sdk, "System/Library/Frameworks" }),
-        });
-    }
-    b.installArtifact(exe);
+    command_install(b, target, optimize);
+    measure_steps(b, target, queries);
 
-    // The application bundle: `zig-out/MiniMdView.app`.
     const bundle_exe = b.addInstallArtifact(exe, .{
-        .dest_dir = .{ .override = .{ .custom = "MiniMdView.app/Contents/MacOS" } },
+        .dest_dir = .{ .override = .{ .custom = bundle ++ "/Contents/MacOS" } },
     });
-    // build.zig.zon holds the one version number.
-    const plist = std.mem.replaceOwned(
-        u8,
-        b.allocator,
-        @embedFile("assets/Info.plist"),
-        "@VERSION@",
-        @import("build.zig.zon").version,
-    ) catch @panic("OOM");
+    // build.zig.zon holds the one version number, and the target the macOS that the app needs.
+    const macos = target.result.os.version_range.semver.min;
+    var plist: []const u8 = @embedFile("assets/Info.plist");
+    for ([_][2][]const u8{
+        .{ "@VERSION@", @import("build.zig.zon").version },
+        .{ "@MACOS@", b.fmt("{d}.{d}.{d}", .{ macos.major, macos.minor, macos.patch }) },
+    }) |value| {
+        plist = std.mem.replaceOwned(u8, b.allocator, plist, value[0], value[1]) catch {
+            @panic("OOM");
+        };
+    }
     const bundle_plist = b.addInstallFile(
         b.addWriteFiles().add("Info.plist", plist),
-        "MiniMdView.app/Contents/Info.plist",
+        bundle ++ "/Contents/Info.plist",
     );
     const bundle_icon = b.addInstallFile(
         b.path("assets/AppIcon.icns"),
-        "MiniMdView.app/Contents/Resources/AppIcon.icns",
+        bundle ++ "/Contents/Resources/AppIcon.icns",
     );
     b.getInstallStep().dependOn(&bundle_exe.step);
     b.getInstallStep().dependOn(&bundle_plist.step);
@@ -82,25 +74,101 @@ pub fn build(b: *std.Build) void {
     const run_step = b.step("run", "Run the app");
     const run_cmd = b.addRunFile(.{ .relative = .{
         .base = .install_prefix,
-        .sub_path = "MiniMdView.app/Contents/MacOS/mini-md-view",
+        .sub_path = bundle ++ "/Contents/MacOS/mdv",
     } });
     run_step.dependOn(&run_cmd.step);
     run_cmd.step.dependOn(b.getInstallStep());
     run_cmd.addPassthruArgs();
 
-    // The tests cover the parts that do not need AppKit: the Markdown parser, diagram layout
-    // and syntax highlighting.
+    // The tests cover the parts that do not need a window, such as the Markdown parser, diagram
+    // layout and syntax highlighting.
     const tests = b.addTest(.{
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src/root.zig"),
-            .target = target,
-            .optimize = optimize,
-        }),
+        .root_module = app_module(b, "src/root.zig", target, optimize, tree_sitter, queries),
     });
-    tests.root_module.linkLibrary(tree_sitter);
-    tests.root_module.addImport("highlight_queries", queries);
     const test_step = b.step("test", "Run tests");
     test_step.dependOn(&b.addRunArtifact(tests).step);
+}
+
+/// A module with everything that the app links.
+fn app_module(
+    b: *std.Build,
+    root: []const u8,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+    tree_sitter: *std.Build.Step.Compile,
+    queries: *std.Build.Module,
+) *std.Build.Module {
+    const module = b.createModule(.{
+        .root_source_file = b.path(root),
+        .target = target,
+        .optimize = optimize,
+    });
+    system_link(b, module, &frameworks);
+    module.linkLibrary(tree_sitter);
+    module.addImport("highlight_queries", queries);
+    return module;
+}
+
+fn system_link(b: *std.Build, module: *std.Build.Module, names: []const []const u8) void {
+    module.linkSystemLibrary("objc", .{});
+    for (names) |framework| module.linkFramework(framework, .{});
+    // Zig does not search the macOS SDK on its own when it runs inside a Nix shell.
+    if (b.graph.environ_map.get("SDKROOT")) |sdk| {
+        module.addLibraryPath(.{ .cwd_relative = b.pathJoin(&.{ sdk, "usr/lib" }) });
+        module.addFrameworkPath(.{
+            .cwd_relative = b.pathJoin(&.{ sdk, "System/Library/Frameworks" }),
+        });
+    }
+}
+
+/// The command `mdv`, a small program that hands files to the app.
+fn command_install(
+    b: *std.Build,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+) void {
+    const module = b.createModule(.{
+        .root_source_file = b.path("src/command.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    system_link(b, module, &.{"AppKit"});
+    const options = b.addOptions();
+    options.addOption([]const u8, "version", @import("build.zig.zon").version);
+    module.addOptions("options", options);
+    const exe = b.addExecutable(.{ .name = "mdv", .root_module = module });
+    exe.each_lib_rpath = false;
+    b.installArtifact(exe);
+}
+
+/// Steps that run a part of the app on Markdown files. They use an optimized build whatever the
+/// app is built with, because the speed of a debug build says nothing.
+fn measure_steps(
+    b: *std.Build,
+    target: std.Build.ResolvedTarget,
+    queries: *std.Build.Module,
+) void {
+    const optimize: std.builtin.OptimizeMode = .safe;
+    const tree_sitter = tree_sitter_library(b, target, optimize);
+    const app = app_module(b, "src/app.zig", target, optimize, tree_sitter, queries);
+    for ([_][3][]const u8{
+        .{ "speed-text", "tools/speed_text.zig", "Time the parser, the text and its layout" },
+        .{ "speed-window", "tools/speed_window.zig", "Time the actions of a user in a window" },
+        .{ "pictures", "tools/pictures.zig", "Hash what a window shows after each action" },
+    }) |tool| {
+        const exe = b.addExecutable(.{
+            .name = tool[0],
+            .root_module = b.createModule(.{
+                .root_source_file = b.path(tool[1]),
+                .target = target,
+                .optimize = optimize,
+            }),
+        });
+        exe.root_module.addImport("app", app);
+        const run = b.addRunArtifact(exe);
+        run.addPassthruArgs();
+        b.step(tool[0], tool[2]).dependOn(&run.step);
+    }
 }
 
 /// Compiles the tree-sitter runtime and the grammars of `src/highlight_languages.zig` from the
@@ -111,7 +179,7 @@ fn tree_sitter_library(
     optimize: std.builtin.OptimizeMode,
 ) *std.Build.Step.Compile {
     // Upstream C is not tested with the undefined behavior sanitizer.
-    const flags = &.{ "-std=c11", "-fno-sanitize=undefined" };
+    const flags = [_][]const u8{ "-std=c11", "-fno-sanitize=undefined" };
     const library = b.addLibrary(.{
         .name = "tree-sitter",
         .linkage = .static,
@@ -122,7 +190,7 @@ fn tree_sitter_library(
         }),
     });
     const runtime = package_path(b, "tree_sitter", "lib");
-    library.root_module.addCSourceFile(.{ .file = b.path("src/query_image.c"), .flags = flags });
+    library.root_module.addCSourceFile(.{ .file = b.path("src/query_image.c"), .flags = &flags });
     library.root_module.addIncludePath(runtime.path(b, "include"));
     library.root_module.addIncludePath(runtime.path(b, "src"));
     library.root_module.addCMacro("_POSIX_C_SOURCE", "200112L");
@@ -130,15 +198,17 @@ fn tree_sitter_library(
     library.root_module.addCMacro("_DARWIN_C_SOURCE", "");
     for (highlight_languages) |language| {
         const grammar = package_path(b, language.package, language.directory);
+        // The grammars come with different versions of the same header.
+        const include = b.fmt("-I{s}", .{grammar.path(b, "src").cwd_relative});
+        const flags_grammar = flags ++ [_][]const u8{include};
         library.root_module.addCSourceFile(.{
             .file = grammar.path(b, "src/parser.c"),
-            .flags = flags,
+            .flags = &flags_grammar,
         });
         const scanner = grammar.path(b, "src/scanner.c");
         if (std.Io.Dir.cwd().access(b.graph.io, scanner.cwd_relative, .{})) {
-            library.root_module.addCSourceFile(.{ .file = scanner, .flags = flags });
+            library.root_module.addCSourceFile(.{ .file = scanner, .flags = &flags_grammar });
         } else |_| {}
-        library.root_module.addIncludePath(grammar.path(b, "src"));
     }
     return library;
 }
@@ -161,7 +231,10 @@ fn queries_module(b: *std.Build, optimize: std.builtin.OptimizeMode) *std.Build.
     const directory = run.addOutputDirectoryArg2("queries", .{});
     for (highlight_languages) |language| {
         for (language.queries) |query| {
-            run.addFileArg(package_path(b, query.package, query.path));
+            run.addFileArg(if (query.package) |package|
+                package_path(b, package, query.path)
+            else
+                b.path(query.path));
         }
     }
     return b.createModule(.{ .root_source_file = directory.path(b, "queries.zig") });
@@ -193,7 +266,7 @@ fn licenses_install(b: *std.Build) void {
 }
 
 fn license_install(b: *std.Build, package: []const u8) void {
-    const destination = b.fmt("MiniMdView.app/Contents/Resources/licenses/{s}/LICENSE", .{package});
+    const destination = b.fmt(bundle ++ "/Contents/Resources/licenses/{s}/LICENSE", .{package});
     const install = b.addInstallFile(package_path(b, package, "LICENSE"), destination);
     b.getInstallStep().dependOn(&install.step);
 }

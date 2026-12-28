@@ -155,8 +155,13 @@ fn write_text(output: *Output, text: anytype) error{Overflow}!void {
             text.origin.y,
             anchor,
             color_css(text.color),
-            if (text.font == .bold) " font-weight=\"bold\"" else "",
-            if (text.font == .small) " font-size=\"11\"" else "",
+            switch (text.font) {
+                .regular => "",
+                .bold => " font-weight=\"bold\"",
+                .small => " font-size=\"11\"",
+                .italic => " font-style=\"italic\"",
+            },
+            if (text.underline) " text-decoration=\"underline\"" else "",
         },
     );
     for (text.bytes) |byte| switch (byte) {

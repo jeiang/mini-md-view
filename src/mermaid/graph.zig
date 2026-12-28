@@ -203,7 +203,8 @@ pub const Graph = struct {
         return graph.edge_count - 1;
     }
 
-    /// Parents must be added before their children, which keeps the hierarchy acyclic.
+    /// Parents must be added before their children, which keeps the hierarchy acyclic. A cluster
+    /// with a title of height 0 has no title, and a dashed box.
     pub fn cluster_add(graph: *Graph, parent: u32, title: Size) Error!u32 {
         if (parent != none) assert(parent < graph.cluster_count);
         if (graph.cluster_count == clusters_max) return error.Overflow;
@@ -230,17 +231,44 @@ pub const Graph = struct {
         return false;
     }
 
-    /// The first or last node inside `cluster`, at any depth, or `none`. Edges that name a
-    /// cluster attach to such a member and are then clipped to the cluster box.
-    pub fn cluster_member(graph: *const Graph, cluster: u32, first: bool) u32 {
+    /// The first or last node inside `cluster`, at any depth, which is a new placeholder when the
+    /// cluster is empty. An edge that names a cluster attaches to its first member as a target
+    /// and to its last member as a source; `edge_clip` then ends the route at the cluster box.
+    pub fn cluster_member(graph: *Graph, cluster: u32, first: bool) Error!u32 {
         assert(cluster < graph.cluster_count);
         var chosen: u32 = none;
         for (graph.nodes[0..graph.node_count], 0..) |value, index| {
             if (value.cluster == none or !graph.cluster_within(value.cluster, cluster)) continue;
             if (chosen == none or !first) chosen = @intCast(index);
         }
-        assert(chosen == none or chosen < graph.node_count);
+        if (chosen == none) return graph.placeholder_add(cluster);
+        assert(chosen < graph.node_count);
         return chosen;
+    }
+
+    /// Adds a hidden node that gives an empty cluster room for its title.
+    fn placeholder_add(graph: *Graph, cluster: u32) Error!u32 {
+        const width = @max(graph.clusters[cluster].title.width, 40);
+        return graph.node_add(.{ .width = width, .height = 16 }, .hidden, cluster);
+    }
+
+    /// Ends the route of `edge` at the boxes of the clusters that the edge names as its source
+    /// and target, each `none` for a plain node. A route that stays inside a cluster is kept.
+    pub fn edge_clip(graph: *Graph, edge: u32, source: u32, target: u32) void {
+        const routed = graph.edges[edge];
+        if (routed.source == routed.target) return;
+        if (source != none and !graph.node_within(routed.target, source)) {
+            route_clip_to_cluster(graph, edge, source, false);
+        }
+        if (target != none and !graph.node_within(routed.source, target)) {
+            route_clip_to_cluster(graph, edge, target, true);
+        }
+    }
+
+    fn node_within(graph: *const Graph, node: u32, cluster: u32) bool {
+        assert(node < graph.node_count);
+        const value = graph.nodes[node].cluster;
+        return value != none and graph.cluster_within(value, cluster);
     }
 
     pub fn edge_points(graph: *const Graph, edge: u32) []const Point {
@@ -284,9 +312,7 @@ fn clusters_fill_empty(graph: *Graph) Error!void {
     var cluster: u32 = 0;
     while (cluster < graph.cluster_count) : (cluster += 1) {
         if (used[cluster]) continue;
-        const title = graph.clusters[cluster].title;
-        const size: Size = .{ .width = @max(title.width, 40), .height = 16 };
-        _ = try graph.node_add(size, .hidden, cluster);
+        _ = try graph.placeholder_add(cluster);
         var ancestor = cluster;
         var depth: u32 = 0;
         while (ancestor != none and depth < cluster_depth_max) : (depth += 1) {
@@ -834,6 +860,7 @@ const Layout = struct {
         const best = try alloc(allocator, u32, layout.count);
         const tree = try alloc(allocator, u32, layout.count + 1);
         @memcpy(best, layout.ranks.items[0..layout.count]);
+        layout.positions_update();
         var crossings_best = layout.crossings_count(tree);
         var sweep_index: u32 = 0;
         while (sweep_index < sweeps_max and crossings_best > 0) : (sweep_index += 1) {
@@ -1234,11 +1261,32 @@ const Layout = struct {
             layout.borders_tighten();
             solver.project(layout, x);
         }
+        layout.unlinked_compact(x);
         layout.components_pack();
         var minimum: f32 = std.math.inf(f32);
         for (x) |value| minimum = @min(minimum, value);
         for (x) |*value| value.* -= minimum;
         assert(minimum != std.math.inf(f32));
+    }
+
+    /// Nothing pulls on a node without edges, so it stays where its neighbors once pushed it. Moves
+    /// these nodes, and the right borders of the clusters, to the left as far as the constraints
+    /// allow.
+    fn unlinked_compact(layout: *const Layout, x: []f32) void {
+        const variables = layout.count + 2 * layout.cluster_count;
+        for (layout.constraint_order[0..variables]) |variable| {
+            const movable = if (variable < layout.count)
+                layout.up.slice(variable).len + layout.down.slice(variable).len == 0
+            else
+                (variable - layout.count) % 2 == 1;
+            if (!movable) continue;
+            var least: f32 = -std.math.inf(f32);
+            for (layout.constraint_pred.slice(variable)) |index| {
+                const constraint = layout.constraints[index];
+                least = @max(least, x[constraint.from] + constraint.distance);
+            }
+            if (least != -std.math.inf(f32)) x[variable] = @min(x[variable], least);
+        }
     }
 
     /// Components never pull on each other, so they are packed side by side at the end, in
@@ -2071,22 +2119,38 @@ pub fn unquote(text: []const u8) []const u8 {
 
 // Statements.
 
-/// Splits source into trimmed statements: lines, further split at `;` outside of quotes.
-/// Skips blank lines and `%%` comments. The first statement is the diagram header.
+/// Splits source into trimmed statements: lines, further split at `;` outside of quotes and
+/// character codes. Skips blank lines and `%%` comments. The first statement is the diagram header.
 pub const Statements = struct {
     source: []const u8,
     index: usize = 0,
+    /// Whether brackets and bars enclose text too, as in flowcharts.
+    bracketed: bool = false,
 
     pub fn next(statements: *Statements) ?[]const u8 {
         var steps: u32 = 0;
         while (statements.index < statements.source.len) : (steps += 1) {
             assert(steps <= statements.source.len);
             const rest = statements.source[statements.index..];
+            // The colors in a style look like character codes.
+            const text = std.mem.trimStart(u8, rest, " \t");
+            const styles = word_is(text, "style") or word_is(text, "classDef") or
+                word_is(text, "linkStyle");
             var end: usize = 0;
             var quoted = false;
+            var barred = false;
+            var depth: u32 = 0;
             while (end < rest.len and rest[end] != '\n') : (end += 1) {
                 if (rest[end] == '"') quoted = !quoted;
-                if (rest[end] == ';' and !quoted) break;
+                if (quoted) continue;
+                if (statements.bracketed) switch (rest[end]) {
+                    '[', '(', '{' => depth += 1,
+                    ']', ')', '}' => depth -|= 1,
+                    '|' => barred = !barred,
+                    else => {},
+                };
+                if (rest[end] != ';' or depth > 0 or barred) continue;
+                if (styles or !code_ends(rest[0..end])) break;
             }
             statements.index += @min(end + 1, rest.len);
             const statement = std.mem.trim(u8, rest[0..end], " \t\r");
@@ -2097,6 +2161,13 @@ pub const Statements = struct {
         return null;
     }
 };
+
+/// Whether a `;` after the text ends a character code such as `#quot;`.
+fn code_ends(text: []const u8) bool {
+    var start = text.len;
+    while (start > 0 and std.ascii.isAlphanumeric(text[start - 1])) start -= 1;
+    return start < text.len and start > 0 and text[start - 1] == '#';
+}
 
 pub fn word_is(text: []const u8, word: []const u8) bool {
     if (!std.mem.startsWith(u8, text, word)) return false;
@@ -2299,17 +2370,17 @@ fn quad(
 }
 
 /// Shortens a route whose end attaches to a subgraph, so that it stops at the subgraph box.
-pub fn route_clip_to_cluster(graph: *Graph, edge: u32, cluster: u32, at_end: bool) void {
+fn route_clip_to_cluster(graph: *Graph, edge: u32, cluster: u32, at_end: bool) void {
     const rect = graph.clusters[cluster].rect;
     var range = graph.edges[edge].points;
     const points = graph.points[range.start..][0..range.count];
     assert(points.len >= 2);
     var inside: u32 = 0;
-    while (inside + 1 < points.len) : (inside += 1) {
+    while (inside < points.len) : (inside += 1) {
         const index = if (at_end) points.len - 1 - inside else inside;
         if (!rect_contains(rect, points[index])) break;
     }
-    if (inside == 0 or inside + 1 >= points.len) return;
+    if (inside == 0 or inside == points.len) return;
     const from_index = if (at_end) points.len - inside else inside - 1;
     const to_index = if (at_end) points.len - 1 - inside else inside;
     var low = points[to_index];
@@ -2358,6 +2429,24 @@ pub fn edge_draw(out: *scene.Scene, graph: *const Graph, edge: u32, style: EdgeS
     } });
 }
 
+/// Draws a note: a box with text.
+pub fn note_draw(
+    out: *scene.Scene,
+    measurer: scene.Measurer,
+    label: *const Label,
+    center: Point,
+    size: Size,
+) Error!void {
+    assert(size.width >= label.size.width);
+    try out.command_add(.{ .rect = .{
+        .rect = rect_centered(center, size),
+        .radius = 2,
+        .fill = .note_fill,
+        .stroke = .note_stroke,
+    } });
+    try label.draw(out, measurer, center, .text);
+}
+
 /// Draws every cluster box and its title. Parents come before children, so outer boxes are
 /// drawn first and inner boxes stay visible.
 pub fn clusters_draw(
@@ -2369,13 +2458,15 @@ pub fn clusters_draw(
     assert(titles.len >= graph.cluster_count);
     for (graph.clusters[0..graph.cluster_count], 0..) |cluster, index| {
         assert(cluster.parent == none or cluster.parent < index);
+        const titled = cluster.title.height > 0;
         try out.command_add(.{ .rect = .{
             .rect = cluster.rect,
             .radius = 8,
             .fill = .group_fill,
             .stroke = .group_stroke,
+            .dash = if (titled) .solid else .dashed,
         } });
-        try titles[index].draw(out, measurer, cluster.title_center, .text_muted);
+        if (titled) try titles[index].draw(out, measurer, cluster.title_center, .text_muted);
     }
 }
 
@@ -2536,11 +2627,12 @@ test "graph: label line breaks and statements" {
     try std.testing.expectEqual(@as(u32, 4), label.line_count);
     try std.testing.expectEqualStrings("three", label.lines[2]);
     try std.testing.expectEqual(@as(f32, 64), label.size.height);
-    var statements: Statements = .{ .source = "a;b\r\n%% c\n\n \"x;y\" ; z" };
+    var statements: Statements = .{ .source = "a;b\r\n%% c\n\n \"x;y\" ; style z: #fff;#quot;q#35;" };
     try std.testing.expectEqualStrings("a", statements.next().?);
     try std.testing.expectEqualStrings("b", statements.next().?);
     try std.testing.expectEqualStrings("\"x;y\"", statements.next().?);
-    try std.testing.expectEqualStrings("z", statements.next().?);
+    try std.testing.expectEqualStrings("style z: #fff", statements.next().?);
+    try std.testing.expectEqualStrings("#quot;q#35;", statements.next().?);
     try std.testing.expect(statements.next() == null);
     try std.testing.expectEqualStrings("q", unquote(" \"q\" "));
 }
