@@ -2119,8 +2119,8 @@ pub fn unquote(text: []const u8) []const u8 {
 
 // Statements.
 
-/// Splits source into trimmed statements: lines, further split at `;` outside of quotes.
-/// Skips blank lines and `%%` comments. The first statement is the diagram header.
+/// Splits source into trimmed statements: lines, further split at `;` outside of quotes and
+/// character codes. Skips blank lines and `%%` comments. The first statement is the diagram header.
 pub const Statements = struct {
     source: []const u8,
     index: usize = 0,
@@ -2145,7 +2145,8 @@ pub const Statements = struct {
                     '|' => barred = !barred,
                     else => {},
                 };
-                if (rest[end] == ';' and depth == 0 and !barred) break;
+                if (rest[end] != ';' or depth > 0 or barred) continue;
+                if (!code_ends(rest[0..end])) break;
             }
             statements.index += @min(end + 1, rest.len);
             const statement = std.mem.trim(u8, rest[0..end], " \t\r");
@@ -2156,6 +2157,15 @@ pub const Statements = struct {
         return null;
     }
 };
+
+/// Whether a `;` after the text ends a character code such as `#quot;`. The color in `fill:#fff`
+/// looks like one, but follows a colon.
+fn code_ends(text: []const u8) bool {
+    var start = text.len;
+    while (start > 0 and std.ascii.isAlphanumeric(text[start - 1])) start -= 1;
+    if (start == text.len or start == 0 or text[start - 1] != '#') return false;
+    return start == 1 or text[start - 2] != ':';
+}
 
 pub fn word_is(text: []const u8, word: []const u8) bool {
     if (!std.mem.startsWith(u8, text, word)) return false;
@@ -2615,11 +2625,12 @@ test "graph: label line breaks and statements" {
     try std.testing.expectEqual(@as(u32, 4), label.line_count);
     try std.testing.expectEqualStrings("three", label.lines[2]);
     try std.testing.expectEqual(@as(f32, 64), label.size.height);
-    var statements: Statements = .{ .source = "a;b\r\n%% c\n\n \"x;y\" ; z" };
+    var statements: Statements = .{ .source = "a;b\r\n%% c\n\n \"x;y\" ; z:#fff;#quot;q#35;" };
     try std.testing.expectEqualStrings("a", statements.next().?);
     try std.testing.expectEqualStrings("b", statements.next().?);
     try std.testing.expectEqualStrings("\"x;y\"", statements.next().?);
-    try std.testing.expectEqualStrings("z", statements.next().?);
+    try std.testing.expectEqualStrings("z:#fff", statements.next().?);
+    try std.testing.expectEqualStrings("#quot;q#35;", statements.next().?);
     try std.testing.expect(statements.next() == null);
     try std.testing.expectEqualStrings("q", unquote(" \"q\" "));
 }
