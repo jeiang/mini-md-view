@@ -637,14 +637,22 @@ fn image_cell_tracks(_: Id, _: objc.Selector) callconv(.c) bool {
 
 var text_view_class: ?Id = null;
 
-/// The text views of this class copy the wide tables and the images in their selection too.
+/// The text views of this class copy the wide tables and the images in their selection too, and
+/// keep their place at the end of a resize.
 fn text_view_alloc() Id {
     if (text_view_class == null) {
-        text_view_class = objc.class_define("MdvTextView", "NSTextView", &.{.{
-            .name = selection_write_name,
-            .types = "B@:@@",
-            .implementation = &selection_write,
-        }}, false);
+        text_view_class = objc.class_define("MdvTextView", "NSTextView", &.{
+            .{
+                .name = selection_write_name,
+                .types = "B@:@@",
+                .implementation = &selection_write,
+            },
+            .{
+                .name = resize_end_name,
+                .types = "v@:",
+                .implementation = &resize_end,
+            },
+        }, false);
     }
     return objc.send(Id, text_view_class.?, "alloc", .{});
 }
@@ -652,6 +660,16 @@ fn text_view_alloc() Id {
 /// The caller owns the text view.
 pub fn text_view_new(frame: cocoa.Rect, container: Id) Id {
     return objc.send(Id, text_view_alloc(), "initWithFrame:textContainer:", .{ frame, container });
+}
+
+const resize_end_name = "viewDidEndLiveResize";
+
+/// AppKit scrolls the line behind the toolbar to the top of the visible area.
+fn resize_end(view: Id, _: objc.Selector) callconv(.c) void {
+    const clip_view = objc.send(Id, view, "superview", .{});
+    const place = objc.send(cocoa.Rect, clip_view, "bounds", .{}).origin;
+    objc.send_super(void, view, "NSTextView", resize_end_name, .{});
+    objc.send(void, view, "scrollPoint:", .{place});
 }
 
 const selection_write_name = "writeSelectionToPasteboard:types:";
