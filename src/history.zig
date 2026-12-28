@@ -7,12 +7,12 @@ const assert = std.debug.assert;
 pub const path_size_max = 1024;
 pub const entries_max = 32;
 
-/// The text at the top of the visible area. A table that gets or loses its own view moves all
-/// later text in the string, so the place counts from the heading above it.
+/// The text at the top of the visible area.
 pub const Place = struct {
-    /// Null before the first heading.
+    /// The heading above it. Null before the first heading.
     heading: ?u32 = null,
-    /// The string position of the text, from the heading.
+    /// Length of the text from the heading. The text of wide tables counts, so that the place stays
+    /// when a table gets or loses its own view.
     distance: usize = 0,
     /// How far the visible area starts below the top of the line.
     offset: f64 = 0,

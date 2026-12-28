@@ -802,24 +802,62 @@ fn place_get(document: *Document) history.Place {
     }
     const heading = heading_top(document);
     const location = location_top(document);
+    var y = location_y(document.text_view, location);
+    var distance: usize = 0;
+    var start = heading_location(document, heading);
+    while (text_system.table_find(document.text_storage, start, location + 1)) |table| {
+        const table_view = table.text_view();
+        distance += table.range.location - start;
+        start = table.range.location + table.range.length;
+        if (start > location) {
+            const row = location_at(table_view, visible_top(document) - y);
+            y += location_y(table_view, row);
+            distance += row;
+            start = location;
+            break;
+        }
+        distance += text_length(table_view);
+    }
     return .{
         .heading = heading,
-        .distance = location - heading_location(document, heading),
-        .offset = scroll_get(document) - location_y(document, location),
+        .distance = distance + location - start,
+        .offset = scroll_get(document) - y,
     };
 }
 
 /// Scrolls so that the place is at the top of the visible area again. The text can be another
 /// one by now: past its end, the place is the end.
 fn place_show(document: *Document, place: history.Place) void {
-    const length = objc.send(usize, document.text_storage, "length", .{});
-    const location = @min(length, heading_location(document, place.heading) + place.distance);
+    var location = heading_location(document, place.heading);
+    var distance = place.distance;
+    var row_y: f64 = 0;
+    while (text_system.table_find(
+        document.text_storage,
+        location,
+        location + distance + 1,
+    )) |table| {
+        const table_view = table.text_view();
+        distance -= table.range.location - location;
+        location = table.range.location;
+        if (distance < text_length(table_view)) {
+            row_y = location_y(table_view, distance);
+            distance = 0;
+            break;
+        }
+        distance -= text_length(table_view);
+        location += table.range.length;
+    }
+    location = @min(location + distance, text_length(document.text_view));
     const start = uptime();
     layout_through(document, location);
     document.layout_slow = uptime() - start > wrap_seconds_max;
-    scroll_set(document, place.offset + location_y(document, location));
+    scroll_set(document, place.offset + location_y(document.text_view, location) + row_y);
     document.place_shown = place;
     document.place_shown_scroll = scroll_get(document);
+}
+
+fn text_length(text_view: Id) usize {
+    return objc.send(usize, objc.send(Id, text_view, "string", .{}), "length", .{});
 }
 
 /// In seconds.
@@ -922,15 +960,14 @@ fn location_show(document: *Document, location: usize) void {
     layout_through(document, location);
     const origin = objc.send(cocoa.Point, document.text_view, "textContainerOrigin", .{});
     const insets = objc.send(cocoa.EdgeInsets, document.scroll_view, "contentInsets", .{});
-    const top = location_y(document, location) + origin.y;
+    const top = location_y(document.text_view, location) + origin.y;
     scroll_set(document, top - insets.top - heading_margin);
 }
 
-/// The top of the line at a string position, in the text container.
-fn location_y(document: *const Document, location: usize) f64 {
-    assert(document.open);
-    const layout_manager = objc.send(Id, document.text_view, "layoutManager", .{});
-    const container = objc.send(Id, document.text_view, "textContainer", .{});
+/// The top of the line at a string position, in the text container of the view.
+fn location_y(text_view: Id, location: usize) f64 {
+    const layout_manager = objc.send(Id, text_view, "layoutManager", .{});
+    const container = objc.send(Id, text_view, "textContainer", .{});
     const glyphs = objc.send(
         cocoa.Range,
         layout_manager,
@@ -993,17 +1030,26 @@ fn heading_location(document: *const Document, heading: ?u32) usize {
 
 /// The string position at the top of the visible text.
 fn location_top(document: *const Document) usize {
-    const layout_manager = objc.send(Id, document.text_view, "layoutManager", .{});
-    const container = objc.send(Id, document.text_view, "textContainer", .{});
+    return location_at(document.text_view, visible_top(document));
+}
+
+/// The top of the visible text, in the text container.
+fn visible_top(document: *const Document) f64 {
     const origin = objc.send(cocoa.Point, document.text_view, "textContainerOrigin", .{});
     const insets = objc.send(cocoa.EdgeInsets, document.scroll_view, "contentInsets", .{});
     // One point below where `heading_show` puts a heading, so that the heading counts.
-    const top = scroll_get(document) + insets.top + heading_margin + 1 - origin.y;
+    return scroll_get(document) + insets.top + heading_margin + 1 - origin.y;
+}
+
+/// The string position of the line at a height in the text container of the view.
+fn location_at(text_view: Id, y: f64) usize {
+    const layout_manager = objc.send(Id, text_view, "layoutManager", .{});
+    const container = objc.send(Id, text_view, "textContainer", .{});
     const glyph = objc.send(
         usize,
         layout_manager,
         "glyphIndexForPoint:inTextContainer:fractionOfDistanceThroughGlyph:",
-        .{ cocoa.Point{ .x = 0, .y = @max(0, top) }, container, @as(?*f64, null) },
+        .{ cocoa.Point{ .x = 0, .y = @max(0, y) }, container, @as(?*f64, null) },
     );
     return objc.send(usize, layout_manager, "characterIndexForGlyphAtIndex:", .{glyph});
 }

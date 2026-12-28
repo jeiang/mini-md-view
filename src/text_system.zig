@@ -899,6 +899,38 @@ fn table_scrolled(view: Id, _: objc.Selector, clip_view: Id) callconv(.c) void {
     objc.send(void, delegate, "tableDidScroll:", .{view});
 }
 
+const WideTable = struct {
+    scroll_view: Id,
+    /// The placeholder and the end of its line.
+    range: cocoa.Range,
+
+    pub fn text_view(table: WideTable) Id {
+        return objc.send(Id, table.scroll_view, "documentView", .{});
+    }
+};
+
+/// The first wide table between two string positions.
+pub fn table_find(storage: Id, start: usize, end: usize) ?WideTable {
+    const stop = @min(end, objc.send(usize, storage, "length", .{}));
+    var index = start;
+    while (index < stop) {
+        var run: cocoa.Range = undefined;
+        const found = objc.send(
+            ?Id,
+            storage,
+            "attribute:atIndex:longestEffectiveRange:inRange:",
+            .{ table_view_key(), index, &run, cocoa.Range{
+                .location = start,
+                .length = stop - start,
+            } },
+        );
+        assert(run.length > 0);
+        if (found) |view| return .{ .scroll_view = view, .range = run };
+        index = run.location + run.length;
+    }
+    return null;
+}
+
 /// Puts the scroll view of each wide table that is laid out on its placeholder. Called after
 /// every layout pass, because a placeholder moves when the text above it changes height.
 pub fn tables_place(manager: Id) void {
@@ -908,24 +940,13 @@ pub fn tables_place(manager: Id) void {
     const padding = objc.send(f64, container, "lineFragmentPadding", .{});
     const origin = objc.send(cocoa.Point, text_view, "textContainerOrigin", .{});
     // TextKit makes glyphs up to every character that it is asked about.
-    const length = objc.send(usize, manager, "firstUnlaidCharacterIndex", .{});
-    const laid: cocoa.Range = .{
-        .location = 0,
-        .length = @min(length, objc.send(usize, storage, "length", .{})),
-    };
+    const laid = objc.send(usize, manager, "firstUnlaidCharacterIndex", .{});
     var index: usize = 0;
-    while (index < laid.length) {
-        var run: cocoa.Range = undefined;
-        const found = objc.send(
-            ?Id,
-            storage,
-            "attribute:atIndex:longestEffectiveRange:inRange:",
-            .{ table_view_key(), index, &run, laid },
-        );
-        assert(run.length > 0);
-        index = run.location + run.length;
-        const view = found orelse continue;
-        const glyph = objc.send(usize, manager, "glyphIndexForCharacterAtIndex:", .{run.location});
+    while (table_find(storage, index, laid)) |table| {
+        const view = table.scroll_view;
+        const location = table.range.location;
+        index = location + table.range.length;
+        const glyph = objc.send(usize, manager, "glyphIndexForCharacterAtIndex:", .{location});
         const line = objc.send(
             cocoa.Rect,
             manager,
@@ -935,7 +956,7 @@ pub fn tables_place(manager: Id) void {
         if (line.size.height == 0) continue;
         const style = objc.send(Id, storage, "attribute:atIndex:effectiveRange:", .{
             cocoa.NSParagraphStyleAttributeName,
-            run.location,
+            location,
             @as(?*cocoa.Range, null),
         });
         const indent = objc.send(f64, style, "headIndent", .{});
@@ -947,11 +968,10 @@ pub fn tables_place(manager: Id) void {
             height,
         )});
         if (objc.send(?Id, view, "superview", .{}) != text_view) {
-            const table_text_view = objc.send(Id, view, "documentView", .{});
-            objc.send(void, table_text_view, "setDelegate:", .{
+            objc.send(void, table.text_view(), "setDelegate:", .{
                 objc.send(?Id, text_view, "delegate", .{}),
             });
-            objc.send(void, table_text_view, "setLinkTextAttributes:", .{
+            objc.send(void, table.text_view(), "setLinkTextAttributes:", .{
                 objc.send(?Id, text_view, "linkTextAttributes", .{}),
             });
             objc.send(void, text_view, "addSubview:", .{view});
