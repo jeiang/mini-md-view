@@ -2132,6 +2132,10 @@ pub const Statements = struct {
         while (statements.index < statements.source.len) : (steps += 1) {
             assert(steps <= statements.source.len);
             const rest = statements.source[statements.index..];
+            // The colors in a style look like character codes.
+            const text = std.mem.trimStart(u8, rest, " \t");
+            const styles = word_is(text, "style") or word_is(text, "classDef") or
+                word_is(text, "linkStyle");
             var end: usize = 0;
             var quoted = false;
             var barred = false;
@@ -2146,7 +2150,7 @@ pub const Statements = struct {
                     else => {},
                 };
                 if (rest[end] != ';' or depth > 0 or barred) continue;
-                if (!code_ends(rest[0..end])) break;
+                if (styles or !code_ends(rest[0..end])) break;
             }
             statements.index += @min(end + 1, rest.len);
             const statement = std.mem.trim(u8, rest[0..end], " \t\r");
@@ -2158,13 +2162,11 @@ pub const Statements = struct {
     }
 };
 
-/// Whether a `;` after the text ends a character code such as `#quot;`. The color in `fill:#fff`
-/// looks like one, but follows a colon.
+/// Whether a `;` after the text ends a character code such as `#quot;`.
 fn code_ends(text: []const u8) bool {
     var start = text.len;
     while (start > 0 and std.ascii.isAlphanumeric(text[start - 1])) start -= 1;
-    if (start == text.len or start == 0 or text[start - 1] != '#') return false;
-    return start == 1 or text[start - 2] != ':';
+    return start < text.len and start > 0 and text[start - 1] == '#';
 }
 
 pub fn word_is(text: []const u8, word: []const u8) bool {
@@ -2625,11 +2627,11 @@ test "graph: label line breaks and statements" {
     try std.testing.expectEqual(@as(u32, 4), label.line_count);
     try std.testing.expectEqualStrings("three", label.lines[2]);
     try std.testing.expectEqual(@as(f32, 64), label.size.height);
-    var statements: Statements = .{ .source = "a;b\r\n%% c\n\n \"x;y\" ; z:#fff;#quot;q#35;" };
+    var statements: Statements = .{ .source = "a;b\r\n%% c\n\n \"x;y\" ; style z: #fff;#quot;q#35;" };
     try std.testing.expectEqualStrings("a", statements.next().?);
     try std.testing.expectEqualStrings("b", statements.next().?);
     try std.testing.expectEqualStrings("\"x;y\"", statements.next().?);
-    try std.testing.expectEqualStrings("z:#fff", statements.next().?);
+    try std.testing.expectEqualStrings("style z: #fff", statements.next().?);
     try std.testing.expectEqualStrings("#quot;q#35;", statements.next().?);
     try std.testing.expect(statements.next() == null);
     try std.testing.expectEqualStrings("q", unquote(" \"q\" "));
