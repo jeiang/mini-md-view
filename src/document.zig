@@ -1151,6 +1151,8 @@ fn window_create(document: *Document, controller: Id) void {
     objc.send(void, window, "setContentViewController:", .{split});
     objc.send(void, window, "setContentSize:", .{frame.size});
     objc.send(void, window, "setContentMinSize:", .{cocoa.Size{ .width = 520, .height = 320 }});
+    // With `setInitialFirstResponder:`, AppKit makes no key view loop, and Tab leads nowhere.
+    text_system.focus_set(document.text_view);
     window_place(window);
 
     const center = objc.send(Id, objc.class("NSNotificationCenter"), "defaultCenter", .{});
