@@ -107,6 +107,7 @@ pub const Path = *opaque {};
 pub extern "c" fn CGContextSaveGState(context: Context) void;
 pub extern "c" fn CGContextRestoreGState(context: Context) void;
 pub extern "c" fn CGContextGetClipBoundingBox(context: Context) Rect;
+pub extern "c" fn CGContextClipToRect(context: Context, rect: Rect) void;
 pub extern "c" fn CGContextTranslateCTM(context: Context, x: f64, y: f64) void;
 pub extern "c" fn CGContextScaleCTM(context: Context, x: f64, y: f64) void;
 pub extern "c" fn CGContextBeginPath(context: Context) void;
@@ -166,6 +167,9 @@ pub extern "c" fn CTFontGetAdvancesForGlyphs(
     advances: ?[*]Size,
     count: isize,
 ) f64;
+/// The caller owns the line.
+pub extern "c" fn CTLineCreateWithAttributedString(text: Id) Id;
+pub extern "c" fn CTLineGetOffsetForStringIndex(line: Id, index: isize, secondary: ?*f64) f64;
 
 /// The CoreGraphics context that AppKit is currently drawing into.
 pub fn context_current() Context {

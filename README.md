@@ -50,9 +50,9 @@ gives the Liquid Glass design only to such binaries. The flake provides that SDK
 - Lists the headings in a sidebar. Select one to go to it. As you scroll, the sidebar selects the
   heading of the section at the top of the window.
 - Follows the system appearance and accent color.
-- Copy, print and zoom work on the whole document, diagrams included. In plain text, a copied table
-  has one line for each row, with tabs between the cells. Find searches everything but the texts in
-  diagrams. The zoom applies to every window, and the viewer remembers it.
+- Copy, find, print and zoom work on the whole document, diagrams included. In plain text, a copied
+  table has one line for each row, with tabs between the cells. The zoom applies to every window,
+  and the viewer remembers it.
 - Print fits the text to the width of the page. The size of the window, the zoom and Full Width do
   not change the pages.
 - View > Full Width makes the text column as wide as the window, so that there is less to scroll.

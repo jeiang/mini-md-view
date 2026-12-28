@@ -1,12 +1,13 @@
-//! Find in a document. A wide table has a text view of its own, which the find bar of the
-//! document's text view does not search. So the finder gets one text here: the text of the
-//! document, with the text of each wide table after its placeholder. Attributes say which view
-//! shows a part of it.
+//! Find in a document. The find bar of the document's text view searches neither a wide table,
+//! which has a text view of its own, nor the texts that a diagram draws. So the finder gets one
+//! text here: the text of the document, with the text of each wide table and each diagram after
+//! its placeholder. Attributes say what shows a part of it.
 
 const std = @import("std");
 const assert = std.debug.assert;
 const objc = @import("objc.zig");
 const cocoa = @import("cocoa.zig");
+const canvas = @import("canvas.zig");
 const text_system = @import("text_system.zig");
 const Id = objc.Id;
 const Selector = objc.Selector;
@@ -20,6 +21,8 @@ pub const Search = struct {
     selected_view: Id,
     /// The selection of the other text view changes because of that.
     deselecting: bool,
+    /// The selected range of the text when it is in a diagram. The text view selects the diagram.
+    diagram_selected: ?cocoa.Range,
     /// The text to search. Null after a change, until the finder asks for it.
     text: ?Id,
 
@@ -31,6 +34,7 @@ pub const Search = struct {
             .text_view = text_view,
             .selected_view = text_view,
             .deselecting = false,
+            .diagram_selected = null,
             .text = null,
         };
         objc.payload_set(search.client, search);
@@ -52,6 +56,7 @@ pub const Search = struct {
     pub fn text_change(search: *Search) void {
         objc.send(void, search.finder, "noteClientStringWillChange", .{});
         search.selected_view = search.text_view;
+        search.diagram_selected = null;
         if (search.text) |text| objc.release(text);
         search.text = null;
     }
@@ -67,6 +72,7 @@ pub const Search = struct {
 
     /// The selection in one of the text views changed, which ends the one in another.
     pub fn selection_change(search: *Search, view: Id) void {
+        search.diagram_selected = null;
         const before = search.selected_view;
         if (before == view or search.deselecting) return;
         search.selected_view = view;
@@ -85,6 +91,7 @@ pub const Search = struct {
 
     /// The selected range of the text.
     pub fn selection_get(search: *Search) cocoa.Range {
+        if (search.diagram_selected) |range| return range;
         const range = objc.send(cocoa.Range, search.selected_view, "selectedRange", .{});
         const start = search.location_of(search.selected_view, range.location);
         const end = search.location_of(search.selected_view, range.location + range.length);
@@ -95,13 +102,16 @@ pub const Search = struct {
     pub fn selection_set(search: *Search, range: cocoa.Range) void {
         const part = search.part_at(range.location);
         var local = part.local(range);
-        if (part.view == search.text_view) {
+        if (part.diagram != null) {
+            local = search.placeholder(range.location);
+        } else if (part.view == search.text_view) {
             const end = search.document_location(range.location + range.length);
             local.length = end - local.location;
         }
         objc.send(void, part.view, "setSelectedRange:", .{local});
         // A table that is not laid out yet does not tell it.
         search.selection_change(part.view);
+        if (part.diagram != null) search.diagram_selected = range;
     }
 
     /// The text to search.
@@ -124,44 +134,72 @@ pub const Search = struct {
         if (whole.length == 0) return .{ .view = search.text_view, .range = whole, .start = 0 };
         var range: cocoa.Range = undefined;
         const index = @min(location, whole.length - 1);
-        const offset = objc.send(?Id, text, "attribute:atIndex:longestEffectiveRange:inRange:", .{
-            offset_key(),
-            index,
-            &range,
-            whole,
-        });
-        if (offset) |tables_before| {
-            const length = objc.send(usize, tables_before, "unsignedIntegerValue", .{});
+        if (attribute_at(text, offset_key(), index, whole, &range)) |offset| {
+            const length = objc.send(usize, offset, "unsignedIntegerValue", .{});
             return .{
                 .view = search.text_view,
                 .range = range,
                 .start = range.location - length,
             };
         }
-        const view = objc.send(Id, text, "attribute:atIndex:longestEffectiveRange:inRange:", .{
-            text_system.table_view_key(),
+        if (attribute_at(text, text_system.table_view_key(), index, whole, &range)) |view| {
+            const table_view = objc.send(Id, view, "documentView", .{});
+            return .{ .view = table_view, .range = range, .start = 0 };
+        }
+        const attachment = attribute_at(
+            text,
+            cocoa.NSAttachmentAttributeName,
             index,
-            &range,
             whole,
-        });
-        return .{ .view = objc.send(Id, view, "documentView", .{}), .range = range, .start = 0 };
+            &range,
+        );
+        return .{
+            .view = search.text_view,
+            .diagram = canvas.attachment_diagram(attachment.?),
+            .range = range,
+            .start = 0,
+        };
     }
 
-    /// The position in the document of a position in the text. For a table, that is where its
-    /// placeholder is.
+    /// The position in the document of a position in the text. For a table or a diagram, that is
+    /// where its placeholder is.
     pub fn document_location(search: *Search, location: usize) usize {
         const part = search.part_at(location);
-        if (part.view == search.text_view) return part.start + location - part.range.location;
-        // The text before a table ends with the placeholder of the table.
+        if (search.in_document(part)) return part.start + location - part.range.location;
+        // The text before a table or a diagram ends with its placeholder.
         const before = search.part_at(part.range.location - 1);
         return before.start + before.range.length - 1;
+    }
+
+    /// The part is not in a table or in a diagram.
+    fn in_document(search: *const Search, part: Part) bool {
+        return part.diagram == null and part.view == search.text_view;
+    }
+
+    /// The placeholder in the document for the table or the diagram at a position in the text.
+    fn placeholder(search: *Search, location: usize) cocoa.Range {
+        return .{ .location = search.document_location(location), .length = 1 };
+    }
+
+    /// Where the text view of the document shows the diagram at a position in the text.
+    fn diagram_frame(search: *Search, location: usize) cocoa.Rect {
+        const character = search.placeholder(location);
+        // Its width ends at the margin of the text, but a diagram can be wider.
+        var frame = text_rect(search.text_view, character);
+        const manager = objc.send(Id, search.text_view, "layoutManager", .{});
+        frame.size = objc.send(cocoa.Size, manager, "attachmentSizeForGlyphAtIndex:", .{
+            glyphs_of(manager, character).location,
+        });
+        return frame;
     }
 
     /// The position in the text of a position in a view.
     pub fn location_of(search: *Search, view: Id, location: usize) usize {
         const length = objc.send(usize, search.text_get(), "length", .{});
         var part = search.part_at(0);
-        while (part.view != view or location >= part.start + part.range.length) {
+        while (part.diagram != null or part.view != view or
+            location >= part.start + part.range.length)
+        {
             const end = part.range.location + part.range.length;
             if (end >= length) return length;
             part = search.part_at(end);
@@ -172,11 +210,13 @@ pub const Search = struct {
 
 const Part = struct {
     view: Id,
+    /// The diagram in the view that shows the part.
+    diagram: ?*const canvas.Diagram = null,
     range: cocoa.Range,
-    /// Where the part begins in the text of the view.
+    /// Where the part begins in the text of the view, or in the lines of the diagram.
     start: usize,
 
-    /// The range in the view for a range in the text.
+    /// The range in the view or in the diagram for a range in the text.
     fn local(part: Part, range: cocoa.Range) cocoa.Range {
         assert(range.location >= part.range.location);
         const location = range.location - part.range.location;
@@ -187,13 +227,30 @@ const Part = struct {
     }
 };
 
-/// Attribute of the text that the document's text view shows. The value is the length of the
-/// tables before it.
+/// Attribute of the text that is not in a table or in a diagram. The value is the length of the
+/// tables and the diagrams before it.
 fn offset_key() Id {
-    return cocoa.string("MdvTablesLength");
+    return cocoa.string("MdvInsertedLength");
 }
 
-/// An autoreleased attributed string with the text of the document and its wide tables.
+/// The value of an attribute at a position, and the range up to `limit` that has the same value.
+fn attribute_at(
+    text: Id,
+    key: Id,
+    index: usize,
+    limit: cocoa.Range,
+    range: *cocoa.Range,
+) ?Id {
+    return objc.send(?Id, text, "attribute:atIndex:longestEffectiveRange:inRange:", .{
+        key,
+        index,
+        range,
+        limit,
+    });
+}
+
+/// An autoreleased attributed string with the text of the document, its wide tables and its
+/// diagrams.
 fn text_join(text_view: Id) Id {
     const storage = objc.send(Id, text_view, "textStorage", .{});
     const string = objc.send(Id, storage, "string", .{});
@@ -202,27 +259,31 @@ fn text_join(text_view: Id) Id {
         .length = objc.send(usize, string, "length", .{}),
     };
     const joined = objc.new("NSMutableAttributedString");
-    var tables_length: usize = 0;
+    const table_key = text_system.table_view_key();
+    const attachment_key = cocoa.NSAttachmentAttributeName;
     var index: usize = 0;
     while (index < whole.length) {
-        var run: cocoa.Range = undefined;
-        const found = objc.send(?Id, storage, "attribute:atIndex:longestEffectiveRange:inRange:", .{
-            text_system.table_view_key(),
-            index,
-            &run,
-            whole,
-        });
+        var table_run: cocoa.Range = undefined;
+        const table = attribute_at(storage, table_key, index, whole, &table_run);
+        var run = table_run;
+        const attachment = if (table == null)
+            attribute_at(storage, attachment_key, index, table_run, &run)
+        else
+            null;
         index = run.location + run.length;
         const offset = objc.send(Id, objc.class("NSNumber"), "numberWithUnsignedInteger:", .{
-            tables_length,
+            objc.send(usize, joined, "length", .{}) - run.location,
         });
         const piece = objc.send(Id, string, "substringWithRange:", .{run});
         piece_append(joined, piece, offset_key(), offset);
-        const view = found orelse continue;
-        const table_view = objc.send(Id, view, "documentView", .{});
-        const table = objc.send(Id, table_view, "string", .{});
-        piece_append(joined, table, text_system.table_view_key(), view);
-        tables_length += objc.send(usize, table, "length", .{});
+        if (table) |view| {
+            const table_view = objc.send(Id, view, "documentView", .{});
+            const text = objc.send(Id, table_view, "string", .{});
+            piece_append(joined, text, table_key, view);
+        } else if (attachment) |found| {
+            const diagram = canvas.attachment_diagram(found) orelse continue;
+            piece_append(joined, canvas.lines_get(diagram), attachment_key, found);
+        }
     }
     return joined;
 }
@@ -317,18 +378,22 @@ fn client_select(client: Id, _: Selector, ranges: Id) callconv(.c) void {
     client_search(client).selection_set(objc.send(cocoa.Range, first, "rangeValue", .{}));
 }
 
-fn client_scroll(client: Id, _: Selector, range: cocoa.Range) callconv(.c) void {
+fn client_scroll(client: Id, selector: Selector, range: cocoa.Range) callconv(.c) void {
     const search = client_search(client);
     const part = search.part_at(range.location);
     const local = part.local(range);
-    if (part.view == search.text_view) {
+    if (search.in_document(part)) {
         return objc.send(void, part.view, "scrollRangeToVisible:", .{local});
     }
     objc.send(void, search.text_view, "scrollRangeToVisible:", .{
-        cocoa.Range{ .location = search.document_location(range.location), .length = 1 },
+        search.placeholder(range.location),
     });
     text_system.tables_place(objc.send(Id, search.text_view, "layoutManager", .{}));
-    const rect = text_rect(part.view, local);
+    const rect = if (part.diagram == null) text_rect(part.view, local) else rect: {
+        const rects = client_rects(client, selector, range);
+        const first = objc.send(?Id, rects, "firstObject", .{}) orelse return;
+        break :rect objc.send(cocoa.Rect, first, "rectValue", .{});
+    };
     _ = objc.send(bool, part.view, "scrollRectToVisible:", .{rect});
     _ = objc.send(bool, search.text_view, "scrollRectToVisible:", .{
         objc.send(cocoa.Rect, search.text_view, "convertRect:fromView:", .{ rect, part.view }),
@@ -373,6 +438,9 @@ fn client_rects(client: Id, _: Selector, range: cocoa.Range) callconv(.c) Id {
     const search = client_search(client);
     const part = search.part_at(range.location);
     const local = part.local(range);
+    if (part.diagram) |diagram| {
+        return canvas.lines_rects(diagram, local, search.diagram_frame(range.location));
+    }
     const manager = objc.send(Id, part.view, "layoutManager", .{});
     const container = objc.send(Id, part.view, "textContainer", .{});
     const origin = objc.send(cocoa.Point, part.view, "textContainerOrigin", .{});
@@ -402,12 +470,18 @@ fn client_rects(client: Id, _: Selector, range: cocoa.Range) callconv(.c) Id {
 
 /// Draws a match in the yellow box that marks it. Black is readable there in every appearance.
 fn client_draw(client: Id, _: Selector, range: cocoa.Range, view: Id) callconv(.c) void {
-    const local = client_search(client).part_at(range.location).local(range);
+    const search = client_search(client);
+    const part = search.part_at(range.location);
+    const local = part.local(range);
+    const black = objc.send(Id, objc.class("NSColor"), "blackColor", .{});
+    if (part.diagram) |diagram| {
+        return canvas.lines_draw(diagram, local, search.diagram_frame(range.location), black);
+    }
     const manager = objc.send(Id, view, "layoutManager", .{});
     const key = cocoa.NSForegroundColorAttributeName;
     objc.send(void, manager, "addTemporaryAttribute:value:forCharacterRange:", .{
         key,
-        objc.send(Id, objc.class("NSColor"), "blackColor", .{}),
+        black,
         local,
     });
     defer objc.send(void, manager, "removeTemporaryAttribute:forCharacterRange:", .{ key, local });
@@ -428,7 +502,12 @@ fn client_visible(client: Id, _: Selector) callconv(.c) Id {
     while (index < end) {
         const part = search.part_at(index);
         index = part.range.location + part.range.length;
-        const visible = if (part.view == search.text_view) shown else visible_range(part.view);
+        const visible = if (search.in_document(part))
+            shown
+        else if (part.diagram != null)
+            part.local(part.range)
+        else
+            visible_range(part.view);
         const first = @max(visible.location, part.start);
         const last = @min(visible.location + visible.length, part.start + part.range.length);
         if (first >= last) continue;
