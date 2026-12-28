@@ -312,7 +312,9 @@ fn divided(statements: Statements) bool {
     var rest = statements;
     var depth: u32 = 0;
     while (rest.next()) |text| {
-        if (std.mem.eql(u8, text, "}")) {
+        if (note_is_block(text)) {
+            while (rest.next()) |line| if (std.mem.eql(u8, line, "end note")) break;
+        } else if (std.mem.eql(u8, text, "}")) {
             if (depth == 0) return false;
             depth -= 1;
         } else if (word_is(text, "state") and text[text.len - 1] == '{') {
@@ -322,6 +324,11 @@ fn divided(statements: Statements) bool {
         }
     }
     return false;
+}
+
+/// Whether the text of a note is on the lines after this statement, up to `end note`.
+fn note_is_block(statement: []const u8) bool {
+    return word_is(statement, "note") and std.mem.indexOfAny(u8, statement, ":\"") == null;
 }
 
 fn note_line_add(note: *Note, text: []const u8) Error!void {
