@@ -60,6 +60,10 @@ pub const Document = struct {
     /// the click gave stays, even when the heading cannot reach the top of the visible area.
     heading_clicked: ?u32,
     heading_clicked_scroll: f64,
+    /// The place that the text was last put back to. It stays the place while the scroll position
+    /// that this gave stays: the start of the line at the top moves up each time the text wraps.
+    place_shown: ?history.Place,
+    place_shown_scroll: f64,
     /// The outline selection changes because of scrolling, not because of the user.
     outline_selecting: bool,
     /// The last render had another zoom or width of the text column, so another one is due.
@@ -707,6 +711,7 @@ fn show(document: *Document) void {
     objc.send(void, document.outline_view, "reloadData", .{});
     title_update(document);
     document.heading_clicked = null;
+    document.place_shown = null;
     document.stale = false;
 }
 
@@ -792,6 +797,9 @@ fn layout_through(document: *const Document, location: usize) void {
 }
 
 fn place_get(document: *Document) history.Place {
+    if (document.place_shown) |place| {
+        if (scroll_get(document) == document.place_shown_scroll) return place;
+    }
     const heading = heading_top(document);
     const location = location_top(document);
     return .{
@@ -810,6 +818,8 @@ fn place_show(document: *Document, place: history.Place) void {
     layout_through(document, location);
     document.layout_slow = uptime() - start > wrap_seconds_max;
     scroll_set(document, place.offset + location_y(document, location));
+    document.place_shown = place;
+    document.place_shown_scroll = scroll_get(document);
 }
 
 /// In seconds.
