@@ -48,10 +48,10 @@ fn quote_block_draw(
     const context = cocoa.context_current();
     const bar_width: f64 = 3.5;
     const bar = cocoa.Rect.init(frame.origin.x, frame.origin.y, bar_width, frame.size.height);
-    cocoa.path_add_rounded(context, bar, bar_width / 2);
+    cocoa.path_add_rect(context, bar);
     // This method replaces the background drawing, so an alert keeps its bar color there.
     const color = objc.send(?Id, block, "backgroundColor", .{}) orelse
-        cocoa.color("controlAccentColor");
+        cocoa.color_rgb(0, 0, 0, 1);
     objc.send(void, color, "setFill", .{});
     cocoa.CGContextFillPath(context);
 }
@@ -66,7 +66,7 @@ fn code_block_draw(
 ) callconv(.c) void {
     const frame = block_frame_inner(block, frame_outer);
     const context = cocoa.context_current();
-    cocoa.path_add_rounded(context, frame, 9);
+    cocoa.path_add_rect(context, frame);
     objc.send(void, cocoa.color_alpha(cocoa.color("labelColor"), 0.055), "setFill", .{});
     cocoa.CGContextFillPath(context);
 }
@@ -107,7 +107,6 @@ pub fn code_block_new() Id {
 /// Space at both ends of a span, which the kerning of the text around it makes.
 pub const code_span_padding: f64 = 3;
 const code_span_padding_vertical: f64 = 1;
-const code_span_radius: f64 = 4;
 
 /// Marks inline code. The value is the fill color of the span background.
 pub fn code_span_key() Id {
@@ -482,7 +481,7 @@ fn layout_draw_background(
     }
 }
 
-/// Draws one rounded background for each line that a code span is on.
+/// Draws one square background for each line that a code span is on.
 fn code_span_draw(manager: Id, storage: Id, run: cocoa.Range, fill: Id, origin: cocoa.Point) void {
     const string = objc.send(Id, storage, "string", .{});
     const context = cocoa.context_current();
@@ -566,7 +565,7 @@ fn code_span_draw(manager: Id, storage: Id, run: cocoa.Range, fill: Id, origin: 
             @max(0, bounds.size.width - kern) + code_span_padding * 2,
             ascender - descender + code_span_padding_vertical * 2,
         );
-        cocoa.path_add_rounded(context, rect, code_span_radius);
+        cocoa.path_add_rect(context, rect);
         objc.send(void, fill, "setFill", .{});
         cocoa.CGContextFillPath(context);
     }

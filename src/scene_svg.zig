@@ -22,25 +22,25 @@ const Output = struct {
 fn color_css(color: Color) []const u8 {
     return switch (color) {
         .none => "none",
-        .text => "#1d1d1f",
-        .text_muted => "#6e6e73",
-        .line => "#48484a",
-        .node_fill => "#e8f0fe",
-        .node_stroke => "#0a84ff",
-        .group_fill => "#f5f5f7",
-        .group_stroke => "#c7c7cc",
-        .note_fill => "#fff8d6",
-        .note_stroke => "#d9b600",
-        .accent => "#0a84ff",
-        .accent_fill => "#b5d6ff",
-        .series_0 => "#0a84ff",
-        .series_1 => "#30d158",
-        .series_2 => "#ff9f0a",
-        .series_3 => "#bf5af2",
-        .series_4 => "#ff375f",
-        .series_5 => "#64d2ff",
-        .series_6 => "#ffd60a",
-        .series_7 => "#ac8e68",
+        .text => "#000000",
+        .text_muted => "#555555",
+        .line => "#000000",
+        .node_fill => "#ffffff",
+        .node_stroke => "#000000",
+        .group_fill => "#f3f1ec",
+        .group_stroke => "#555555",
+        .note_fill => "#fff7d6",
+        .note_stroke => "#000000",
+        .accent => "#002dce",
+        .accent_fill => "#b8c4f1",
+        .series_0 => "#002dce",
+        .series_1 => "#00794c",
+        .series_2 => "#b26b00",
+        .series_3 => "#b3261e",
+        .series_4 => "#6b3fa0",
+        .series_5 => "#006d6b",
+        .series_6 => "#a02870",
+        .series_7 => "#555555",
     };
 }
 
@@ -59,7 +59,7 @@ pub fn write(scene: *const Scene, buffer: []u8) error{Overflow}![]const u8 {
     var output: Output = .{ .buffer = buffer };
     try output.print(
         "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 {d:.1} {d:.1}\" " ++
-            "font-family=\"sans-serif\" font-size=\"13\">\n",
+            "font-family=\"'IBM Plex Mono', ui-monospace, monospace\" font-size=\"13\">\n",
         .{ scene.size.width, scene.size.height },
     );
     for (scene.commands_slice()) |command| try write_command(scene, &output, command);

@@ -132,6 +132,7 @@ pub extern "c" fn CGContextAddArc(
     clockwise: c_int,
 ) void;
 pub extern "c" fn CGContextAddEllipseInRect(context: Context, rect: Rect) void;
+pub extern "c" fn CGContextAddRect(context: Context, rect: Rect) void;
 pub extern "c" fn CGContextAddPath(context: Context, path: Path) void;
 pub extern "c" fn CGContextClosePath(context: Context) void;
 pub extern "c" fn CGContextFillPath(context: Context) void;
@@ -189,6 +190,13 @@ pub fn path_add_rounded(context: Context, rect: Rect, radius: f64) void {
     CGContextAddPath(context, path);
 }
 
+/// Adds a square rectangle to the current path.
+pub fn path_add_rect(context: Context, rect: Rect) void {
+    assert(rect.size.width >= 0);
+    assert(rect.size.height >= 0);
+    CGContextAddRect(context, rect);
+}
+
 /// An autoreleased NSString with a copy of the bytes. Invalid UTF-8 gives an empty string.
 pub fn string(bytes: []const u8) Id {
     const utf8_encoding: usize = 4;
@@ -219,6 +227,20 @@ pub fn color_alpha(base: Id, alpha: f64) Id {
     assert(alpha >= 0);
     assert(alpha <= 1);
     return objc.send(Id, base, "colorWithAlphaComponent:", .{alpha});
+}
+
+/// An sRGB color that does not follow the system appearance.
+pub fn color_rgb(r: f64, g: f64, b: f64, alpha: f64) Id {
+    assert(r >= 0 and r <= 1);
+    assert(g >= 0 and g <= 1);
+    assert(b >= 0 and b <= 1);
+    assert(alpha >= 0 and alpha <= 1);
+    return objc.send(
+        Id,
+        objc.class("NSColor"),
+        "colorWithSRGBRed:green:blue:alpha:",
+        .{ r, g, b, alpha },
+    );
 }
 
 pub fn number(value: isize) Id {
