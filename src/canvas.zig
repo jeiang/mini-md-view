@@ -2,8 +2,7 @@
 //!
 //! A diagram is embedded in the text as an attachment whose cell draws the scene directly into
 //! the text view's context. There is no intermediate image: diagrams stay sharp at every scale,
-//! and they follow the appearance and the accent color because semantic colors are resolved at
-//! draw time.
+//! and resolve semantic colors to the document's fixed light paper palette at draw time.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -28,7 +27,7 @@ var font_attributes: [std.enums.values(scene.Font).len]?Id = @splat(null);
 fn font_create(font: scene.Font) Id {
     const weight_regular: f64 = 0;
     const weight_semibold: f64 = 0.3;
-    const created = objc.send(Id, objc.class("NSFont"), "systemFontOfSize:weight:", switch (font) {
+    const created = objc.send(Id, objc.class("NSFont"), "monospacedSystemFontOfSize:weight:", switch (font) {
         .regular, .italic => .{ @as(f64, font_size_regular), weight_regular },
         .bold => .{ @as(f64, font_size_regular), weight_semibold },
         .small => .{ @as(f64, font_size_small), weight_regular },
@@ -108,30 +107,44 @@ fn measure(context: ?*anyopaque, bytes: []const u8, font: scene.Font) scene.Size
 /// Measures diagram text with the fonts that `draw` uses.
 pub const measurer: scene.Measurer = .{ .context = null, .measure_fn = measure };
 
+fn color_hex(hex: u32, alpha: f64) Id {
+    return cocoa.color_rgb(
+        @as(f64, @floatFromInt((hex >> 16) & 0xff)) / 255,
+        @as(f64, @floatFromInt((hex >> 8) & 0xff)) / 255,
+        @as(f64, @floatFromInt(hex & 0xff)) / 255,
+        alpha,
+    );
+}
+
+var resolved_colors: [std.enums.values(scene.Color).len]?Id = @splat(null);
+
 fn color_resolve(color: scene.Color) Id {
-    const accent = cocoa.color("controlAccentColor");
-    return switch (color) {
+    const index = @backingInt(color);
+    if (resolved_colors[index]) |cached| return cached;
+    const resolved: Id = switch (color) {
         .none => cocoa.color("clearColor"),
-        .text => cocoa.color("labelColor"),
-        .text_muted => cocoa.color("secondaryLabelColor"),
-        .line => cocoa.color("secondaryLabelColor"),
-        .node_fill => cocoa.color_alpha(accent, 0.12),
-        .node_stroke => accent,
-        .group_fill => cocoa.color_alpha(cocoa.color("labelColor"), 0.04),
-        .group_stroke => cocoa.color("tertiaryLabelColor"),
-        .note_fill => cocoa.color_alpha(cocoa.color("systemYellowColor"), 0.2),
-        .note_stroke => cocoa.color_alpha(cocoa.color("systemYellowColor"), 0.8),
-        .accent => accent,
-        .accent_fill => cocoa.color_alpha(accent, 0.3),
-        .series_0 => cocoa.color("systemBlueColor"),
-        .series_1 => cocoa.color("systemGreenColor"),
-        .series_2 => cocoa.color("systemOrangeColor"),
-        .series_3 => cocoa.color("systemPurpleColor"),
-        .series_4 => cocoa.color("systemPinkColor"),
-        .series_5 => cocoa.color("systemTealColor"),
-        .series_6 => cocoa.color("systemYellowColor"),
-        .series_7 => cocoa.color("systemBrownColor"),
+        .text => color_hex(0x000000, 1),
+        .text_muted => color_hex(0x555555, 1),
+        .line => color_hex(0x000000, 1),
+        .node_fill => color_hex(0xffffff, 1),
+        .node_stroke => color_hex(0x000000, 1),
+        .group_fill => color_hex(0xf3f1ec, 1),
+        .group_stroke => color_hex(0x555555, 1),
+        .note_fill => color_hex(0xfff7d6, 1),
+        .note_stroke => color_hex(0x000000, 1),
+        .accent => color_hex(0x002dce, 1),
+        .accent_fill => color_hex(0x002dce, 0.28),
+        .series_0 => color_hex(0x002dce, 1),
+        .series_1 => color_hex(0x00794c, 1),
+        .series_2 => color_hex(0xb26b00, 1),
+        .series_3 => color_hex(0xb3261e, 1),
+        .series_4 => color_hex(0x6b3fa0, 1),
+        .series_5 => color_hex(0x006d6b, 1),
+        .series_6 => color_hex(0xa02870, 1),
+        .series_7 => color_hex(0x555555, 1),
     };
+    resolved_colors[index] = objc.retain(resolved);
+    return resolved;
 }
 
 const Paint = struct {
